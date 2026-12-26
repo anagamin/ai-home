@@ -1,0 +1,95 @@
+"""Точка входа Telegram-бота: `python -m ai_house.telegram_bot` (long polling).
+
+Отдельный процесс поверх того же AI-мозга, что и веб-чат: общий Docker-образ
+backend, своя команда в compose. Токен бота в логи не попадает.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from ai_house.config import Settings, SettingsError
+from ai_house.conversations import ConversationStore
+from ai_house.frigate import FrigateClient
+from ai_house.llm import DeepSeekProvider
+from ai_house.telegram import TelegramAPI, TelegramBot, TelegramError, poll_forever
+
+logger = logging.getLogger("ai_house.telegram_bot")
+
+
+async def run() -> int:
+    """Запускает бота; возвращает код выхода (0 — нормальная остановка/выключен)."""
+    settings = Settings.from_env()
+    if not settings.telegram_bot_token:
+        logger.info("Telegram-бот выключен: TELEGRAM_BOT_TOKEN не задан")
+        return 0
+
+    frigate = FrigateClient(settings.frigate_url, settings.frigate_timeout_seconds)
+    ai = (
+        DeepSeekProvider(
+            settings.llm_api_key,
+            base_url=settings.llm_base_url,
+            model=settings.llm_model,
+            timeout_seconds=settings.llm_timeout_seconds,
+            max_tokens=settings.llm_max_tokens,
+        )
+        if settings.llm_api_key
+        else None  # без LLM — детерминированный fallback
+    )
+    conversations = ConversationStore()
+    api = TelegramAPI(
+        settings.telegram_bot_token,
+        base_url=settings.telegram_api_base_url,
+        proxy_url=settings.telegram_proxy_url or None,
+    )
+    try:
+        try:
+            me = await api.get_me()
+        except TelegramError:
+            logger.error(
+                "Telegram: не удалось проверить токен (getMe) — проверьте TELEGRAM_BOT_TOKEN "
+                "и TELEGRAM_PROXY_URL; контейнер будет перезапущен"
+            )
+            return 1
+        username = me.get("username")
+        if isinstance(username, str):
+            logger.info("Telegram-бот запущен (@%s)", username)
+        else:
+            logger.info("Telegram-бот запущен")
+
+        bot = TelegramBot(api, settings, frigate, ai, conversations)
+        await poll_forever(api, bot.handle_update, settings.telegram_poll_timeout_seconds)
+    except asyncio.CancelledError:
+        # Остановка (Ctrl+C/SIGTERM): asyncio.run отменяет задачу — аккуратно выходим.
+        logger.info("Telegram-бот останавливается")
+    finally:
+        await api.aclose()
+        await frigate.aclose()
+        if ai is not None:
+            await ai.aclose()
+    return 0
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    # httpx на INFO логирует полный URL запроса — а в URL Bot API входит токен.
+    # Приглушаем до WARNING, чтобы токен не попадал в логи.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    try:
+        code = asyncio.run(run())
+    except KeyboardInterrupt:
+        code = 0
+    except SettingsError as exc:
+        # Сообщения SettingsError не содержат значений секретов.
+        logger.error("Ошибка конфигурации: %s", exc)
+        code = 1
+    raise SystemExit(code)
+
+
+if __name__ == "__main__":
+    main()

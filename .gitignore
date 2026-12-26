@@ -1,0 +1,34 @@
+# Секреты и окружение
+.env*
+!.env.example
+
+# Python
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+*.pyc
+
+# Node
+node_modules/
+
+# Данные, медиа, модели, логи, бэкапы (хранятся вне репозитория)
+data/
+media/
+models/
+logs/
+backups/
+
+# Файлы моделей
+*.gguf
+*.onnx
+*.sqlite*
+
+# IDE и ОС
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

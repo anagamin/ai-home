@@ -1,0 +1,54 @@
+# AI House
+
+Домашний ИИ-центр управления домом и подсобным хозяйством: Home Assistant как источник состояний физических устройств плюс собственный backend **AI House Core** для ИИ-оркестрации, сложных сценариев, видеоаналитики и уведомлений.
+
+## Текущий статус
+
+**Минимальный вертикальный срез развёрнут на сервере и работает** (актуально: 26.12.2026; полная сводка — [docs/current-state.md](docs/current-state.md)). На домашнем сервере (мини-ПК Intel N150, Debian 13.8, `192.168.1.89`, `/srv/ai-house/app`) в Docker работают: Eclipse Mosquitto 2.0.23; Frigate 0.18.4 (камеры `living_room` — зал и `outdoor` — улица, детекция `person`, запись выключена, снапшоты включены); **webchat** — веб-чат из [backend/](backend/) (порт 8080, вход по паролю, AI-мозг v1: облачная LLM DeepSeek `deepseek-flash` с инструментами `count_people` и `describe_camera` — оба проверены вживую для обеих камер, история в памяти, fallback на детерминированный подсчёт); **telegram-bot** — тот же образ, long polling через HTTP-прокси на VPS, allowlist по user id, работает. Внешний доступ — WireGuard-хаб на VPS (`10.77.0.1`) + tinyproxy для Telegram; доступ из VPN: `http://10.77.0.2:8080` и `https://10.77.0.2:8971`.
+
+Открытые долги: серверные compose/конфиги не синхронизированы в репозиторий, git не инициализирован, бэкапы не настроены. Ещё нет: Home Assistant, Zigbee2MQTT, PostgreSQL, локальной LLM, голосового стека, React-фронтенда (страница веб-чата временная), полного Tool Registry и аудита. Статусы этапов — в [docs/roadmap.md](docs/roadmap.md).
+
+## Стек (целевой)
+
+- **Оборудование**: мини-ПК Intel N150, 16 ГБ RAM, SSD 512 ГБ, встроенная Intel Graphics; Debian Minimal + Docker Engine + Docker Compose.
+- **Умный дом**: Home Assistant Container (без add-ons), Zigbee2MQTT, Eclipse Mosquitto.
+- **Backend AI House Core**: Python, FastAPI, asyncio, PostgreSQL; REST + WebSocket + MQTT.
+- **ИИ**: детерминированные интенты → локальная LLM (llama.cpp, компактная квантованная модель) → облачная LLM (DeepSeek V4.1 Flash); fallback при сбоях.
+- **Голос**: wake word → VAD → faster-whisper → AI House Core → Piper; Home Assistant Assist и Wyoming Protocol.
+- **Видео**: ONVIF/RTSP → go2rtc → Frigate (Intel VAAPI/Quick Sync) + собственные CV-пайплайны.
+- **Frontend**: TypeScript + React (адаптивный Web UI).
+
+## Документация
+
+| Файл | Содержание |
+|---|---|
+| [AGENTS.md](AGENTS.md) | Правила для AI-агентов — начать отсюда |
+| [docs/current-state.md](docs/current-state.md) | **Фактическое состояние системы** — читать вторым |
+| [docs/architecture.md](docs/architecture.md) | Подробная архитектура системы |
+| [docs/roadmap.md](docs/roadmap.md) | Этапы реализации 0–14 и статусы |
+| [docs/hardware.md](docs/hardware.md) | Оборудование, ограничения, открытые вопросы |
+| [docs/security.md](docs/security.md) | Уровни риска, приватность, сеть, секреты |
+| [docs/deployment.md](docs/deployment.md) | Развёртывание, каталоги, бэкапы |
+| [docs/development.md](docs/development.md) | Структура репозитория, тесты, workflow |
+| [docs/data-retention.md](docs/data-retention.md) | Политика хранения и ротации данных |
+| [docs/mqtt-topics.md](docs/mqtt-topics.md) | Соглашение об MQTT-топиках (черновик) |
+| [docs/decisions/](docs/decisions/) | Архитектурные решения (ADR) |
+
+Правила для вложенных каталогов: [backend/AGENTS.md](backend/AGENTS.md), [frontend/AGENTS.md](frontend/AGENTS.md), [infra/AGENTS.md](infra/AGENTS.md).
+
+## Быстрый старт для новой сессии (разработчик / AI-агент)
+
+1. Прочитайте [AGENTS.md](AGENTS.md) — основные правила и ограничения.
+2. Прочитайте [docs/current-state.md](docs/current-state.md) — фактическое состояние: что где лежит, что работает, открытые пункты, очередь шагов. Готовый шаблон стартового промпта — там же (раздел 11).
+3. Профильные docs — по задаче (архитектура, деплой, безопасность и т.д.).
+4. Команды сборки/тестов backend — в [backend/README.md](backend/README.md) (`python -m pytest` — 170 тестов, `ruff check .`).
+
+## Открытые вопросы
+
+- Модели камер неизвестны; соответствие ffprobe-потоков камерам не уточнено (HEVC 2304×2592 12 fps и HEVC 640×368 20 fps — какой какой; возможно ограничить `detect.width/height`).
+- Zigbee-координатор и устройства ещё не куплены; голосовых устройств нет.
+- Расстояния до курятника/свинарника; наличие Ethernet/Wi-Fi на объектах.
+- Нужна ли постоянная видеозапись или достаточно записи по событиям.
+- Возможность дополнительного накопителя для бэкапов/медиа.
+
+Полный список и контекст: [docs/hardware.md](docs/hardware.md), [docs/current-state.md](docs/current-state.md).
