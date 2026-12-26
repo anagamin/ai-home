@@ -6,7 +6,7 @@
 
 | Место | Что |
 |---|---|
-| **Локальный репозиторий** `D:\work\AI_House` (Windows) | `docs/` (документация, ADR), `backend/` (пакет `ai_house` + тесты), `frontend/` (пуст), `infra/` (production-конфигурации: `compose.yaml`, `mosquitto/config/{mosquitto.conf,acl}`, `frigate/config/config.example.yml`, `README.md`). **Git не инициализирован** — вопрос о инициализации открыт. |
+| **Локальный репозиторий** `D:\work\AI_House` (Windows) | `docs/` (документация, ADR), `backend/` (пакет `ai_house` + тесты), `frontend/` (пуст), `infra/` (production-конфигурации: `compose.yaml`, `mosquitto/config/{mosquitto.conf,acl}`, `frigate/config/config.example.yml`, `README.md`). Git инициализирован; remote `origin` — `https://github.com/anagamin/ai-home.git`, ветка `main`; последний запушенный коммит `a73d1c5` (26.12.2026), `git status` чистый. |
 | **Домашний сервер** `/srv/ai-house` (мини-ПК Intel N150) | Каталоги `app/ data/ media/ models/ logs/ backups/`. Compose-проект `ai-house` в `/srv/ai-house/app`: `compose.yaml` (**соответствует `infra/compose.yaml` репозитория**), `mosquitto/config/` (`mosquitto.conf`, `acl`, `passwd` — секрет, в репозиторий не входит), `frigate/config/config.yml` (в репозитории — очищенный пример `infra/frigate/config/config.example.yml` с плейсхолдерами), `.env` (секреты, только на сервере). |
 | **VPS** (внешний доступ) | Ubuntu 24.04, публичный IP `185.92.74.135`: WireGuard-хаб `wg0` (`10.77.0.1/24`, порт 51820) + `tinyproxy` (`10.77.0.1:8888`). |
 
@@ -159,11 +159,11 @@ Typecheck не настроен.
 - **Приватные ключи WireGuard home/phone на VPS**: удаление после настройки рекомендовано, факт очистки **не подтверждён**.
 - Модели камер неизвестны; Zigbee-координатор и устройства не куплены/не подключены; голосовых устройств нет.
 - Нагрузочные тесты (RAM при Frigate + LLM и т.п.) не проводились.
-- **Регулярные бэкапы не настроены** (есть только разовые snapshot'ы для отката, раздел 3); git не инициализирован.
+- **Регулярные бэкапы не настроены** (есть только разовые snapshot'ы для отката, раздел 3).
 
 ## 8. Чего нет (не предполагать существующим)
 
-Home Assistant, Zigbee2MQTT, локальная LLM, голосовой стек (Whisper/Piper/Wyoming), React-фронтенд, полный Tool Registry (риски/права/аудит в БД), Workflow Engine, go2rtc, персистентная история диалогов, регулярные бэкапы, git.
+Home Assistant, Zigbee2MQTT, локальная LLM, голосовой стек (Whisper/Piper/Wyoming), React-фронтенд, полный Tool Registry (риски/права/аудит в БД), Workflow Engine, go2rtc, персистентная история диалогов, регулярные бэкапы.
 
 (PostgreSQL и уведомления по событиям Frigate — **есть**, см. разделы 3–4.)
 
@@ -173,7 +173,7 @@ Home Assistant, Zigbee2MQTT, локальная LLM, голосовой стек
 2. **Сменить MQTT-пароль пользователя `frigate`** (утёк в вывод агентской сессии при деплой-скрипте 26.12.2026; детали — раздел 7) — согласованно в `passwd` Mosquitto и `mqtt.password` конфига Frigate.
 3. Выяснить расхождение RAM/диска с заявленной конфигурацией (7,7 GiB / 1,9 ТБ против 16 ГБ / 512 ГБ).
 4. Подстроить `objects.filters` по реальным кадрам; настроить motion masks/zones (небо, дорога) для снижения ложных срабатываний.
-5. Инициализация git (репозиторий и его правила готовы к этому).
+5. ~~Инициализация git~~ — **выполнена 26.12.2026**: репозиторий на GitHub `anagamin/ai-home` (ветка `main`, remote `origin`), изменения коммитятся и пушатся.
 6. Локальная LLM fallback (llama.cpp, компактная модель) — с учётом фактических ~7,7 GiB RAM обязательны тесты.
 7. Home Assistant + Zigbee2MQTT + координатор и инструменты HA.
 8. Персистентная история диалогов, голос (Whisper/Piper), React Web UI, Workflow Engine.
@@ -190,14 +190,16 @@ Home Assistant, Zigbee2MQTT, локальная LLM, голосовой стек
 ## 11. Шаблон стартового промпта для новой сессии OpenCode
 
 ```text
-Работаем в D:\work\AI_House (репозиторий проекта AI House, git не инициализирован).
-Сначала прочитай: AGENTS.md, docs/current-state.md (главный handoff-документ,
-дата актуализации указана в нём), затем профильные docs/ по задаче.
+Работаем в D:\work\AI_House (репозиторий проекта AI House, GitHub `anagamin/ai-home`,
+ветка `main`). Сначала прочитай: AGENTS.md, docs/current-state.md (главный
+handoff-документ, дата актуализации указана в нём), затем профильные docs/
+по задаче.
 
 Задача: <что нужно сделать>.
 
 Правила: сервер (192.168.1.89, /srv/ai-house/app) и VPS (185.92.74.135) — только
 через меня и только по явному подтверждению; секреты не коммитить и не логировать;
 факты сверять с docs/current-state.md, не выдумывать; после изменений обновить
-docs/current-state.md; в backend/ после изменений запускать pytest и ruff.
+docs/current-state.md; в backend/ после изменений запускать pytest и ruff;
+готовые изменения коммитить и пушить в origin main.
 ```

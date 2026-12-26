@@ -17,7 +17,7 @@ AI_House/
 └── scripts/               # вспомогательные скрипты — по мере этапов
 ```
 
-Фактически заполнены `docs/`, `backend/` и `infra/`; в `frontend/` — только AGENTS.md. **Git не инициализирован** (вопрос открыт); **серверные конфиги синхронизированы в `infra/` без секретов** (compose.yaml, Mosquitto, пример Frigate); `passwd`, `.env` и фактический `config.yml` Frigate — только на сервере в `/srv/ai-house/app` (см. `docs/current-state.md`).
+Фактически заполнены `docs/`, `backend/` и `infra/`; в `frontend/` — только AGENTS.md. **Git инициализирован**: remote `origin` `https://github.com/anagamin/ai-home.git`, ветка `main` (изменения коммитятся и пушатся в origin); **серверные конфиги синхронизированы в `infra/` без секретов** (compose.yaml, Mosquitto, пример Frigate); `passwd`, `.env` и фактический `config.yml` Frigate — только на сервере в `/srv/ai-house/app` (см. `docs/current-state.md`).
 
 Состав `backend/`: пакет `ai_house` (src-layout; модули `config.py`, `security.py`, `db.py`, `states.py`, `migrate.py`, `migrations/` (SQL 0001–0004), `frigate.py`, `intents.py`, `service.py`, `api.py`, `main.py`, `llm.py`, `tools.py`, `conversations.py`, `brain.py`, `telegram.py`, `telegram_bot.py`, `notifications.py`, `frigate_notifier.py`, временная статическая страница `static/index.html`), `tests/` (16 файлов, включая conftest.py; fake-провайдеры и `httpx.MockTransport`, без сети), `Dockerfile` (python:3.13.13-slim-trixie), `.env.example`. Подробности — в [backend/README.md](../backend/README.md).
 
@@ -46,10 +46,10 @@ AI_House/
 
 ## 4. Workflow разработки (OpenCode + SSH)
 
-- Основной режим: **разработка на основном ПК** с OpenCode, синхронизация через Git (репозиторий ещё не инициализирован — инициализация по решению владельца).
+- Основной режим: **разработка на основном ПК** с OpenCode, синхронизация через Git (GitHub `anagamin/ai-home`, ветка `main`; рабочий цикл — изменения → тесты → `git commit`/`git push origin main`).
 - **Новая сессия OpenCode** начинает с `AGENTS.md` и `docs/current-state.md` (там же — готовый шаблон стартового промпта), затем профильные docs по задаче.
 - Альтернатива: SSH-сессия OpenCode на сервере для задач эксплуатации (тогда особенно важно: без подтверждения владельца не перезапускать prod, не делать миграции/деплой).
-- Доступ к production ограничен: изменения через код/конфигурацию в репозитории (когда появится git), не ручные правки на сервере; порядок обновления backend — `docs/deployment.md`, раздел 0.1.
+- Доступ к production ограничен: изменения через код/конфигурацию в репозитории (remote `origin` — GitHub `anagamin/ai-home`), не ручные правки на сервере; порядок обновления backend — `docs/deployment.md`, раздел 0.1.
 - Большие задачи: исследование → план → подтверждение владельца → реализация (см. корневой `AGENTS.md`).
 
 ## 5. Проверки после изменений
