@@ -1,37 +1,58 @@
 # Развёртывание
 
-> **Статус: минимальный срез развёрнут и работает.** На сервере работают Mosquitto, Frigate, webchat и telegram-bot; бэкапы, HA, Z2M, PostgreSQL, локальная LLM и голосовой стек — ещё нет. Полная сводка фактов — `docs/current-state.md`; ниже — фактическое состояние и целевая схема.
+> **Статус: срез развёрнут и работает (6 сервисов, включая PostgreSQL); уведомления по модели эпизодов (фото + видео) задеплоены и проверены вживую.** На сервере работают Mosquitto, Frigate (с записью по событиям), PostgreSQL, webchat, telegram-bot и frigate-notifier; бэкапы (регулярные), HA, Z2M, локальная LLM и голосовой стек — ещё нет. Полная сводка фактов — `docs/current-state.md`; ниже — фактическое состояние и целевая схема.
 
 ## 0. Фактическое состояние (декабрь 2026)
 
-- **Сервер**: мини-ПК Intel N150, Debian 13.8, hostname `aihouse`, LAN IP `192.168.1.89`, пользователь `house`; SSH по ключам; Docker Engine + Compose; часы Europe/Moscow; данные в `/srv/ai-house`.
-- **Работает** (compose-проект `ai-house` в `/srv/ai-house/app`; **compose.yaml, `mosquitto/config/*`, `frigate/config/config.yml` и `.env` живут только на сервере, в репозиторий не синхронизированы** — синхронизация очищенных примеров в очереди шагов):
+- **Сервер**: мини-ПК Intel N150, Debian 13.8, hostname `aihouse`, LAN IP `192.168.1.89`, пользователь `house`; SSH по ключам; Docker Engine + Compose; часы Europe/Moscow; данные в `/srv/ai-house`. **Фактические RAM/диск: ~7,7 GiB RAM (+ swap) и 1,9 ТБ — расходятся с ранее заявленными 16 ГБ/512 ГБ (`docs/hardware.md`).**
+- **Работает** (compose-проект `ai-house` в `/srv/ai-house/app`; **compose-файл синхронизирован в репозиторий — `infra/compose.yaml` соответствует серверному**; конфиги Mosquitto — `infra/mosquitto/config/{mosquitto.conf,acl}`; Frigate — очищенный пример `infra/frigate/config/config.example.yml` с плейсхолдерами; `passwd` и `.env` — только на сервере, в репозиторий не входят):
   - `mosquitto` — `eclipse-mosquitto:2.0.23`, порт 1883 (LAN), данные в `/srv/ai-house/data/mosquitto`; MQTT-пользователь `frigate`, ACL `readwrite frigate/#`.
-  - `frigate` — `ghcr.io/blakeblackshear/frigate:0.18.4`, порт 8971 (HTTPS, самоподписанный сертификат), device `/dev/dri/renderD128`, `shm_size: 512mb`, `mem_limit: 3g`, VAAPI (`preset-vaapi`) + OpenVINO GPU; камеры `living_room` (зал) и `outdoor` (улица); детекция `person` и MQTT-счётчики работают; `record.enabled: false`, `snapshots.enabled: true`, `retain.default: 7` (снапшоты включены ради событий — без них `/api/events` пуст). Внутренний API `http://frigate:5000` (без auth) доступен только внутри docker-сети, порт не публикуется.
-  - `webchat` — сборка `./backend`, порт 8080, `env_file: .env`, healthcheck `/api/health`. Доступ: LAN `http://192.168.1.89:8080`, VPN `http://10.77.0.2:8080`.
-  - `telegram-bot` — сборка `./backend`, `command: ["python", "-m", "ai_house.telegram_bot"]`, без портов, `env_file: .env`; long polling через прокси VPS; работает (проверено владельцем).
-- **VPS (внешний доступ)**: Ubuntu 24.04, публичный IP `185.92.74.135`. WireGuard-хаб `wg0` `10.77.0.1/24` (ListenPort 51820, `ip_forward=1`, iptables `wg0→wg0 ACCEPT`); пиры: домашний сервер `10.77.0.2/32` (`AllowedIPs 10.77.0.0/24`, `PersistentKeepalive 25`), телефон `10.77.0.3/32` (split tunnel — только `10.77.0.0/24`). На VPS также `tinyproxy` (порт 8888, `Listen 10.77.0.1`, `Allow 10.77.0.2`, `ConnectPort 443`) — через него telegram-bot ходит в `api.telegram.org` (`TELEGRAM_PROXY_URL=http://10.77.0.1:8888`). С телефона по VPN доступны веб-чат (`http://10.77.0.2:8080`) и Frigate (`https://10.77.0.2:8971`).
+  - `frigate` — `ghcr.io/blakeblackshear/frigate:0.18.4`, порт 8971 (HTTPS, самоподписанный сертификат), device `/dev/dri/renderD128`, `shm_size: 512mb`, `mem_limit: 3g`, VAAPI (`preset-vaapi`) + OpenVINO GPU; камеры `living_room` (зал, detect fps 5) и `outdoor` (улица, detect fps 5 640×720); `objects.track` — 19 лейблов (без `truck` — модель `ssdlite_mobilenet_v2` его не поддерживает), стартовые `objects.filters`, `review.alerts.labels: [person, car, dog, cat, bird]`; `record.enabled: true` (роли `[detect, record]` на одном input — пишутся detect-потоки living_room 640×368 и outdoor 640×720, HEVC, `-c copy`; сегменты только вокруг событий — continuous/motion days=0; retention alerts/detections 10 дней, mode motion; проверено 26.12.2026 через `/api/config`, записи появились), `snapshots.enabled: true`, `retain.default: 7`, `snapshots.quality: 90`. Внутренний API `http://frigate:5000` (без auth) доступен только внутри docker-сети, порт не публикуется.
+  - `postgres` — `postgres:18.6-trixie`, контейнер `ai-house-postgres`; порт 5432 **не публикуется** (только docker-сеть); том `/srv/ai-house/data/postgresql:/var/lib/postgresql` (в образах PostgreSQL 18+ `PGDATA` в `/var/lib/postgresql/<major>/docker`, поэтому монтируется `/var/lib/postgresql` целиком); healthcheck `pg_isready`, `mem_limit: 512m`, logging json-file 10m×3.
+  - `webchat` — сборка `./backend`, порт 8080, `env_file: .env`, healthcheck `/api/health`; `depends_on`: postgres (`service_healthy`), frigate. Доступ: LAN `http://192.168.1.89:8080`, VPN `http://10.77.0.2:8080`.
+  - `telegram-bot` — сборка `./backend`, `command: ["python", "-m", "ai_house.telegram_bot"]`, без портов, `env_file: .env`, `depends_on`: postgres (healthy), frigate; long polling через прокси VPS; работает (проверено владельцем).
+  - `frigate-notifier` — сборка `./backend`, `command: ["python", "-m", "ai_house.frigate_notifier"]`, без портов, `env_file: .env`, `mem_limit: 192m`, `depends_on`: frigate + postgres (healthy); воркер уведомлений о детекциях Frigate → Telegram (REST polling, модель эпизодов: фото в начале каждого 60-с эпизода + видео за эпизод). **Доставка проверена вживую 26.12.2026** (фото и видео доставлены, владелец подтвердил).
+- **VPS (внешний доступ)**: Ubuntu 24.04, публичный IP `185.92.74.135`. WireGuard-хаб `wg0` `10.77.0.1/24` (ListenPort 51820, `ip_forward=1`, iptables `wg0→wg0 ACCEPT`); пиры: домашний сервер `10.77.0.2/32` (`AllowedIPs 10.77.0.0/24`, `PersistentKeepalive 25`), телефон `10.77.0.3/32` (split tunnel — только `10.77.0.0/24`). На VPS также `tinyproxy` (порт 8888, `Listen 10.77.0.1`, `Allow 10.77.0.2`, `ConnectPort 443`) — через него telegram-bot и frigate-notifier ходят в `api.telegram.org` (`TELEGRAM_PROXY_URL=http://10.77.0.1:8888`). С телефона по VPN доступны веб-чат (`http://10.77.0.2:8080`) и Frigate (`https://10.77.0.2:8971`).
 - **Env на сервере** (`/srv/ai-house/app/.env`): имена и безопасные значения — в `docs/current-state.md` (раздел 5), полный аннотированный список — в [backend/.env.example](../backend/.env.example). Секреты — только на сервере.
-- **Нет**: Home Assistant, Zigbee2MQTT, PostgreSQL, go2rtc, локальной LLM, голосового стека; **бэкапы не настроены**. Нагрузочные тесты не проводились. git в репозитории не инициализирован.
+- **Миграции БД**: инструмент `python -m ai_house.migrate` (таблица `schema_migrations`, advisory lock, sha256-checksum, forward-only, каждая миграция в транзакции, повторный запуск идемпотентен). Применены `0001_app_states.sql`, `0002_frigate_notifications.sql`, `0003_delivery_status_default.sql`, `0004_notification_episodes.sql` (эпизоды уведомлений: таблицы `frigate_event_episodes`/`frigate_media_deliveries`; старые queued-receipts и `frigate_notification_deliveries` удалены) и `0005_episode_safety.sql` (исправления по независимому ревью: нормализация `ended_at` закрытых эпизодов, `false_positive` в CHECK `end_reason`). **Миграции forward-only; откат кода зависит от целевого образа**: (i) откат на образ, собранный после 0004, но до 0005, совместим со схемой 0005, но запускать `python -m ai_house.migrate` из такого кода нельзя — мигратор упадёт с ошибкой unknown_in_db (в `schema_migrations` есть запись 0005, которой нет в старом коде); (ii) откат на образ до 0004 (со старой таблицей доставок) требует восстановления БД из бэкапа — 0004 удалила таблицу `frigate_notification_deliveries`, которую ждёт старый воркер.
+- **Бэкапы для отката** (разовые, перед каждым изменением 26.12.2026): `pre-20261226T005743Z` (compose.yaml, `.env`, frigate-config.yml, backend-backup.tar.gz), `pre-review-fix/`, `pre-active-events/`, `pre-video-episodes/`, `pre-episode-fixes/`, `pre-episode-final/` (исправления второго ревью эпизодов: M1/M2, m1–m5 — compose, `.env`, конфиг Frigate, backend tar). Регулярные бэкапы **не настроены**.
+- **Нет**: Home Assistant, Zigbee2MQTT, go2rtc, локальной LLM, голосового стека, регулярных бэкапов. Нагрузочные тесты не проводились. git в репозитории не инициализирован.
 
 ### 0.1. Порядок обновления backend на сервере (выполняет владелец)
 
 1. Скопировать изменённые файлы `backend/` на сервер (например, `scp` в `/srv/ai-house/app/backend/`).
 2. При необходимости обновить `/srv/ai-house/app/.env` (новые переменные — сначала добавить в `backend/.env.example` в репозитории).
-3. Пересобрать и перезапустить зависящие сервисы (по одному, с проверкой healthcheck после каждого):
+3. Пересобрать образ и применить миграции (при изменениях схемы БД):
 
    ```bash
    cd /srv/ai-house/app
-   docker compose up -d --build --force-recreate webchat telegram-bot
+   docker compose build webchat
+   docker compose run --rm --no-deps webchat python -m ai_house.migrate
    ```
 
-4. Проверить: `GET /api/health` у webchat; логи `docker compose logs -f telegram-bot` (токена в логах быть не должно).
+4. Пересоздать зависящие сервисы (по одному, с проверкой healthcheck после каждого):
 
-Изменения серверных конфигов (compose, mosquitto, frigate) — только владелец; после стабилизации синхронизировать очищенные копии в репозиторий (`infra/`).
+   ```bash
+   docker compose up -d --force-recreate webchat telegram-bot frigate-notifier
+   ```
+
+5. Проверить: `GET /api/health` у webchat; логи `docker compose logs -f telegram-bot frigate-notifier` (секретов в логах быть не должно); при наличии новых миграций — их идемпотентность (повторный `migrate` ничего не меняет).
+
+Изменения серверных конфигов (compose, mosquitto, frigate) — только владелец; после изменения синхронизировать очищенные копии в репозиторий (`infra/`).
+
+### 0.2. Применение конфигурации Frigate
+
+Фактический `config.yml` с учётными данными живёт на сервере (`/srv/ai-house/app/frigate/config/config.yml`); в репозитории — очищенный пример `infra/frigate/config/config.example.yml` (плейсхолдеры `<RTSP_USER>`/`<RTSP_PASSWORD>`/`<MQTT_PASSWORD>` вместо секретов). Порядок изменения (владелец):
+
+1. Отредактировать `config.yml` на сервере по образцу примера (подставив реальные учётные данные).
+2. `docker compose restart frigate`.
+3. Проверить в UI Frigate (`https://10.77.0.2:8971`) детекцию новых лейблов и подстроить пороги `objects.filters` по реальным кадрам; после изменения синхронизировать пример в `infra/`.
+
+Per-camera `objects.track` в Frigate 0.18 не задаётся (он заменяет глобальный список) — состав лейблов управляется глобальным `objects.track`.
 
 ## 1. Целевая платформа
 
-- **ОС**: Debian Minimal на мини-ПК Intel N150 (16 ГБ RAM, SSD 512 ГБ) — фактически установлена Debian 13.8 (см. раздел 0).
+- **ОС**: Debian Minimal на мини-ПК Intel N150 — фактически установлена Debian 13.8; фактические RAM/диск (~7,7 GiB / 1,9 ТБ) — см. раздел 0 и `docs/hardware.md`.
 - **Контейнеры**: Docker Engine + Docker Compose.
 - **Доступ**: SSH по ключам (парольный вход отключён); удалённый доступ — через VPN.
 - Обновления ОС и образов — плановые, с проверкой бэкапов перед обновлением.
@@ -71,7 +92,7 @@
 
 ### 5.1. Пример сервиса telegram-bot
 
-Telegram-бот использует тот же Docker-образ, что и веб-чат, — меняется только команда. Полный compose-файл живёт на сервере (`/srv/ai-house/app/compose.yaml`) и в репозиторий пока не синхронизирован; пример сервиса для него:
+Telegram-бот использует тот же Docker-образ, что и веб-чат, — меняется только команда. Актуальный полный compose-файл синхронизирован в репозиторий: [`infra/compose.yaml`](../infra/compose.yaml) (совпадает с серверным `/srv/ai-house/app/compose.yaml`). Фрагмент сервиса:
 
 ```yaml
 services:
@@ -81,6 +102,8 @@ services:
     env_file: .env
     depends_on:
       - frigate
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
     logging:
       driver: json-file
@@ -115,6 +138,8 @@ services:
 - Обновления HA и Frigate — с чтением breaking changes их официальной документации.
 
 ## 8. Бэкапы
+
+**Текущее состояние: регулярные бэкапы не настроены.** Есть только разовые snapshot'ы для отката на самом сервере (серия от 26.12.2026: `/srv/ai-house/backups/pre-20261226T005743Z`, `pre-review-fix/`, `pre-active-events/`, `pre-video-episodes/`, `pre-episode-fixes/`, `pre-episode-final/` — compose, `.env`, конфиги Frigate, backend tar) — они не являются регулярным бэкапом и живут на том же носителе. Настройка регулярных бэкапов, включая PostgreSQL, — приоритетный следующий шаг (`docs/current-state.md`, раздел 9).
 
 Что копируется (регулярно, по расписанию):
 

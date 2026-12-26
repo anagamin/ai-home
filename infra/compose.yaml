@@ -1,0 +1,154 @@
+# Compose-проект ai-house — production-версия, синхронизированная с сервером
+# (/srv/ai-house/app, мини-ПК Intel N150, Debian 13.8) + изменения текущего этапа:
+# добавлены сервисы postgres и frigate-notifier.
+#
+# Секреты передаются через переменные окружения (файл .env в каталоге проекта
+# при запуске `docker compose up`); в этот файл их не писать.
+# build.context: ./backend — относительно каталога этого compose-файла на сервере
+# (в /srv/ai-house/app/backend лежит копия backend/ из репозитория).
+
+name: ai-house
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.0.23
+    container_name: ai-house-mosquitto
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mosquitto/config:/mosquitto/config:ro
+      - /srv/ai-house/data/mosquitto:/mosquitto/data
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  frigate:
+    image: ghcr.io/blakeblackshear/frigate:0.18.4
+    container_name: ai-house-frigate
+    restart: unless-stopped
+    stop_grace_period: 30s
+    depends_on:
+      - mosquitto
+    shm_size: "512mb"
+    mem_limit: 3g
+    devices:
+      - /dev/dri/renderD128:/dev/dri/renderD128
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./frigate/config:/config
+      - /srv/ai-house/media/frigate:/media/frigate
+      - type: tmpfs
+        target: /tmp/cache
+        tmpfs:
+          size: 1000000000
+    ports:
+      - "8971:8971"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  postgres:
+    # В PostgreSQL 18+ данные лежат в /var/lib/postgresql/<major>/docker,
+    # поэтому том монтируется в /var/lib/postgresql (не в .../data, как в 17-).
+    image: postgres:18.6-trixie
+    container_name: ai-house-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ai_house}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_house}
+      # Пароль берётся из .env при интерполяции compose; без него compose
+      # откажется стартовать. env_file для postgres намеренно не используется,
+      # чтобы не передавать в контейнер остальные переменные .env.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    volumes:
+      - /srv/ai-house/data/postgresql:/var/lib/postgresql
+    # Порт наружу не публикуется: БД доступна только внутри docker-сети.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ai_house} -d ${POSTGRES_DB:-ai_house}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    mem_limit: 512m
+    shm_size: "128mb"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  webchat:
+    build:
+      context: ./backend
+    container_name: ai-house-webchat
+    restart: unless-stopped
+    depends_on:
+      frigate:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    ports:
+      - "8080:8080"
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=2)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  telegram-bot:
+    build:
+      context: ./backend
+    container_name: ai-house-telegram
+    restart: unless-stopped
+    command: ["python", "-m", "ai_house.telegram_bot"]
+    depends_on:
+      frigate:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  frigate-notifier:
+    # Уведомления о событиях Frigate (модуль backend; env-переменные
+    # FRIGATE_NOTIFY_* — см. backend/.env.example).
+    build:
+      context: ./backend
+    container_name: ai-house-frigate-notifier
+    restart: unless-stopped
+    command: ["python", "-m", "ai_house.frigate_notifier"]
+    depends_on:
+      frigate:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    # Без портов: сам опрашивает Frigate API и пишет в БД.
+    # Запас поверх фактического ~33 МиБ (импорт модулей, снимки событий).
+    mem_limit: 192m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

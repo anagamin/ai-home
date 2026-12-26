@@ -7,6 +7,7 @@ import json
 import re
 
 from conftest import (
+    DEFAULT_TEST_STATES,
     FakeAIProvider,
     FakeCameraGateway,
     call_turn,
@@ -19,6 +20,7 @@ from ai_house.brain import answer_with_ai
 from ai_house.conversations import ConversationStore
 from ai_house.frigate import CameraUnavailableError
 from ai_house.llm import AIUnavailableError
+from ai_house.states import InMemoryStateStore, StatesUnavailableError
 
 
 def brain_answer(
@@ -29,6 +31,7 @@ def brain_answer(
     settings=None,
     conversation_id: str | None = None,
     conversations: ConversationStore | None = None,
+    states: InMemoryStateStore | None = None,
 ):
     return asyncio.run(
         answer_with_ai(
@@ -38,6 +41,7 @@ def brain_answer(
             frigate or FakeCameraGateway(),
             ai,
             conversations or ConversationStore(),
+            states or InMemoryStateStore(dict(DEFAULT_TEST_STATES)),
         )
     )
 
@@ -108,7 +112,7 @@ def test_describe_camera_for_allowed_camera() -> None:
     assert frigate.frame_requests == ["living_room"]
     assert ai.image_calls == [(b"frame:living_room", "image/webp", "Что происходит в зале?")]
     tool_names = [spec["function"]["name"] for spec in ai.chat_calls[0][1]]
-    assert tool_names == ["count_people", "describe_camera"]
+    assert tool_names == ["count_people", "describe_camera", "get_home_states", "set_watch_home"]
 
 
 def test_describe_camera_not_offered_when_allowlist_empty() -> None:
@@ -116,7 +120,7 @@ def test_describe_camera_not_offered_when_allowlist_empty() -> None:
     answer = brain_answer("Что сейчас в зале?", ai=ai)
     assert answer.status == "ok"
     tool_names = [spec["function"]["name"] for spec in ai.chat_calls[0][1]]  # type: ignore[index]
-    assert tool_names == ["count_people"]
+    assert tool_names == ["count_people", "get_home_states", "set_watch_home"]
     assert ai.image_calls == []
 
 
@@ -290,3 +294,133 @@ def test_tool_frigate_error_reported_to_model() -> None:
         "camera": "outdoor",
         "error": "камера недоступна или Frigate не отвечает",
     }
+
+
+# --- Состояния дома: LLM-путь через инструменты и детерминированный fallback ---
+
+
+def test_llm_set_watch_home_enables() -> None:
+    states = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    ai = FakeAIProvider(
+        [
+            call_turn(tool_call("set_watch_home", '{"enabled": true}')),
+            text_turn("Слежение за домом включено."),
+        ]
+    )
+    answer = brain_answer("Следи за домом", ai=ai, states=states)
+    assert answer.status == "ok"
+    assert answer.reply == "Слежение за домом включено."
+    assert asyncio.run(states.get_state("watch_home")).value is True
+    result = json.loads(str(tool_messages(ai.chat_calls[1][0])[0]["content"]))
+    assert result["ok"] is True
+    assert result["state"]["key"] == "watch_home"
+    assert result["state"]["value"] is True
+
+
+def test_llm_set_watch_home_disables() -> None:
+    states = InMemoryStateStore({"watch_home": True})
+    ai = FakeAIProvider(
+        [
+            call_turn(tool_call("set_watch_home", '{"enabled": false}')),
+            text_turn("Слежение за домом выключено."),
+        ]
+    )
+    answer = brain_answer("Перестань следить за домом", ai=ai, states=states)
+    assert answer.status == "ok"
+    assert asyncio.run(states.get_state("watch_home")).value is False
+    result = json.loads(str(tool_messages(ai.chat_calls[1][0])[0]["content"]))
+    assert result["state"]["value"] is False
+
+
+def test_llm_get_home_states_answers_question() -> None:
+    states = InMemoryStateStore({"watch_home": True})
+    ai = FakeAIProvider(
+        [
+            call_turn(tool_call("get_home_states", "{}")),
+            text_turn("Да, слежение за домом включено."),
+        ]
+    )
+    answer = brain_answer("Ты следишь за домом?", ai=ai, states=states)
+    assert answer.status == "ok"
+    result = json.loads(str(tool_messages(ai.chat_calls[1][0])[0]["content"]))
+    assert result["ok"] is True
+    assert result["states"]["watch_home"]["value"] is True
+
+
+def test_no_ai_enable_watch_home() -> None:
+    states = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    answer = brain_answer("Следи за домом", ai=None, states=states)
+    assert answer.status == "ok"
+    assert answer.reply == (
+        "Да, слежение за домом включено: уведомления о детекциях Frigate "
+        "будут приходить в Telegram."
+    )
+    assert asyncio.run(states.get_state("watch_home")).value is True
+
+
+def test_ai_error_falls_back_to_disable_watch_home() -> None:
+    states = InMemoryStateStore({"watch_home": True})
+    ai = FakeAIProvider([AIUnavailableError("нет сети")])
+    answer = brain_answer("Перестань следить", ai=ai, states=states)
+    assert answer.status == "ok"
+    assert answer.reply == "Слежение за домом выключено: уведомления приходить не будут."
+    assert asyncio.run(states.get_state("watch_home")).value is False
+
+
+def test_no_ai_watch_home_status_question_on() -> None:
+    states = InMemoryStateStore({"watch_home": True})
+    answer = brain_answer("Ты следишь за домом?", ai=None, states=states)
+    assert answer.status == "ok"
+    assert answer.reply == "Да, слежение за домом включено."
+
+
+def test_no_ai_watch_home_status_question_off() -> None:
+    states = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    answer = brain_answer("Включена ли сигнализация?", ai=None, states=states)
+    assert answer.status == "ok"
+    assert answer.reply == "Нет, слежение за домом выключено."
+
+
+def test_no_ai_watch_home_action_store_error() -> None:
+    states = InMemoryStateStore(
+        dict(DEFAULT_TEST_STATES), failure=StatesUnavailableError("БД недоступна")
+    )
+    answer = brain_answer("Включи охрану", ai=None, states=states)
+    assert answer.status == "error"
+    assert answer.reply == ("Не удалось изменить состояние: хранилище состояний недоступно.")
+
+
+def test_no_ai_watch_home_status_store_error() -> None:
+    states = InMemoryStateStore(
+        dict(DEFAULT_TEST_STATES), failure=StatesUnavailableError("БД недоступна")
+    )
+    answer = brain_answer("Слежение включено?", ai=None, states=states)
+    assert answer.status == "error"
+    assert answer.reply == (
+        "Не удалось проверить состояние: хранилище состояний недоступно. "
+        "Текущее состояние неизвестно."
+    )
+
+
+def test_fallback_watch_home_answer_saved_to_history() -> None:
+    conversations = ConversationStore()
+    states = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    ai = FakeAIProvider([AIUnavailableError("нет сети")])
+    answer = brain_answer(
+        "Следи за домом",
+        ai=ai,
+        states=states,
+        conversations=conversations,
+        conversation_id="conv-1",
+    )
+    assert answer.status == "ok"
+    assert conversations.get("conv-1") == [
+        {"role": "user", "content": "Следи за домом"},
+        {
+            "role": "assistant",
+            "content": (
+                "Да, слежение за домом включено: уведомления о детекциях Frigate "
+                "будут приходить в Telegram."
+            ),
+        },
+    ]

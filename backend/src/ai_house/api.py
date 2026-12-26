@@ -12,18 +12,30 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ai_house.brain import answer_with_ai
 from ai_house.config import Settings
 from ai_house.conversations import ConversationStore
+from ai_house.db import Database
 from ai_house.frigate import CameraGateway, FrigateClient
 from ai_house.llm import AIProvider, DeepSeekProvider
 from ai_house.security import COOKIE_NAME, create_session_token, verify_session_token
+from ai_house.states import (
+    STATE_DEFINITIONS,
+    HomeState,
+    PostgresStateStore,
+    StateError,
+    StateStore,
+    UnknownStateError,
+)
 
 _STATIC_DIR = Path(__file__).parent / "static"
 
 _FAILED_LOGIN_DELAY_SECONDS = 0.3
+
+_STORE_UNAVAILABLE_DETAIL = "Хранилище состояний недоступно"
+_UNKNOWN_STATE_DETAIL = "Неизвестное состояние"
 
 
 class LoginRequest(BaseModel):
@@ -53,17 +65,58 @@ class ChatResponse(BaseModel):
     status: Literal["ok", "partial", "error"]
 
 
+class StateItem(BaseModel):
+    """Состояние дома: значение плюс описание из реестра."""
+
+    key: str
+    value_type: Literal["boolean"]
+    value: bool
+    title: str
+    description: str
+    updated_at: str  # ISO 8601 UTC, например 2026-12-26T12:00:00+00:00
+
+
+class StatesResponse(BaseModel):
+    states: list[StateItem]
+
+
+class StateUpdateRequest(BaseModel):
+    """Тело PATCH /api/states/{key}: строго bool, лишние поля запрещены."""
+
+    value: StrictBool
+    model_config = ConfigDict(extra="forbid")
+
+
+class StateResponse(BaseModel):
+    state: StateItem
+
+
+def _state_item(state: HomeState) -> StateItem:
+    definition = STATE_DEFINITIONS[state.key]
+    return StateItem(
+        key=state.key,
+        value_type=definition.value_type,
+        value=state.value,
+        title=definition.title,
+        description=definition.description,
+        updated_at=state.updated_at.isoformat(),
+    )
+
+
 def create_app(
     settings: Settings | None = None,
     frigate: CameraGateway | None = None,
     ai: AIProvider | None = None,
     conversations: ConversationStore | None = None,
+    states: StateStore | None = None,
 ) -> FastAPI:
     """Создаёт приложение веб-чата.
 
-    settings, frigate, ai и conversations можно подставить явно (тесты). По умолчанию:
-    настройки из окружения; FrigateClient и — при непустом LLM_API_KEY — DeepSeekProvider
-    (оба закрываются в lifespan); история — новый ConversationStore в памяти.
+    settings, frigate, ai, conversations и states можно подставить явно (тесты).
+    По умолчанию: настройки из окружения; FrigateClient и — при непустом
+    LLM_API_KEY — DeepSeekProvider (оба закрываются в lifespan); история — новый
+    ConversationStore в памяти; состояния — PostgresStateStore с ленивым
+    подключением (пул по первому обращению, закрывается в lifespan).
     """
     app_settings = settings if settings is not None else Settings.from_env()
     own_frigate: FrigateClient | None = None
@@ -88,6 +141,14 @@ def create_app(
 
     store = ConversationStore() if conversations is None else conversations
 
+    own_database: Database | None = None
+    state_store: StateStore
+    if states is None:
+        own_database = Database(app_settings)
+        state_store = PostgresStateStore(own_database)
+    else:
+        state_store = states
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         yield
@@ -95,6 +156,8 @@ def create_app(
             await own_frigate.aclose()
         if own_ai is not None:
             await own_ai.aclose()
+        if own_database is not None:
+            await own_database.close()
 
     app = FastAPI(title="AI House Web Chat", lifespan=lifespan)
 
@@ -154,7 +217,31 @@ def create_app(
             camera_gateway,
             ai_provider,
             store,
+            state_store,
         )
         return ChatResponse(reply=answer.reply, status=answer.status)
+
+    @app.get("/api/states")
+    async def list_states(_: None = Depends(require_auth)) -> StatesResponse:
+        try:
+            items = await state_store.list_states()
+        except StateError:
+            raise HTTPException(status_code=503, detail=_STORE_UNAVAILABLE_DETAIL) from None
+        return StatesResponse(states=[_state_item(item) for item in items])
+
+    @app.patch("/api/states/{key}")
+    async def set_state(
+        key: str, body: StateUpdateRequest, _: None = Depends(require_auth)
+    ) -> StateResponse:
+        # Неизвестный ключ не должен даже обращаться к хранилищу.
+        if key not in STATE_DEFINITIONS:
+            raise HTTPException(status_code=404, detail=_UNKNOWN_STATE_DETAIL)
+        try:
+            state = await state_store.set_boolean(key, body.value)
+        except UnknownStateError:
+            raise HTTPException(status_code=404, detail=_UNKNOWN_STATE_DETAIL) from None
+        except StateError:
+            raise HTTPException(status_code=503, detail=_STORE_UNAVAILABLE_DETAIL) from None
+        return StateResponse(state=_state_item(state))
 
     return app

@@ -2,7 +2,19 @@
 
 Правила для работы с Docker Compose и инфраструктурой. Общие правила — в корневом [AGENTS.md](../AGENTS.md); развёртывание — в [docs/deployment.md](../docs/deployment.md), оборудование и бюджет RAM — в [docs/hardware.md](../docs/hardware.md).
 
-**Статус (актуально: 26.12.2026): развёрнуто и работает на сервере; серверные конфиги пока не в репозитории.** В compose-проекте `ai-house` на сервере (`/srv/ai-house/app`, мини-ПК N150, Debian 13.8) фактически работают: `eclipse-mosquitto:2.0.23` (:1883, пользователь `frigate`, ACL `frigate/#`); `ghcr.io/blakeblackshear/frigate:0.18.4` (:8971 HTTPS с самоподписанным сертификатом; VAAPI + OpenVINO GPU, `/dev/dri/renderD128`, `shm_size: 512mb`, `mem_limit: 3g`; камеры `living_room`/`outdoor`; запись выключена, снапшоты включены, retention 7; внутренний API :5000 не публикуется); `webchat` (сборка `./backend`, :8080, healthcheck `/api/health`); `telegram-bot` (тот же образ, `python -m ai_house.telegram_bot`, без портов). Внешний доступ — WireGuard-хаб на VPS (`10.77.0.1/24`, домашний сервер `10.77.0.2`, телефон `10.77.0.3`) + `tinyproxy` на VPS (`10.77.0.1:8888`, только `ConnectPort 443`, `Allow 10.77.0.2`) для доступа telegram-bot к `api.telegram.org`. **Compose-файл, конфиги mosquitto/frigate и `.env` живут только на сервере и в репозиторий не синхронизированы** (синхронизация очищённых примеров — в очереди шагов, [../docs/current-state.md](../docs/current-state.md)). Home Assistant, Zigbee2MQTT, PostgreSQL, go2rtc, голосовой стек — не развёрнуты; бэкапы не настроены. Всё ниже — целевые правила.
+**Статус (актуально: 26.12.2026): развёрнуто и работает на сервере; серверные конфиги синхронизированы в этот каталог.** В compose-проекте `ai-house` на сервере (`/srv/ai-house/app`, мини-ПК N150, Debian 13.8) фактически работают 6 сервисов: `eclipse-mosquitto:2.0.23` (порт 1883 публикуется на **всех интерфейсах хоста**, включая LAN и WireGuard; пользователь `frigate`, ACL `frigate/#`; healthcheck нет); `ghcr.io/blakeblackshear/frigate:0.18.4` (:8971 HTTPS с самоподписанным сертификатом; VAAPI + OpenVINO GPU, `/dev/dri/renderD128`, `shm_size: 512mb`, `mem_limit: 3g`; healthcheck встроен в образ — контейнер healthy; камеры `living_room`/`outdoor`; 19 лейблов + стартовые `objects.filters`; запись включена — `record.enabled: true`, роли `[detect, record]`, пишутся detect-потоки, сегменты только вокруг событий, retention alerts/detections 10 дней; снапшоты включены, retain 7, quality 90; внутренний API :5000 не публикуется); `postgres:18.6-trixie` (контейнер `ai-house-postgres`; порт 5432 **не публикуется**, только docker-сеть; том `/srv/ai-house/data/postgresql`, healthcheck `pg_isready` в compose, `mem_limit: 512m`); `webchat` (сборка `./backend`, :8080, healthcheck `/api/health` в compose); `telegram-bot` (тот же образ, `python -m ai_house.telegram_bot`, без портов, healthcheck нет); `frigate-notifier` (тот же образ, `python -m ai_house.frigate_notifier`, без портов, `mem_limit: 192m`, healthcheck нет). В compose healthcheck настроен у `postgres` и `webchat` (у frigate — встроенный в образ; у mosquitto/telegram-bot/frigate-notifier — нет). Webchat/telegram-bot зависят от postgres (`service_healthy`) и frigate; notifier — от frigate + postgres (healthy). Внешний доступ — WireGuard-хаб на VPS (`10.77.0.1/24`, домашний сервер `10.77.0.2`, телефон `10.77.0.3`) + `tinyproxy` на VPS (`10.77.0.1:8888`, только `ConnectPort 443`, `Allow 10.77.0.2`) для доступа telegram-bot к `api.telegram.org`. **Compose-файл и конфиги сервера синхронизированы в этот каталог** (см. раздел «Структура каталога» ниже и [README.md](README.md)); `passwd` и `.env` — только на сервере, в репозиторий не входят. Home Assistant, Zigbee2MQTT, go2rtc, голосовой стек — не развёрнуты; регулярные бэкапы не настроены (есть разовые snapshot'ы для отката изменений 26.12.2026, последний — `/srv/ai-house/backups/pre-video-episodes/`: compose, `.env`, конфиг Frigate, backend tar). Всё ниже — целевые правила.
+
+## Структура каталога (синхронизировано с сервером)
+
+| Файл | Что это |
+|---|---|
+| `compose.yaml` | Production-версия compose-проекта `ai-house`; соответствует серверному `/srv/ai-house/app/compose.yaml` |
+| `frigate/config/config.example.yml` | Очищенный пример конфига Frigate 0.18.4: RTSP-учётные данные и MQTT-пароль заменены на плейсхолдеры `<RTSP_USER>`/`<RTSP_PASSWORD>`/`<MQTT_PASSWORD>`; пороги `objects.filters` — стартовые, подбираются по реальным кадрам |
+| `mosquitto/config/mosquitto.conf` | Копия серверного конфига Mosquitto 2.0.23 |
+| `mosquitto/config/acl` | ACL: пользователь `frigate`, `topic readwrite frigate/#` |
+| [README.md](README.md) | Соотношение файлов с сервером, env-переменные новых сервисов, порядок внедрения изменений |
+
+**НЕ коммитятся** (живут только на сервере): `mosquitto/config/passwd` (хэши паролей), `.env` (все секреты; в репозитории его заменяет [../backend/.env.example](../backend/.env.example)), фактический `frigate/config/config.yml` с учётными данными камер.
 
 ## Docker Compose: базовые правила
 
@@ -14,8 +26,8 @@
 
 ## Ресурсы и надёжность
 
-- **Ограничения CPU/RAM для тяжёлых сервисов** (Frigate, llama.cpp, Whisper) — в рамках бюджета RAM сервера (~10–13,2 ГБ из 16 на весь стек, см. [docs/hardware.md](../docs/hardware.md)); иначе один сервис может положить остальные.
-- Healthchecks — для всех долгоживущих сервисов; restart-политики (`restart: unless-stopped` или эквивалент).
+- **Ограничения CPU/RAM для тяжёлых сервисов** (Frigate, llama.cpp, Whisper) — в рамках бюджета RAM сервера (фактически **~7,7 GiB**; целевой стек ~10–13,2 ГБ не помещается, см. [docs/hardware.md](../docs/hardware.md)); иначе один сервис может положить остальные.
+- Healthchecks — для всех долгоживущих сервисов; restart-политики (`restart: unless-stopped` или эквивалент). Сейчас в compose healthcheck задан у `postgres` и `webchat`; у `frigate` — встроенный в образ; у `mosquitto`/`telegram-bot`/`frigate-notifier` — целевое правило, ещё не выполнено.
 - Логирование: `logging: driver: json-file` с `max-size`/`max-file` **для каждого сервиса** (лимиты — по [docs/data-retention.md](../docs/data-retention.md)).
 
 Пример фрагмента (принцип, без версий):
@@ -65,4 +77,4 @@ services:
 
 ## Проверки
 
-Валидация compose-файлов и подобные проверки будут добавлены при появлении файлов. Сейчас — не выдумывайте команды и результаты проверок; в отчёте указывайте, что именно не проверено и почему.
+Файлы каталога существуют; синтаксис YAML всех файлов проверен (Python + PyYAML, см. [README.md](README.md)). `docker compose config` на машине репозитория не запускался: docker недоступен в окружении разработки, а `build.context: ./backend` относительно `infra/` указывает на несуществующий `infra/backend` (пути верны только на сервере, где compose лежит в `/srv/ai-house/app`). Перед применением изменений на сервере владельцу стоит выполнить `docker compose config -q` уже в `/srv/ai-house/app`. Не выдумывайте результаты проверок; в отчёте указывайте, что именно не проверено и почему.

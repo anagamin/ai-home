@@ -10,17 +10,19 @@ from datetime import datetime
 from ai_house.config import Settings
 from ai_house.conversations import ConversationStore
 from ai_house.frigate import CameraGateway
-from ai_house.intents import parse_count_request
+from ai_house.intents import parse_count_request, parse_watch_home_request
 from ai_house.llm import CHAT_SYSTEM_PROMPT, AIError, AIProvider, AssistantTurn, ToolCall
-from ai_house.service import ChatAnswer, answer_chat
+from ai_house.service import ChatAnswer, answer_chat, answer_watch_home
+from ai_house.states import StateStore
 from ai_house.tools import execute_tool, tool_specs
 
 logger = logging.getLogger(__name__)
 
 _AI_UNAVAILABLE_REPLY = "AI-мозг сейчас недоступен. Попробуйте позже."
 _NO_AI_HINT = (
-    "AI-мозг сейчас недоступен. Пока я могу только считать людей: "
-    "спросите, например, «Сколько человек в зале?»."
+    "AI-мозг сейчас недоступен. Пока я могу считать людей и управлять слежением "
+    "за домом: спросите, например, «Сколько человек в зале?», или скажите "
+    "«Следи за домом» / «Перестань следить»."
 )
 _TOO_MANY_ROUNDS_REPLY = (
     "Не получилось завершить ответ: слишком много шагов. Попробуйте переформулировать вопрос."
@@ -59,6 +61,7 @@ async def _run_tool(
     frigate: CameraGateway,
     ai: AIProvider,
     cloud_vision_cameras: frozenset[str],
+    states: StateStore,
 ) -> str:
     """Выполняет инструмент; сбой не роняет запрос — модель получает честную ошибку."""
     try:
@@ -68,6 +71,7 @@ async def _run_tool(
             frigate=frigate,
             ai=ai,
             cloud_vision_cameras=cloud_vision_cameras,
+            states=states,
         )
     except Exception as exc:  # сбой инструмента не должен ронять весь запрос
         logger.warning("Инструмент %s завершился сбоем (%s)", call.name, type(exc).__name__)
@@ -83,37 +87,53 @@ async def answer_with_ai(
     frigate: CameraGateway,
     ai: AIProvider | None,
     conversations: ConversationStore,
+    states: StateStore,
 ) -> ChatAnswer:
     """Ответ на сообщение пользователя.
 
-    Основной путь — LLM с инструментами; при её отсутствии или сбое — детерминированный
-    подсчёт людей (для вопросов о людях) или честное сообщение об ограничении.
-    Обмен сохраняется в историю при статусе ok/partial (включая fallback).
+    Основной путь — LLM с инструментами; при её отсутствии или сбое —
+    детерминированные ответы (подсчёт людей, слежение за домом) или честное
+    сообщение об ограничении. Обмен сохраняется в историю при статусе
+    ok/partial (включая fallback).
     """
     started = time.monotonic()
     if ai is None:
-        answer = await _answer_without_ai(text, frigate)
+        answer = await _answer_without_ai(text, frigate, states)
     else:
         answer = await _answer_with_llm(
-            text, conversation_id, settings, frigate, ai, conversations, started
+            text, conversation_id, settings, frigate, ai, conversations, states, started
         )
     if conversation_id is not None and answer.status in ("ok", "partial"):
         conversations.append_exchange(conversation_id, text, answer.reply)
     return answer
 
 
-async def _answer_without_ai(text: str, frigate: CameraGateway) -> ChatAnswer:
-    """LLM не настроена: детерминированный счёт или честная подсказка об ограничении."""
-    if parse_count_request(text) is not None:
-        return await answer_chat(frigate, text)
+async def _answer_without_ai(text: str, frigate: CameraGateway, states: StateStore) -> ChatAnswer:
+    """LLM не настроена: детерминированные ответы или честная подсказка об ограничении."""
+    deterministic = await _deterministic_answer(text, frigate, states)
+    if deterministic is not None:
+        return deterministic
     return ChatAnswer(_NO_AI_HINT, "error")
 
 
-async def _fallback_answer(text: str, frigate: CameraGateway) -> ChatAnswer:
-    """Fallback при сбое LLM: детерминированный счёт, если вопрос о людях."""
+async def _fallback_answer(text: str, frigate: CameraGateway, states: StateStore) -> ChatAnswer:
+    """Fallback при сбое LLM: детерминированные ответы, если фраза распознана."""
+    deterministic = await _deterministic_answer(text, frigate, states)
+    if deterministic is not None:
+        return deterministic
+    return ChatAnswer(_AI_UNAVAILABLE_REPLY, "error")
+
+
+async def _deterministic_answer(
+    text: str, frigate: CameraGateway, states: StateStore
+) -> ChatAnswer | None:
+    """Детерминированные интенты без LLM: подсчёт людей и слежение за домом."""
     if parse_count_request(text) is not None:
         return await answer_chat(frigate, text)
-    return ChatAnswer(_AI_UNAVAILABLE_REPLY, "error")
+    watch_home = parse_watch_home_request(text)
+    if watch_home is not None:
+        return await answer_watch_home(watch_home, states)
+    return None
 
 
 async def _answer_with_llm(
@@ -123,6 +143,7 @@ async def _answer_with_llm(
     frigate: CameraGateway,
     ai: AIProvider,
     conversations: ConversationStore,
+    states: StateStore,
     started: float,
 ) -> ChatAnswer:
     messages: list[dict[str, object]] = [_system_message(settings)]
@@ -142,7 +163,7 @@ async def _answer_with_llm(
             turn = await ai.chat(messages, tools)
         except AIError as exc:
             logger.warning("Сбой AI-провайдера (%s, раундов=%s)", type(exc).__name__, rounds)
-            return await _fallback_answer(text, frigate)
+            return await _fallback_answer(text, frigate, states)
         if not turn.tool_calls:
             content = (turn.content or "").strip()
             if not content:
@@ -158,6 +179,7 @@ async def _answer_with_llm(
                 frigate=frigate,
                 ai=ai,
                 cloud_vision_cameras=settings.cloud_vision_cameras,
+                states=states,
             )
             logger.info("Инструмент %s выполнен (раунд=%s)", call.name, rounds)
             messages.append({"role": "tool", "tool_call_id": call.id, "content": result})

@@ -1,14 +1,24 @@
-"""Клиент внутреннего API Frigate: подсчёт активных событий `person` и кадры камер."""
+"""Клиент внутреннего API Frigate: события детекций, подсчёт людей и кадры камер."""
 
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import Protocol
+from urllib.parse import quote
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+# Клип собирается ffmpeg concat и грузится по локальной сети (1–10 МБ): таймаут
+# больше обычного FRIGATE_TIMEOUT_SECONDS, но не меньше 30 с.
+_CLIP_TIMEOUT_SECONDS = 30.0
+_DEFAULT_CLIP_MAX_BYTES = 50 * 1024 * 1024
+# Текст HTTP-ошибки клипа читается не целиком: достаточно 4 КиБ, чтобы
+# распознать «No recordings found».
+_ERROR_BODY_LIMIT = 4096
 
 
 class FrigateError(Exception):
@@ -21,6 +31,14 @@ class FrigateUnavailableError(FrigateError):
 
 class FrigateResponseError(FrigateError):
     """Frigate вернул невалидный JSON или неожиданную структуру ответа."""
+
+
+class RecordingClipUnavailableError(FrigateResponseError):
+    """Клип за диапазон недоступен: записей нет (HTTP 400/404 «No recordings found»).
+
+    Сегменты записи сохраняются с задержкой — для свежего эпизода это ожидаемое
+    состояние, а не сбой: доставка должна повториться позже.
+    """
 
 
 class CameraUnavailableError(FrigateError):
@@ -47,14 +65,68 @@ class CameraGateway(PersonCountProvider, Protocol):
     async def get_latest_frame(self, camera: str) -> CameraFrame: ...
 
 
+@dataclass(frozen=True)
+class FrigateEvent:
+    """Событие детекции из /api/events: только фактические поля ответа Frigate."""
+
+    id: str
+    camera: str
+    label: str
+    start_time: float
+    has_snapshot: bool = True  # поле отсутствует/битое — считаем, что снимок может быть
+    false_positive: bool = False
+    top_score: float | None = None
+    # Frigate 0.18 не возвращает отдельного поля in_progress: активное событие
+    # держит end_time=null, завершённое — число (проверено на живом API 0.18.4).
+    end_time: float | None = None  # None — событие ещё идёт
+
+    @property
+    def in_progress(self) -> bool:
+        """Активное (незакрытое) событие: end_time отсутствует или null."""
+        return self.end_time is None
+
+
+class EventGateway(Protocol):
+    """Источник событий детекции, снимков, кадров и записей Frigate (для воркера)."""
+
+    async def get_events(
+        self,
+        *,
+        after: float | None = None,
+        cameras: list[str],
+        labels: list[str],
+        limit: int = 100,
+        in_progress: bool = False,
+    ) -> list[FrigateEvent]: ...
+
+    async def get_event(self, event_id: str) -> FrigateEvent | None: ...
+
+    async def get_event_snapshot(self, event_id: str) -> CameraFrame | None: ...
+
+    async def get_latest_jpeg(self, camera: str) -> CameraFrame: ...
+
+    async def get_recording_clip(
+        self, camera: str, start: float, end: float, *, max_bytes: int = 50 * 1024 * 1024
+    ) -> bytes: ...
+
+
 class FrigateClient:
     """Обёртка над внутренним REST API Frigate (http://frigate:5000, без аутентификации).
 
     Порт 5000 Frigate не публикуется наружу — клиент работает только внутри docker-сети.
     """
 
-    def __init__(self, base_url: str, timeout_seconds: float) -> None:
-        self._http = httpx.AsyncClient(base_url=base_url, timeout=timeout_seconds)
+    def __init__(
+        self,
+        base_url: str,
+        timeout_seconds: float,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._timeout_seconds = timeout_seconds
+        self._http = httpx.AsyncClient(
+            base_url=base_url, timeout=timeout_seconds, transport=transport
+        )
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -148,3 +220,298 @@ class FrigateClient:
         if not mime_type.startswith("image/"):
             mime_type = "image/webp"
         return CameraFrame(data=response.content, mime_type=mime_type)
+
+    async def get_latest_jpeg(self, camera: str) -> CameraFrame:
+        """Последний кадр камеры (JPEG; 404 — fallback на WebP-версию).
+
+        Тот же контракт, что у `get_latest_frame`: камера проверяется по
+        /api/stats (offline-заглушка не отдаётся — CameraUnavailableError),
+        пустое тело — битый ответ. JPEG-вариант нужен свежим эпизодам длинных
+        событий: Telegram sendPhoto принимает jpeg/png/webp.
+        """
+        await self._ensure_camera_online(camera)
+        try:
+            response = await self._http.get(f"/api/{quote(camera, safe='')}/latest.jpg")
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "Frigate latest.jpg недоступен (камера=%s, ошибка=%s)",
+                camera,
+                type(exc).__name__,
+            )
+            raise FrigateUnavailableError("Frigate не отвечает") from exc
+        if response.status_code == 404:
+            # Сервер без JPEG-эндпоинта: отдаём WebP-кадр той же камеры.
+            return await self.get_latest_frame(camera)
+        if response.headers.get("X-Frigate-Offline", "").strip().lower() == "true":
+            raise CameraUnavailableError(f"камера {camera} не отдаёт кадр (offline)")
+        if response.status_code >= 400:
+            logger.warning("Frigate latest.jpg: HTTP %s (камера=%s)", response.status_code, camera)
+            raise FrigateUnavailableError(
+                f"Frigate вернул HTTP {response.status_code} на /api/{camera}/latest.jpg"
+            )
+        if not response.content:
+            raise FrigateResponseError("Frigate вернул пустое тело кадра")
+        content_type = response.headers.get("content-type", "")
+        mime_type = content_type.split(";", 1)[0].strip().lower()
+        if not mime_type.startswith("image/"):
+            mime_type = "image/jpeg"
+        return CameraFrame(data=response.content, mime_type=mime_type)
+
+    async def get_recording_clip(
+        self,
+        camera: str,
+        start: float,
+        end: float,
+        *,
+        max_bytes: int = _DEFAULT_CLIP_MAX_BYTES,
+    ) -> bytes:
+        """Клип записи камеры за диапазон epoch seconds (GET .../clip.mp4).
+
+        Тело читается потоково (без загрузки целиком в память): Content-Length
+        (если задан) проверяется до чтения, при превышении max_bytes чтение
+        прерывается и бросается FrigateResponseError — в памяти не оказывается
+        клип целиком. Сегменты записи 10-секундные и сохраняются с задержкой:
+        Frigate отвечает HTTP 400 «No recordings found», пока последний
+        сегмент эпизода не записан — это RecordingClipUnavailableError (не
+        сбой, повод повторить). Прочие ошибки —
+        FrigateUnavailableError/FrigateResponseError; пустое тело —
+        FrigateResponseError.
+        """
+        path = f"/api/{quote(camera, safe='')}/start/{start:.3f}/end/{end:.3f}/clip.mp4"
+        timeout = max(self._timeout_seconds, _CLIP_TIMEOUT_SECONDS)
+        try:
+            async with self._http.stream("GET", path, timeout=timeout) as response:
+                if response.status_code in (400, 404):
+                    # Текст ошибки читаем ограниченно (до 4 КиБ) — только чтобы
+                    # отличить «No recordings found» от прочих ошибок.
+                    text = (await _read_limited(response, _ERROR_BODY_LIMIT)).strip().lower()
+                    if not text or "no recording" in text:
+                        raise RecordingClipUnavailableError("записи за период не найдены")
+                if response.status_code >= 400:
+                    logger.warning(
+                        "Frigate clip.mp4: HTTP %s (камера=%s)", response.status_code, camera
+                    )
+                    raise FrigateUnavailableError(
+                        f"Frigate вернул HTTP {response.status_code} на клип записи"
+                    )
+                content_length = _content_length(response.headers)
+                if content_length is not None and content_length > max_bytes:
+                    raise FrigateResponseError(
+                        f"клип больше лимита: {content_length} байт (лимит {max_bytes})"
+                    )
+                buffer = bytearray()
+                async for chunk in response.aiter_bytes():
+                    buffer.extend(chunk)
+                    if len(buffer) > max_bytes:
+                        # Прерываем чтение: клип заведомо больше лимита.
+                        raise FrigateResponseError(
+                            f"клип больше лимита: {len(buffer)}+ байт (лимит {max_bytes})"
+                        )
+                if not buffer:
+                    raise FrigateResponseError("Frigate вернул пустое тело клипа")
+                return bytes(buffer)
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "Frigate clip.mp4 недоступен (камера=%s, ошибка=%s)", camera, type(exc).__name__
+            )
+            raise FrigateUnavailableError("Frigate не отвечает") from exc
+
+    async def get_events(
+        self,
+        *,
+        after: float | None = None,
+        cameras: list[str],
+        labels: list[str],
+        limit: int = 100,
+        in_progress: bool = False,
+    ) -> list[FrigateEvent]:
+        """События детекций, отсортированные по (start_time, id).
+
+        GET /api/events с параметрами after (start_time > after; не задан —
+        без ограничения по времени) / cameras (через запятую) / labels
+        (через запятую) / sort=date_asc / limit. in_progress=True — только
+        активные события (параметр in_progress=1; Frigate 0.18 принимает
+        именно 1, не true), опрос без after: длинный незакрытый трек может
+        начаться задолго до курсора. Битые элементы ответа пропускаются
+        с warning: одно битое поле не должно ронять опрос, но и не может
+        превращаться в уведомление. Ответ не-список или невалидный
+        JSON — FrigateResponseError.
+        """
+        params: dict[str, float | int | str] = {
+            "cameras": ",".join(cameras),
+            "labels": ",".join(labels),
+            "sort": "date_asc",
+            "limit": limit,
+        }
+        if after is not None:
+            params["after"] = after
+        if in_progress:
+            params["in_progress"] = 1
+        try:
+            response = await self._http.get("/api/events", params=params)
+        except httpx.HTTPError as exc:
+            logger.warning("Frigate /api/events недоступен (ошибка=%s)", type(exc).__name__)
+            raise FrigateUnavailableError("Frigate не отвечает") from exc
+        if response.status_code >= 400:
+            logger.warning("Frigate /api/events: HTTP %s", response.status_code)
+            raise FrigateUnavailableError(
+                f"Frigate вернул HTTP {response.status_code} на /api/events"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise FrigateResponseError("Frigate вернул невалидный JSON в /api/events") from exc
+        if not isinstance(payload, list):
+            raise FrigateResponseError("Frigate /api/events: ожидается JSON-список")
+        return _parse_events(payload)
+
+    async def get_event(self, event_id: str) -> FrigateEvent | None:
+        """Одно событие по id или None, если события нет (HTTP 404).
+
+        GET /api/events/{event_id}. Frigate 0.18 возвращает один объект
+        события (не список, без обёрток; проверено по исходникам 0.18 —
+        обработчик отдаёт model_to_dict(event)); неизвестный id — 404
+        «Event not found». Используется воркером для добора событий с
+        открытыми эпизодами, выпавших из окна опроса `after`.
+        """
+        path = f"/api/events/{quote(event_id, safe='')}"
+        try:
+            response = await self._http.get(path)
+        except httpx.HTTPError as exc:
+            logger.warning("Frigate /api/events/{id} недоступен (ошибка=%s)", type(exc).__name__)
+            raise FrigateUnavailableError("Frigate не отвечает") from exc
+        if response.status_code == 404:
+            return None
+        if response.status_code >= 400:
+            logger.warning("Frigate /api/events/{id}: HTTP %s", response.status_code)
+            raise FrigateUnavailableError(
+                f"Frigate вернул HTTP {response.status_code} на запрос события"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise FrigateResponseError("Frigate вернул невалидный JSON в /api/events/{id}") from exc
+        event = _parse_event(payload)
+        if event is None:
+            # 200 с телом не-объект события — битый ответ, а не «не найдено».
+            raise FrigateResponseError("Frigate /api/events/{id}: неожиданная структура ответа")
+        return event
+
+    async def get_event_snapshot(self, event_id: str) -> CameraFrame | None:
+        """Снимок события (JPEG) или None, если снимка ещё нет / нет (HTTP 404).
+
+        GET /api/events/{event_id}/snapshot.jpg?bbox=0&crop=0&quality=90.
+        Frigate отдаёт 404 и для «снимок ещё не записан» у свежего события —
+        это не ошибка, а указание подождать. Заголовок X-Frigate-Offline
+        и прочие ошибки — недоступность, пустое тело — битый ответ.
+        """
+        path = f"/api/events/{quote(event_id, safe='')}/snapshot.jpg"
+        try:
+            response = await self._http.get(path, params={"bbox": 0, "crop": 0, "quality": 90})
+        except httpx.HTTPError as exc:
+            logger.warning("Frigate snapshot.jpg недоступен (ошибка=%s)", type(exc).__name__)
+            raise FrigateUnavailableError("Frigate не отвечает") from exc
+        if response.status_code == 404:
+            return None
+        if response.headers.get("X-Frigate-Offline", "").strip().lower() == "true":
+            logger.warning("Frigate snapshot.jpg: камера события offline (event_id=%s)", event_id)
+            raise FrigateUnavailableError("снимок события недоступен: Frigate offline")
+        if response.status_code >= 400:
+            logger.warning("Frigate snapshot.jpg: HTTP %s", response.status_code)
+            raise FrigateUnavailableError(
+                f"Frigate вернул HTTP {response.status_code} на снимок события"
+            )
+        if not response.content:
+            raise FrigateResponseError("Frigate вернул пустое тело снимка")
+        content_type = response.headers.get("content-type", "")
+        mime_type = content_type.split(";", 1)[0].strip().lower()
+        if not mime_type.startswith("image/"):
+            mime_type = "image/jpeg"
+        return CameraFrame(data=response.content, mime_type=mime_type)
+
+
+def _parse_events(payload: list[object]) -> list[FrigateEvent]:
+    """Валидные события без дубликатов id, отсортированные по (start_time, id)."""
+    events: dict[str, FrigateEvent] = {}
+    invalid = 0
+    for item in payload:
+        event = _parse_event(item)
+        if event is None:
+            invalid += 1
+            continue
+        events.setdefault(event.id, event)
+    if invalid:
+        logger.warning("Frigate /api/events: пропущено битых элементов: %s", invalid)
+    return sorted(events.values(), key=lambda event: (event.start_time, event.id))
+
+
+def _parse_event(item: object) -> FrigateEvent | None:
+    """Элемент /api/events → FrigateEvent; битые элементы → None (пропуск)."""
+    if not isinstance(item, dict):
+        return None
+    event_id = item.get("id")
+    camera = item.get("camera")
+    label = item.get("label")
+    start_time = item.get("start_time")
+    if not _is_nonempty_str(event_id) or not _is_nonempty_str(camera):
+        return None
+    if not _is_nonempty_str(label):
+        return None
+    if isinstance(start_time, bool) or not isinstance(start_time, int | float):
+        return None
+    start_time_float = float(start_time)
+    if not math.isfinite(start_time_float):
+        return None  # NaN/inf — невалидное время события
+    has_snapshot = item.get("has_snapshot", True)
+    if not isinstance(has_snapshot, bool):
+        has_snapshot = True
+    false_positive = item.get("false_positive", False)
+    if not isinstance(false_positive, bool):
+        false_positive = False
+    top_score = item.get("top_score")
+    if isinstance(top_score, bool) or not isinstance(top_score, int | float):
+        top_score = None
+    # end_time: null у активного события, число у завершённого; отсутствующее,
+    # битое или не-конечное (NaN/inf) значение — None (событие считается ещё
+    # идущим, данных нет).
+    end_time = item.get("end_time")
+    if isinstance(end_time, bool) or not isinstance(end_time, int | float):
+        end_time = None
+    else:
+        end_time_float = float(end_time)
+        end_time = end_time_float if math.isfinite(end_time_float) else None
+    return FrigateEvent(
+        id=event_id,
+        camera=camera,
+        label=label,
+        start_time=start_time_float,
+        has_snapshot=has_snapshot,
+        false_positive=false_positive,
+        top_score=None if top_score is None else float(top_score),
+        end_time=None if end_time is None else float(end_time),
+    )
+
+
+def _is_nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+async def _read_limited(response: httpx.Response, limit: int) -> str:
+    """Тело потокового ответа до limit байт (для распознавания текста ошибки)."""
+    data = bytearray()
+    async for chunk in response.aiter_bytes():
+        data.extend(chunk)
+        if len(data) >= limit:
+            break
+    return bytes(data[:limit]).decode("utf-8", errors="replace")
+
+
+def _content_length(headers: httpx.Headers) -> int | None:
+    """Content-Length как int; отсутствующий/битый заголовок — None."""
+    raw = headers.get("Content-Length")
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None

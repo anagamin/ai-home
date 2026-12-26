@@ -1,6 +1,6 @@
 # Разработка
 
-> **Статус: правил зафиксированы; backend-срез реализован, протестирован (170 тестов) и развёрнут на сервере.** Команды проверок — в разделе 5а; для остального (frontend, integration-окружения) команды будут добавлены при появлении каркасов. Фактическое состояние системы — `docs/current-state.md`.
+> **Статус: правил зафиксированы; backend-срез реализован, протестирован (472 теста) и развёрнут на сервере.** Команды проверок — в разделе 5а; для остального (frontend, integration-окружения) команды будут добавлены при появлении каркасов. Фактическое состояние системы — `docs/current-state.md`.
 
 ## 1. Структура репозитория
 
@@ -9,7 +9,7 @@ AI_House/
 ├── AGENTS.md              # правила для AI-агентов (начинать отсюда)
 ├── README.md
 ├── docs/                  # документация, ADR; current-state.md — фактическое состояние
-├── infra/                 # Docker Compose, конфигурации инфраструктуры (пока только AGENTS.md)
+├── infra/                 # Docker Compose, конфигурации инфраструктуры (синхронизированы с сервером)
 ├── backend/               # AI House Core (Python, FastAPI) — реализованный срез
 ├── frontend/              # Web UI (TypeScript, React) — пока только AGENTS.md
 ├── config/                # конфигурации AI House (capability-файлы, политики) — по мере этапов
@@ -17,9 +17,9 @@ AI_House/
 └── scripts/               # вспомогательные скрипты — по мере этапов
 ```
 
-Фактически заполнены `docs/` и `backend/`; в `frontend/` и `infra/` лежат только AGENTS.md. **Git не инициализирован** (вопрос открыт); **серверные конфиги (compose.yaml, mosquitto, frigate, `.env`) в репозитории отсутствуют** — живут на сервере в `/srv/ai-house/app` (см. `docs/current-state.md`).
+Фактически заполнены `docs/`, `backend/` и `infra/`; в `frontend/` — только AGENTS.md. **Git не инициализирован** (вопрос открыт); **серверные конфиги синхронизированы в `infra/` без секретов** (compose.yaml, Mosquitto, пример Frigate); `passwd`, `.env` и фактический `config.yml` Frigate — только на сервере в `/srv/ai-house/app` (см. `docs/current-state.md`).
 
-Состав `backend/`: пакет `ai_house` (src-layout; модули `config.py`, `security.py`, `frigate.py`, `intents.py`, `service.py`, `api.py`, `main.py`, `llm.py`, `tools.py`, `conversations.py`, `brain.py`, `telegram.py`, `telegram_bot.py`, временная статическая страница `static/index.html`), `tests/` (10 файлов, fake-провайдеры и `httpx.MockTransport`, без сети), `Dockerfile` (python:3.13.13-slim-trixie), `.env.example`. Подробности — в [backend/README.md](../backend/README.md).
+Состав `backend/`: пакет `ai_house` (src-layout; модули `config.py`, `security.py`, `db.py`, `states.py`, `migrate.py`, `migrations/` (SQL 0001–0004), `frigate.py`, `intents.py`, `service.py`, `api.py`, `main.py`, `llm.py`, `tools.py`, `conversations.py`, `brain.py`, `telegram.py`, `telegram_bot.py`, `notifications.py`, `frigate_notifier.py`, временная статическая страница `static/index.html`), `tests/` (16 файлов, включая conftest.py; fake-провайдеры и `httpx.MockTransport`, без сети), `Dockerfile` (python:3.13.13-slim-trixie), `.env.example`. Подробности — в [backend/README.md](../backend/README.md).
 
 ## 2. Разделение dev/prod
 
@@ -56,7 +56,7 @@ AI_House/
 
 После каждого изменения:
 
-1. Релевантные тесты (в `backend/`: pytest — 170 тестов; integration/scenario-уровни появятся с эмуляторами).
+1. Релевантные тесты (в `backend/`: pytest — 472 теста + 4 skipped (postgres-интеграционные, запускаются только с `TEST_POSTGRES_DSN`); integration/scenario-уровни появятся с эмуляторами).
 2. Линтер и форматирование (в `backend/`: ruff); typecheck не настроен — честно указывать в отчёте.
 3. Обновить документацию, если изменились поведение/архитектура/интерфейсы: при изменениях, влияющих на состояние системы, — обязательно `docs/current-state.md`.
 
@@ -65,7 +65,7 @@ AI_House/
 Команды запускаются из `backend/` в venv с установленным `pip install -e ".[dev]"` (локальный venv в репозитории не хранится; локальные тесты шли на Python 3.14, в Docker — Python 3.13.13-slim-trixie):
 
 ```bash
-python -m pytest          # 170 тестов, без сети, без реального Frigate/LLM (fake-провайдеры, httpx.MockTransport)
+python -m pytest          # 472 passed, 4 skipped (postgres-интеграционные — только с TEST_POSTGRES_DSN), без сети, без реального Frigate/LLM (fake-провайдеры, httpx.MockTransport)
 ruff check .              # линтер (чистый)
 ruff format --check .     # форматирование
 ```

@@ -13,9 +13,13 @@ from ai_house.conversations import ConversationStore
 from ai_house.frigate import CameraFrame
 from ai_house.llm import AssistantTurn, ToolCall
 from ai_house.security import COOKIE_NAME
+from ai_house.states import InMemoryStateStore
 
 TEST_PASSWORD = "test-password-123"
 TEST_SECRET = "test-session-secret-0123456789abcdef0123"  # 39 символов, >= 32
+
+# Начальное состояние watch_home в тестах (совпадает с сид-строкой миграции 0001).
+DEFAULT_TEST_STATES: Mapping[str, bool] = {"watch_home": False}
 
 
 def make_settings(**overrides: object) -> Settings:
@@ -111,6 +115,7 @@ def make_client(
     settings: Settings | None = None,
     ai: FakeAIProvider | None = None,
     conversations: ConversationStore | None = None,
+    states: InMemoryStateStore | None = None,
 ) -> TestClient:
     return TestClient(
         create_app(
@@ -118,6 +123,8 @@ def make_client(
             frigate or FakeCameraGateway(),
             ai=ai,
             conversations=conversations,
+            # InMemoryStateStore по умолчанию — тесты не ходят в реальную БД.
+            states=states or InMemoryStateStore(dict(DEFAULT_TEST_STATES)),
         )
     )
 

@@ -4,11 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 
-from conftest import FakeAIProvider, FakeCameraGateway
+import pytest
+from conftest import DEFAULT_TEST_STATES, FakeAIProvider, FakeCameraGateway
 
+import ai_house.tools
 from ai_house.frigate import CameraFrame, CameraUnavailableError, FrigateUnavailableError
 from ai_house.llm import AIUnavailableError
+from ai_house.states import (
+    STATE_DEFINITIONS,
+    WATCH_HOME,
+    InMemoryStateStore,
+    StatesUnavailableError,
+)
 from ai_house.tools import execute_tool, tool_specs
 
 NO_VISION = frozenset()
@@ -22,6 +31,7 @@ def run_tool(
     frigate: FakeCameraGateway | None = None,
     ai: FakeAIProvider | None = None,
     cloud_vision_cameras=frozenset(),
+    states: InMemoryStateStore | None = None,
 ) -> str:
     return asyncio.run(
         execute_tool(
@@ -30,6 +40,7 @@ def run_tool(
             frigate=frigate or FakeCameraGateway(),
             ai=ai or FakeAIProvider(),
             cloud_vision_cameras=cloud_vision_cameras,
+            states=states or InMemoryStateStore(dict(DEFAULT_TEST_STATES)),
         )
     )
 
@@ -164,14 +175,130 @@ def test_describe_camera_question_validation() -> None:
 
 
 def test_tool_specs_respect_allowlist() -> None:
-    assert [spec["function"]["name"] for spec in tool_specs(NO_VISION)] == ["count_people"]
+    assert [spec["function"]["name"] for spec in tool_specs(NO_VISION)] == [
+        "count_people",
+        "get_home_states",
+        "set_watch_home",
+    ]
     both = tool_specs(frozenset({"living_room", "outdoor"}))
-    assert [spec["function"]["name"] for spec in both] == ["count_people", "describe_camera"]
+    assert [spec["function"]["name"] for spec in both] == [
+        "count_people",
+        "describe_camera",
+        "get_home_states",
+        "set_watch_home",
+    ]
     enum = both[1]["function"]["parameters"]["properties"]["camera"]["enum"]
     assert set(enum) == {"living_room", "outdoor"}
+
+
+def test_tool_specs_have_no_generic_tools() -> None:
+    # Только типизированные инструменты; generic-доступа (shell/sql/состояний) нет.
+    for spec in tool_specs(NO_VISION):
+        name = spec["function"]["name"]
+        assert name in {"count_people", "describe_camera", "get_home_states", "set_watch_home"}
 
 
 def test_describe_camera_enum_only_allowed_cameras() -> None:
     spec = tool_specs(LIVING_ROOM_ONLY)[1]
     enum = spec["function"]["parameters"]["properties"]["camera"]["enum"]
     assert enum == ["living_room"]
+
+
+# --- Состояния дома (get_home_states / set_watch_home) ---
+
+
+def test_get_home_states_ok() -> None:
+    result = run_tool("get_home_states", "{}")
+    body = json.loads(result)
+    assert body["ok"] is True
+    assert set(body["states"]) == {"watch_home"}
+    item = body["states"]["watch_home"]
+    assert item["value"] is False
+    assert "T" in item["updated_at"]  # ISO 8601
+    assert "error" not in body
+
+
+def test_get_home_states_reflects_store_changes() -> None:
+    states = InMemoryStateStore({"watch_home": True})
+    result = run_tool("get_home_states", "{}", states=states)
+    assert json.loads(result)["states"]["watch_home"]["value"] is True
+
+
+def test_get_home_states_store_error() -> None:
+    states = InMemoryStateStore(
+        dict(DEFAULT_TEST_STATES), failure=StatesUnavailableError("БД недоступна")
+    )
+    result = run_tool("get_home_states", "{}", states=states)
+    assert json.loads(result) == {"ok": False, "error": "Хранилище состояний недоступно"}
+
+
+def test_get_home_states_extra_arguments_invalid() -> None:
+    result = run_tool("get_home_states", '{"key": "watch_home"}')
+    assert json.loads(result)["ok"] is False
+
+
+def test_set_watch_home_true_and_false() -> None:
+    states = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    result = run_tool("set_watch_home", '{"enabled": true}', states=states)
+    body = json.loads(result)
+    assert body["ok"] is True
+    assert body["state"] == {
+        "key": "watch_home",
+        "value": True,
+        "updated_at": body["state"]["updated_at"],
+    }
+    assert "T" in body["state"]["updated_at"]
+    assert asyncio.run(states.get_state("watch_home")).value is True
+
+    result = run_tool("set_watch_home", '{"enabled": false}', states=states)
+    body = json.loads(result)
+    assert body["ok"] is True
+    assert body["state"]["key"] == "watch_home"
+    assert body["state"]["value"] is False
+    assert asyncio.run(states.get_state("watch_home")).value is False
+
+
+def test_set_watch_home_idempotent() -> None:
+    states = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    for _ in range(2):
+        result = run_tool("set_watch_home", '{"enabled": true}', states=states)
+        assert json.loads(result)["state"]["value"] is True
+
+
+def test_set_watch_home_invalid_arguments() -> None:
+    for arguments in (
+        '{"enabled": "true"}',  # строка вместо bool
+        '{"enabled": 1}',  # число
+        '{"enabled": null}',  # null
+        "{}",  # отсутствует
+        '{"enabled": true, "extra": 1}',  # лишнее поле
+    ):
+        result = run_tool("set_watch_home", arguments)
+        assert json.loads(result)["ok"] is False, arguments
+
+
+def test_set_watch_home_store_error() -> None:
+    states = InMemoryStateStore(
+        dict(DEFAULT_TEST_STATES), failure=StatesUnavailableError("БД недоступна")
+    )
+    result = run_tool("set_watch_home", '{"enabled": true}', states=states)
+    assert json.loads(result) == {"ok": False, "error": "Хранилище состояний недоступно"}
+
+
+def test_set_watch_home_rejected_when_llm_not_writable(monkeypatch: pytest.MonkeyPatch) -> None:
+    # llm_writable=false в реестре: инструмент возвращает ok=false и не пишет
+    # в хранилище. Канал человека (REST PATCH) этой проверкой не ограничен.
+    states = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    locked = replace(STATE_DEFINITIONS[WATCH_HOME], llm_writable=False)
+    monkeypatch.setattr(ai_house.tools, "STATE_DEFINITIONS", {WATCH_HOME: locked})
+    result = run_tool("set_watch_home", '{"enabled": true}', states=states)
+    assert json.loads(result) == {"ok": False, "error": "Изменение этого состояния недоступно"}
+    assert asyncio.run(states.get_state(WATCH_HOME)).value is False  # значение не тронуто
+
+
+def test_set_watch_home_allowed_when_llm_writable(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Явная фиксация текущего решения реестра: watch_home доступен LLM.
+    states = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    monkeypatch.setattr(ai_house.tools, "STATE_DEFINITIONS", dict(STATE_DEFINITIONS))
+    result = run_tool("set_watch_home", '{"enabled": true}', states=states)
+    assert json.loads(result)["ok"] is True

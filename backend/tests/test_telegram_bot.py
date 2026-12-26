@@ -12,9 +12,16 @@ from collections.abc import Awaitable, Callable
 
 import httpx
 import pytest
-from conftest import FakeAIProvider, FakeCameraGateway, make_settings, text_turn
+from conftest import (
+    DEFAULT_TEST_STATES,
+    FakeAIProvider,
+    FakeCameraGateway,
+    make_settings,
+    text_turn,
+)
 
 from ai_house.conversations import ConversationStore
+from ai_house.states import InMemoryStateStore
 from ai_house.telegram import (
     TelegramAPI,
     TelegramAPIError,
@@ -56,8 +63,12 @@ def make_update(
     chat_id: int = CHAT_ID,
     update_id: int = 1,
     with_message: bool = True,
+    chat_type: str = "private",
 ) -> dict[str, object]:
-    message: dict[str, object] = {"from": {"id": user_id}, "chat": {"id": chat_id}}
+    message: dict[str, object] = {
+        "from": {"id": user_id},
+        "chat": {"id": chat_id, "type": chat_type},
+    }
     if text is not None:
         message["text"] = text
     update: dict[str, object] = {"update_id": update_id}
@@ -70,6 +81,7 @@ def make_bot(
     ai: FakeAIProvider | None = None,
     frigate: FakeCameraGateway | None = None,
     conversations: ConversationStore | None = None,
+    states: InMemoryStateStore | None = None,
     *,
     allowed_user_ids: frozenset[int] = frozenset({ALLOWED_ID}),
 ) -> tuple[TelegramBot, FakeTelegramAPI]:
@@ -80,6 +92,7 @@ def make_bot(
         frigate or FakeCameraGateway(),
         ai,
         conversations or ConversationStore(),
+        states or InMemoryStateStore(dict(DEFAULT_TEST_STATES)),
     )
     return bot, api
 
@@ -156,6 +169,138 @@ def test_send_message_request_body() -> None:
     assert "parse_mode" not in body  # простой текст, без разметки
 
 
+# --- TelegramAPI.send_photo (multipart, для уведомлений Frigate) ---
+
+
+def test_send_photo_multipart_request() -> None:
+    requests: list[httpx.Request] = []
+    image = b"\xff\xd8jpeg-bytes\xff\xd9"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return ok({"message_id": 5})
+
+    api = make_api(handler)
+    asyncio.run(api.send_photo(CHAT_ID, image, "Обнаружено: человек", filename="evt-1.jpg"))
+
+    request = requests[0]
+    assert request.url == f"{BASE_URL}/bot{TOKEN}/sendPhoto"
+    assert request.url.path.startswith(f"/bot{TOKEN}/")
+    assert request.method == "POST"
+    content_type = request.headers["content-type"]
+    assert content_type.startswith("multipart/form-data; boundary=")
+    body = request.content
+    # multipart-поля: chat_id, caption и файл photo с именем и MIME-типом
+    assert b'name="chat_id"' in body and str(CHAT_ID).encode() in body
+    assert b'name="caption"' in body and "Обнаружено: человек".encode() in body
+    assert b'name="photo"; filename="evt-1.jpg"' in body
+    assert b"image/jpeg" in body
+    assert image in body
+    assert b"parse_mode" not in body  # подпись — простой текст
+
+
+def test_send_photo_success_does_not_raise() -> None:
+    api = make_api(lambda _: ok({"message_id": 5}))
+    asyncio.run(api.send_photo(CHAT_ID, b"jpg", "подпись"))  # не должно поднять
+
+
+@pytest.mark.parametrize("status", (429, 500, 503))
+def test_send_photo_5xx_and_429_raise_unavailable(status: int) -> None:
+    api = make_api(lambda _, status=status: httpx.Response(status, json={}))
+    with pytest.raises(TelegramUnavailableError):
+        asyncio.run(api.send_photo(CHAT_ID, b"jpg", "подпись"))
+
+
+def test_send_photo_4xx_raises_api_error_without_token() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400, json={"ok": False, "error_code": 400, "description": "Bad Request: chat not found"}
+        )
+
+    api = make_api(handler)
+    with pytest.raises(TelegramAPIError) as exc_info:
+        asyncio.run(api.send_photo(CHAT_ID, b"jpg", "подпись"))
+    assert exc_info.value.error_code == 400
+    assert "chat not found" in str(exc_info.value)
+    assert TOKEN not in str(exc_info.value)
+
+
+def test_send_photo_network_error_raises_unavailable_without_token() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    api = make_api(handler)
+    with pytest.raises(TelegramUnavailableError) as exc_info:
+        asyncio.run(api.send_photo(CHAT_ID, b"jpg", "подпись"))
+    assert TOKEN not in str(exc_info.value)
+
+
+# --- TelegramAPI.send_video (multipart, для видео-эпизодов Frigate) ---
+
+
+def test_send_video_multipart_request() -> None:
+    requests: list[httpx.Request] = []
+    clip = b"\x00\x00\x00\x18ftypmp42video-bytes"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return ok({"message_id": 7})
+
+    api = make_api(handler)
+    asyncio.run(api.send_video(CHAT_ID, clip, "Видео: человек", filename="evt-1:0.mp4"))
+
+    request = requests[0]
+    assert request.url == f"{BASE_URL}/bot{TOKEN}/sendVideo"
+    assert request.url.path.startswith(f"/bot{TOKEN}/")
+    assert request.method == "POST"
+    content_type = request.headers["content-type"]
+    assert content_type.startswith("multipart/form-data; boundary=")
+    body = request.content
+    # multipart-поля: chat_id, caption и файл video с именем и MIME-типом
+    assert b'name="chat_id"' in body and str(CHAT_ID).encode() in body
+    assert b'name="caption"' in body and "Видео: человек".encode() in body
+    assert b'name="video"; filename="evt-1:0.mp4"' in body
+    assert b"video/mp4" in body
+    assert clip in body
+    assert b"parse_mode" not in body  # подпись — простой текст
+
+
+def test_send_video_success_does_not_raise() -> None:
+    api = make_api(lambda _: ok({"message_id": 7}))
+    asyncio.run(api.send_video(CHAT_ID, b"mp4", "подпись"))  # не должно поднять
+
+
+@pytest.mark.parametrize("status", (429, 500, 503))
+def test_send_video_5xx_and_429_raise_unavailable(status: int) -> None:
+    api = make_api(lambda _, status=status: httpx.Response(status, json={}))
+    with pytest.raises(TelegramUnavailableError):
+        asyncio.run(api.send_video(CHAT_ID, b"mp4", "подпись"))
+
+
+def test_send_video_4xx_raises_api_error_without_token() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400, json={"ok": False, "error_code": 400, "description": "Bad Request: chat not found"}
+        )
+
+    api = make_api(handler)
+    with pytest.raises(TelegramAPIError) as exc_info:
+        asyncio.run(api.send_video(CHAT_ID, b"mp4", "подпись"))
+    assert exc_info.value.error_code == 400
+    assert "chat not found" in str(exc_info.value)
+    assert TOKEN not in str(exc_info.value)
+
+
+def test_send_video_network_error_raises_unavailable_without_token() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    api = make_api(handler)
+    with pytest.raises(TelegramUnavailableError) as exc_info:
+        asyncio.run(api.send_video(CHAT_ID, b"mp4", "подпись"))
+    assert TOKEN not in str(exc_info.value)
+
+
 def test_ok_false_raises_api_error_without_token() -> None:
     def handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -195,6 +340,54 @@ def test_http_5xx_and_429_raise_unavailable() -> None:
         api = make_api(lambda _, status=status: httpx.Response(status, json={}))
         with pytest.raises(TelegramUnavailableError):
             asyncio.run(api.get_updates(None, 25))
+
+
+def test_http_429_parses_retry_after() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={"ok": False, "error_code": 429, "parameters": {"retry_after": 7}},
+        )
+
+    api = make_api(handler)
+    with pytest.raises(TelegramUnavailableError) as exc_info:
+        asyncio.run(api.get_me())
+    assert exc_info.value.retry_after == 7.0
+
+
+@pytest.mark.parametrize(
+    "body",
+    (
+        {},  # без parameters
+        {"parameters": {}},  # без retry_after
+        {"parameters": {"retry_after": 0}},  # неположительное значение
+        {"parameters": {"retry_after": -5}},
+        {"parameters": {"retry_after": True}},  # bool — не число
+        {"parameters": {"retry_after": "7"}},  # строка
+        {"parameters": {"retry_after": None}},
+        "не словарь",
+    ),
+)
+def test_http_429_invalid_body_retry_after_none(body: object) -> None:
+    api = make_api(lambda _, body=body: httpx.Response(429, json=body))
+    with pytest.raises(TelegramUnavailableError) as exc_info:
+        asyncio.run(api.get_me())
+    assert exc_info.value.retry_after is None
+
+
+def test_http_429_non_json_body_retry_after_none() -> None:
+    api = make_api(lambda _: httpx.Response(429, text="Too Many Requests"))
+    with pytest.raises(TelegramUnavailableError) as exc_info:
+        asyncio.run(api.get_me())
+    assert exc_info.value.retry_after is None
+
+
+def test_http_5xx_retry_after_is_none_even_with_parameters() -> None:
+    # retry_after имеет смысл только для 429; для 5xx — всегда None.
+    api = make_api(lambda _: httpx.Response(500, json={"parameters": {"retry_after": 7}}))
+    with pytest.raises(TelegramUnavailableError) as exc_info:
+        asyncio.run(api.get_me())
+    assert exc_info.value.retry_after is None
 
 
 def test_network_error_raises_unavailable_without_token() -> None:
@@ -249,6 +442,33 @@ def test_handle_update_allowed_user_gets_ai_answer() -> None:
     assert {"role": "assistant", "content": "Ответ мозга."} in stored
 
 
+@pytest.mark.parametrize("chat_type", ("group", "supergroup", "channel"))
+def test_handle_update_non_private_chat_ignored(chat_type: str) -> None:
+    # Группы/супергруппы/каналы: бот молчит, LLM не вызывается, состояния
+    # не меняются — независимо от текста (/start, /help, команды, фразы).
+    ai = FakeAIProvider()
+    states = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    bot, api = make_bot(ai=ai, states=states)
+
+    for text in ("/start", "/help", "Следи за домом", "Сколько человек в зале?"):
+        asyncio.run(bot.handle_update(make_update(text, chat_type=chat_type)))
+
+    assert api.sent == []
+    assert ai.chat_calls == []
+    assert states._values["watch_home"] is False  # состояние не менялось
+
+
+def test_handle_update_chat_type_missing_ignored() -> None:
+    # Без поля type чат не считается личным — сообщение игнорируется.
+    bot, api = make_bot()
+    update: dict[str, object] = {
+        "update_id": 1,
+        "message": {"from": {"id": ALLOWED_ID}, "chat": {"id": CHAT_ID}, "text": "привет"},
+    }
+    asyncio.run(bot.handle_update(update))
+    assert api.sent == []
+
+
 def test_handle_update_denied_user_gets_nothing() -> None:
     ai = FakeAIProvider()
     bot, api = make_bot(ai=ai)
@@ -264,7 +484,11 @@ def test_handle_update_author_id_not_int_ignored() -> None:
     for bad in ("111", None, True):
         update: dict[str, object] = {
             "update_id": 1,
-            "message": {"from": {"id": bad}, "chat": {"id": CHAT_ID}, "text": "привет"},
+            "message": {
+                "from": {"id": bad},
+                "chat": {"id": CHAT_ID, "type": "private"},
+                "text": "привет",
+            },
         }
         asyncio.run(bot.handle_update(update))
     assert api.sent == []
@@ -352,6 +576,28 @@ def test_handle_update_without_ai_deterministic_answer() -> None:
     asyncio.run(bot.handle_update(make_update("Сколько человек в зале?")))
 
     assert api.sent == [(CHAT_ID, "Сейчас в зале: 2 человека.")]
+
+
+def test_handle_update_watch_home_phrase_changes_store_without_ai() -> None:
+    # «Следи за домом» через бота: детерминированный fallback (LLM нет) меняет store.
+    states = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    bot, api = make_bot(ai=None, states=states)
+
+    asyncio.run(bot.handle_update(make_update("Следи за домом")))
+
+    assert states._values["watch_home"] is True
+    assert api.sent == [
+        (
+            CHAT_ID,
+            "Да, слежение за домом включено: уведомления о детекциях Frigate "
+            "будут приходить в Telegram.",
+        )
+    ]
+
+    # И выключение через бота
+    asyncio.run(bot.handle_update(make_update("Перестань следить")))
+    assert states._values["watch_home"] is False
+    assert api.sent[-1] == (CHAT_ID, "Слежение за домом выключено: уведомления приходить не будут.")
 
 
 def test_handle_update_long_reply_is_split() -> None:

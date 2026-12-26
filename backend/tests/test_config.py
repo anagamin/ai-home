@@ -219,3 +219,243 @@ def test_telegram_poll_timeout_validation() -> None:
     for raw in ("1", "60"):
         settings = settings_from({"TELEGRAM_POLL_TIMEOUT_SECONDS": raw})
         assert settings.telegram_poll_timeout_seconds == int(raw)
+
+
+# --- PostgreSQL ---
+
+
+def test_postgres_defaults() -> None:
+    settings = settings_from({})
+    assert settings.postgres_host == "postgres"
+    assert settings.postgres_port == 5432
+    assert settings.postgres_db == "ai_house"
+    assert settings.postgres_user == "ai_house"
+    assert settings.postgres_password == ""  # пусто — БД не настроена
+    assert settings.postgres_command_timeout_seconds == 3.0
+
+
+def test_postgres_custom_values() -> None:
+    settings = settings_from(
+        {
+            "POSTGRES_HOST": "db.local",
+            "POSTGRES_PORT": "5433",
+            "POSTGRES_DB": "house",
+            "POSTGRES_USER": "house",
+            "POSTGRES_PASSWORD": "secret-password",
+            "POSTGRES_COMMAND_TIMEOUT_SECONDS": "5.5",
+        }
+    )
+    assert settings.postgres_host == "db.local"
+    assert settings.postgres_port == 5433
+    assert settings.postgres_db == "house"
+    assert settings.postgres_user == "house"
+    assert settings.postgres_password == "secret-password"
+    assert settings.postgres_command_timeout_seconds == 5.5
+
+
+def test_postgres_empty_values_fall_back_to_defaults() -> None:
+    settings = settings_from({"POSTGRES_HOST": "  ", "POSTGRES_DB": "", "POSTGRES_USER": ""})
+    assert settings.postgres_host == "postgres"
+    assert settings.postgres_db == "ai_house"
+    assert settings.postgres_user == "ai_house"
+
+
+def test_postgres_port_validation() -> None:
+    for raw in ("0", "-1", "65536", "abc"):
+        with pytest.raises(SettingsError, match="POSTGRES_PORT"):
+            settings_from({"POSTGRES_PORT": raw})
+    for raw in ("1", "5432", "65535"):
+        assert settings_from({"POSTGRES_PORT": raw}).postgres_port == int(raw)
+
+
+def test_postgres_command_timeout_validation() -> None:
+    for raw in ("abc", "0", "-1"):
+        with pytest.raises(SettingsError, match="POSTGRES_COMMAND_TIMEOUT_SECONDS"):
+            settings_from({"POSTGRES_COMMAND_TIMEOUT_SECONDS": raw})
+    assert (
+        settings_from({"POSTGRES_COMMAND_TIMEOUT_SECONDS": "2"}).postgres_command_timeout_seconds
+        == 2.0
+    )
+
+
+def test_postgres_empty_password_is_valid() -> None:
+    # Пустой пароль — это «БД не настроена», а не ошибка конфигурации.
+    assert settings_from({"POSTGRES_PASSWORD": ""}).postgres_password == ""
+
+
+def test_postgres_error_messages_have_no_password() -> None:
+    try:
+        settings_from({"POSTGRES_PORT": "abc", "POSTGRES_PASSWORD": "secret-password"})
+    except SettingsError as exc:
+        assert "secret-password" not in str(exc)
+    else:
+        raise AssertionError("ожидался SettingsError")
+
+
+# --- Уведомления Frigate (воркер frigate_notifier) ---
+
+
+def test_frigate_notify_defaults() -> None:
+    settings = settings_from({})
+    assert settings.frigate_notify_enabled is True
+    assert settings.frigate_notify_poll_seconds == 2.0
+    assert settings.frigate_notify_cameras == ("living_room", "outdoor")
+    assert settings.frigate_notify_labels[:5] == ("person", "bicycle", "car", "motorcycle", "bus")
+    assert "suitcase" in settings.frigate_notify_labels
+    assert len(settings.frigate_notify_labels) == 19
+    assert "truck" not in settings.frigate_notify_labels
+    assert settings.frigate_notify_max_event_age_seconds == 180.0
+    assert settings.frigate_notify_snapshot_wait_seconds == 10.0
+    assert settings.frigate_notify_retention_days == 30
+    assert settings.frigate_notify_max_attempts == 5
+    assert settings.frigate_notify_event_max_seconds == 60
+    assert settings.frigate_notify_video_min_seconds == 5.0
+    assert settings.frigate_notify_video_delay_seconds == 12.0
+    assert settings.frigate_notify_video_max_bytes == 52_428_800
+
+
+def test_frigate_notify_episode_settings_custom_values() -> None:
+    settings = settings_from(
+        {
+            "FRIGATE_NOTIFY_EVENT_MAX_SECONDS": "120",
+            "FRIGATE_NOTIFY_VIDEO_MIN_SECONDS": "3.5",
+            "FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS": "20",
+            "FRIGATE_NOTIFY_VIDEO_MAX_BYTES": "104857600",
+        }
+    )
+    assert settings.frigate_notify_event_max_seconds == 120
+    assert settings.frigate_notify_video_min_seconds == 3.5
+    assert settings.frigate_notify_video_delay_seconds == 20.0
+    assert settings.frigate_notify_video_max_bytes == 104_857_600
+
+
+def test_frigate_notify_event_max_seconds_validation() -> None:
+    for raw in ("abc", "9", "3601", "0", "-1", "1.5"):
+        with pytest.raises(SettingsError, match="FRIGATE_NOTIFY_EVENT_MAX_SECONDS"):
+            settings_from({"FRIGATE_NOTIFY_EVENT_MAX_SECONDS": raw})
+    assert (
+        settings_from({"FRIGATE_NOTIFY_EVENT_MAX_SECONDS": "10"}).frigate_notify_event_max_seconds
+        == 10
+    )
+    assert (
+        settings_from({"FRIGATE_NOTIFY_EVENT_MAX_SECONDS": "3600"}).frigate_notify_event_max_seconds
+        == 3600
+    )
+
+
+def test_frigate_notify_video_min_seconds_validation_allows_zero() -> None:
+    assert (
+        settings_from({"FRIGATE_NOTIFY_VIDEO_MIN_SECONDS": "0"}).frigate_notify_video_min_seconds
+        == 0.0
+    )
+    for raw in ("abc", "-1", "600.1", "601"):
+        with pytest.raises(SettingsError, match="FRIGATE_NOTIFY_VIDEO_MIN_SECONDS"):
+            settings_from({"FRIGATE_NOTIFY_VIDEO_MIN_SECONDS": raw})
+
+
+def test_frigate_notify_video_delay_seconds_validation_allows_zero() -> None:
+    assert (
+        settings_from(
+            {"FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS": "0"}
+        ).frigate_notify_video_delay_seconds
+        == 0.0
+    )
+    for raw in ("abc", "-0.5", "120.1", "121"):
+        with pytest.raises(SettingsError, match="FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS"):
+            settings_from({"FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS": raw})
+
+
+def test_frigate_notify_video_max_bytes_validation() -> None:
+    for raw in ("abc", "1048575", "524288001", "0", "-1", "1.5"):
+        with pytest.raises(SettingsError, match="FRIGATE_NOTIFY_VIDEO_MAX_BYTES"):
+            settings_from({"FRIGATE_NOTIFY_VIDEO_MAX_BYTES": raw})
+    assert (
+        settings_from({"FRIGATE_NOTIFY_VIDEO_MAX_BYTES": "1048576"}).frigate_notify_video_max_bytes
+        == 1_048_576
+    )
+
+
+def test_frigate_notify_enabled_bool_parse() -> None:
+    assert settings_from({"FRIGATE_NOTIFY_ENABLED": "false"}).frigate_notify_enabled is False
+    assert settings_from({"FRIGATE_NOTIFY_ENABLED": "0"}).frigate_notify_enabled is False
+    assert settings_from({"FRIGATE_NOTIFY_ENABLED": "true"}).frigate_notify_enabled is True
+    assert settings_from({"FRIGATE_NOTIFY_ENABLED": ""}).frigate_notify_enabled is True
+    with pytest.raises(SettingsError, match="FRIGATE_NOTIFY_ENABLED"):
+        settings_from({"FRIGATE_NOTIFY_ENABLED": "maybe"})
+
+
+def test_frigate_notify_poll_seconds_validation() -> None:
+    for raw in ("abc", "0.4", "60.1", "0", "-1"):
+        with pytest.raises(SettingsError, match="FRIGATE_NOTIFY_POLL_SECONDS"):
+            settings_from({"FRIGATE_NOTIFY_POLL_SECONDS": raw})
+    for raw in ("0.5", "2", "60"):
+        assert settings_from(
+            {"FRIGATE_NOTIFY_POLL_SECONDS": raw}
+        ).frigate_notify_poll_seconds == float(raw)
+
+
+def test_frigate_notify_cameras_parse() -> None:
+    settings = settings_from({"FRIGATE_NOTIFY_CAMERAS": "Living_Room , OUTDOOR"})
+    assert settings.frigate_notify_cameras == ("living_room", "outdoor")
+    # дубликаты схлопываются, порядок сохраняется
+    assert settings_from(
+        {"FRIGATE_NOTIFY_CAMERAS": "outdoor,outdoor,living_room"}
+    ).frigate_notify_cameras == (
+        "outdoor",
+        "living_room",
+    )
+
+
+def test_frigate_notify_cameras_empty_is_error() -> None:
+    for raw in ("", "  ", ","):
+        with pytest.raises(SettingsError, match="FRIGATE_NOTIFY_CAMERAS"):
+            settings_from({"FRIGATE_NOTIFY_CAMERAS": raw})
+
+
+def test_frigate_notify_labels_parse_and_empty_error() -> None:
+    settings = settings_from({"FRIGATE_NOTIFY_LABELS": "Person, CAT ,dog"})
+    assert settings.frigate_notify_labels == ("person", "cat", "dog")
+    with pytest.raises(SettingsError, match="FRIGATE_NOTIFY_LABELS"):
+        settings_from({"FRIGATE_NOTIFY_LABELS": ""})
+
+
+def test_frigate_notify_max_event_age_validation() -> None:
+    for raw in ("abc", "9", "3601"):
+        with pytest.raises(SettingsError, match="FRIGATE_NOTIFY_MAX_EVENT_AGE_SECONDS"):
+            settings_from({"FRIGATE_NOTIFY_MAX_EVENT_AGE_SECONDS": raw})
+    for raw in ("10", "180.5", "3600"):
+        assert settings_from(
+            {"FRIGATE_NOTIFY_MAX_EVENT_AGE_SECONDS": raw}
+        ).frigate_notify_max_event_age_seconds == float(raw)
+
+
+def test_frigate_notify_snapshot_wait_validation_allows_zero() -> None:
+    assert (
+        settings_from(
+            {"FRIGATE_NOTIFY_SNAPSHOT_WAIT_SECONDS": "0"}
+        ).frigate_notify_snapshot_wait_seconds
+        == 0.0
+    )
+    for raw in ("abc", "-1", "121"):
+        with pytest.raises(SettingsError, match="FRIGATE_NOTIFY_SNAPSHOT_WAIT_SECONDS"):
+            settings_from({"FRIGATE_NOTIFY_SNAPSHOT_WAIT_SECONDS": raw})
+    assert (
+        settings_from(
+            {"FRIGATE_NOTIFY_SNAPSHOT_WAIT_SECONDS": "120"}
+        ).frigate_notify_snapshot_wait_seconds
+        == 120.0
+    )
+
+
+def test_frigate_notify_retention_days_validation() -> None:
+    for raw in ("abc", "0", "366"):
+        with pytest.raises(SettingsError, match="FRIGATE_NOTIFY_RETENTION_DAYS"):
+            settings_from({"FRIGATE_NOTIFY_RETENTION_DAYS": raw})
+    assert settings_from({"FRIGATE_NOTIFY_RETENTION_DAYS": "7"}).frigate_notify_retention_days == 7
+
+
+def test_frigate_notify_max_attempts_validation() -> None:
+    for raw in ("abc", "0", "21"):
+        with pytest.raises(SettingsError, match="FRIGATE_NOTIFY_MAX_ATTEMPTS"):
+            settings_from({"FRIGATE_NOTIFY_MAX_ATTEMPTS": raw})
+    assert settings_from({"FRIGATE_NOTIFY_MAX_ATTEMPTS": "1"}).frigate_notify_max_attempts == 1

@@ -1,9 +1,10 @@
-"""Telegram-канал: клиент Bot API (long polling) и логика бота поверх того же AI-мозга.
+"""Telegram-канал: клиент Bot API (long polling, sendPhoto) и логика бота поверх того же AI-мозга.
 
 Только личный текстовый чат: allowlist по числовому user id, команды /start и /help,
 ответы из `answer_with_ai` (те же инструменты, vision-allowlist и fallback, что и в веб-чате).
-Голос, фото, группы и webhook — вне этого модуля. Токен бота не логируется
-и не попадает в тексты исключений.
+Голос, фото и группы в чате бота, webhook — вне этого модуля.
+`TelegramAPI.send_photo` использует воркер уведомлений Frigate (`ai_house.frigate_notifier`).
+Токен бота не логируется и не попадает в тексты исключений.
 """
 
 from __future__ import annotations
@@ -20,11 +21,14 @@ from ai_house.config import Settings
 from ai_house.conversations import ConversationStore
 from ai_house.frigate import CameraGateway
 from ai_house.llm import AIProvider
+from ai_house.states import StateStore
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_API_BASE_URL = "https://api.telegram.org"
 _REQUEST_TIMEOUT_SECONDS = 30.0  # getMe/sendMessage
+# Медиа (sendPhoto/sendVideo) грузится дольше текста: клипы до нескольких МБ.
+_MEDIA_REQUEST_TIMEOUT_SECONDS = 60.0
 _POLL_TIMEOUT_MARGIN_SECONDS = 15  # запас поверх long polling timeout
 _MESSAGE_LIMIT = 4000  # лимит Telegram — 4096, режем с запасом
 _MAX_BACKOFF_SECONDS = 30.0
@@ -43,7 +47,15 @@ class TelegramError(Exception):
 
 
 class TelegramUnavailableError(TelegramError):
-    """Telegram API недоступен: сеть, таймаут, HTTP 5xx или 429."""
+    """Telegram API недоступен: сеть, таймаут, HTTP 5xx или 429.
+
+    При HTTP 429 `retry_after` — пауза из `parameters.retry_after` тела ответа
+    (секунды), если она там есть и положительна; иначе None.
+    """
+
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class TelegramAPIError(TelegramError):
@@ -57,6 +69,27 @@ class TelegramAPIError(TelegramError):
 def _is_int(value: object) -> bool:
     """JSON-число, но не bool (в Python bool — подтип int)."""
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _parse_retry_after(response: httpx.Response) -> float | None:
+    """`parameters.retry_after` из тела ответа 429, если это число > 0; иначе None.
+
+    Невалидное/отсутствующее тело и некорректные значения не ломают обработку
+    ошибки — просто считаем паузу неизвестной (None).
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    parameters = body.get("parameters")
+    if not isinstance(parameters, dict):
+        return None
+    value = parameters.get("retry_after")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if value > 0 else None
 
 
 class TelegramAPI:
@@ -115,6 +148,82 @@ class TelegramAPI:
         }
         await self._call("sendMessage", payload, timeout=_REQUEST_TIMEOUT_SECONDS)
 
+    async def send_photo(
+        self,
+        chat_id: int,
+        image: bytes,
+        caption: str,
+        *,
+        filename: str = "snapshot.jpg",
+        mime_type: str = "image/jpeg",
+    ) -> None:
+        """Отправить фото с подписью (multipart/form-data, без parse_mode).
+
+        Снимки и кадры камер Frigate владельцем разрешены; caption — короткая
+        подпись нашего формата. Разбор ответа и ошибки — те же, что у `_call`.
+        """
+        await self._send_media(
+            "sendPhoto",
+            "photo",
+            chat_id,
+            image,
+            caption,
+            filename=filename,
+            mime_type=mime_type,
+        )
+
+    async def send_video(
+        self,
+        chat_id: int,
+        video: bytes,
+        caption: str,
+        *,
+        filename: str = "video.mp4",
+        mime_type: str = "video/mp4",
+    ) -> None:
+        """Отправить видео с подписью (multipart/form-data, без parse_mode).
+
+        Используется воркером уведомлений Frigate для клипов эпизодов.
+        """
+        await self._send_media(
+            "sendVideo",
+            "video",
+            chat_id,
+            video,
+            caption,
+            filename=filename,
+            mime_type=mime_type,
+        )
+
+    async def _send_media(
+        self,
+        method: str,
+        field: str,
+        chat_id: int,
+        payload: bytes,
+        caption: str,
+        *,
+        filename: str,
+        mime_type: str,
+    ) -> None:
+        """Общий multipart-запрос Bot API (sendPhoto/sendVideo).
+
+        Сеть/таймаут → TelegramUnavailableError; разбор ответа — `_interpret_response`.
+        """
+        try:
+            response = await self._http.post(
+                f"/bot{self._token}/{method}",
+                data={"chat_id": str(chat_id), "caption": caption},
+                files={field: (filename, payload, mime_type)},
+                timeout=_MEDIA_REQUEST_TIMEOUT_SECONDS,
+            )
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "Telegram API недоступен (метод=%s, ошибка=%s)", method, type(exc).__name__
+            )
+            raise TelegramUnavailableError("Telegram API не отвечает") from exc
+        self._interpret_response(method, response)
+
     async def _call(self, method: str, payload: dict[str, object], *, timeout: float) -> object:
         """POST `/bot<token>/<method>` → result из `{"ok": true, "result": ...}`.
 
@@ -130,11 +239,22 @@ class TelegramAPI:
                 "Telegram API недоступен (метод=%s, ошибка=%s)", method, type(exc).__name__
             )
             raise TelegramUnavailableError("Telegram API не отвечает") from exc
+        return self._interpret_response(method, response)
+
+    @staticmethod
+    def _interpret_response(method: str, response: httpx.Response) -> object:
+        """Общий разбор ответа Bot API: код HTTP + `{"ok": ..., "result": ...}`.
+
+        Без токена: в сообщения попадают только метод и код/описание ошибки.
+        """
         if response.status_code == 429 or response.status_code >= 500:
             logger.warning("Telegram API: HTTP %s (метод=%s)", response.status_code, method)
-            raise TelegramUnavailableError(f"Telegram API вернул HTTP {response.status_code}")
+            raise TelegramUnavailableError(
+                f"Telegram API вернул HTTP {response.status_code}",
+                retry_after=_parse_retry_after(response) if response.status_code == 429 else None,
+            )
         if response.status_code >= 400:
-            raise self._request_error(method, response)
+            raise TelegramAPI._request_error(method, response)
         try:
             body = response.json()
         except ValueError as exc:
@@ -172,10 +292,11 @@ class SendMessageGateway(Protocol):
 
 
 class TelegramBot:
-    """Логика бота: allowlist, команды, текст → тот же AI-мозг, история по чату.
+    """Логика бота: только личные чаты, allowlist, команды, текст → AI-мозг.
 
-    Общие объекты (Frigate, AI-провайдер, история) — на процесс; ключ истории —
-    `tg_<chat_id>`.
+    Общие объекты (Frigate, AI-провайдер, история, состояния) — на процесс;
+    ключ истории — `tg_<chat_id>`. Сообщения из групп/каналов игнорируются
+    целиком: без ответа, без LLM и инструментов, в логе только факт.
     """
 
     def __init__(
@@ -185,26 +306,33 @@ class TelegramBot:
         frigate: CameraGateway,
         ai: AIProvider | None,
         conversations: ConversationStore,
+        states: StateStore,
     ) -> None:
         self._api = api
         self._settings = settings
         self._frigate = frigate
         self._ai = ai
         self._conversations = conversations
+        self._states = states
         self._allowed_user_ids = settings.telegram_allowed_user_ids
 
     async def handle_update(self, update: dict[str, object]) -> None:
         message = update.get("message")
         if not isinstance(message, dict):
             return  # не-сообщения (callback_query и т.п.) игнорируем
+        chat = message.get("chat")
+        if not isinstance(chat, dict) or chat.get("type") != "private":
+            # Только личные чаты: группы/супергруппы/каналы игнорируем до любых
+            # ответов и вызовов LLM. В логе только факт, без текста сообщения.
+            logger.warning("Telegram: обновление не из личного чата — игнорируется")
+            return
         author = message.get("from")
         author_id = author.get("id") if isinstance(author, dict) else None
         if not _is_int(author_id) or author_id not in self._allowed_user_ids:
             # Без текста и имени в логе: только факт.
             logger.warning("Telegram: сообщение от неразрешённого пользователя — игнорируется")
             return
-        chat = message.get("chat")
-        chat_id = chat.get("id") if isinstance(chat, dict) else None
+        chat_id = chat.get("id")
         if not _is_int(chat_id):
             return
         text = message.get("text")
@@ -226,6 +354,7 @@ class TelegramBot:
             self._frigate,
             self._ai,
             self._conversations,
+            self._states,
         )
         # Статус ok/partial/error не меняет факт отправки: текст ответа уже честный.
         await self._send(chat_id, answer.reply)

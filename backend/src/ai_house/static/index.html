@@ -36,6 +36,13 @@
     margin: 0 auto;
     padding: 0 12px;
   }
+  /* Страница внутри оболочки приложения (чат или состояния). */
+  .page {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
   .hidden { display: none; }
 
   /* Экран входа */
@@ -76,7 +83,7 @@
   .login-box button:disabled { opacity: 0.6; cursor: default; }
   #login-error { min-height: 20px; margin: 12px 0 0; font-size: 14px; color: var(--error); text-align: center; }
 
-  /* Экран чата */
+  /* Оболочка приложения: шапка + навигация + страницы */
   header {
     display: flex;
     align-items: center;
@@ -95,6 +102,25 @@
     cursor: pointer;
   }
   #logout-button:hover { color: var(--text); border-color: var(--muted); }
+  #main-nav {
+    display: flex;
+    gap: 6px;
+    padding: 10px 2px;
+    border-bottom: 1px solid var(--border);
+  }
+  .nav-button {
+    padding: 8px 16px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .nav-button:hover { color: var(--text); }
+  .nav-button[aria-current="page"] { background: var(--panel); color: var(--text); }
+
+  /* Страница чата */
   #messages {
     flex: 1;
     overflow-y: auto;
@@ -172,6 +198,76 @@
   }
   #send-button:hover { background: var(--accent-dark); }
   #send-button:disabled { opacity: 0.6; cursor: default; }
+
+  /* Страница состояний */
+  #states-page { overflow-y: auto; padding: 14px 2px; }
+  #states-page h2 { margin: 0 0 12px; font-size: 17px; }
+  #states-list { display: flex; flex-direction: column; gap: 10px; }
+  .state-status {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    padding: 28px 12px;
+    color: var(--muted);
+    font-size: 14px;
+    text-align: center;
+  }
+  .state-status .error-text { color: var(--error); overflow-wrap: break-word; }
+  .loading-hint { animation: typing-pulse 1.2s ease-in-out infinite; }
+  .retry-button {
+    padding: 8px 18px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--muted);
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .retry-button:hover { color: var(--text); border-color: var(--muted); }
+  .state-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+  }
+  .state-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .state-title { font-size: 15px; cursor: pointer; }
+  .state-desc { font-size: 13px; color: var(--muted); line-height: 1.4; }
+  .state-meta { font-size: 12px; color: var(--muted); min-height: 14px; }
+  .state-meta.error-text { color: var(--error); }
+  .switch {
+    appearance: none;
+    -webkit-appearance: none;
+    flex-shrink: 0;
+    width: 46px;
+    height: 26px;
+    margin: 2px 0 0;
+    border-radius: 999px;
+    background: var(--border);
+    position: relative;
+    cursor: pointer;
+    transition: background 0.15s ease;
+  }
+  .switch::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--muted);
+    transition: left 0.15s ease, background 0.15s ease;
+  }
+  .switch:checked { background: var(--accent); }
+  .switch:checked::after { left: 23px; background: #fff; }
+  .switch:disabled { opacity: 0.5; cursor: default; }
+  .switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 </style>
 </head>
 <body>
@@ -186,21 +282,35 @@
   </form>
 </div>
 
-<div id="chat-view" class="view hidden">
+<div id="app-view" class="view hidden">
   <header>
     <h1>AI House</h1>
     <button type="button" id="logout-button">Выйти</button>
   </header>
-  <main id="messages" aria-live="polite"></main>
-  <div id="suggestions">
-    <button type="button" class="chip" data-question="Сколько человек в зале?">Сколько человек в зале?</button>
-    <button type="button" class="chip" data-question="Сколько человек на улице?">Сколько человек на улице?</button>
-    <button type="button" class="chip" data-question="Что сейчас в зале?">Что сейчас в зале?</button>
-  </div>
-  <form id="chat-form">
-    <input id="chat-input" type="text" placeholder="Спросите что-нибудь…" autocomplete="off" maxlength="2000">
-    <button type="submit" id="send-button">Отправить</button>
-  </form>
+  <nav id="main-nav" aria-label="Разделы">
+    <button type="button" class="nav-button" data-page="chat" aria-current="page">Чат</button>
+    <button type="button" class="nav-button" data-page="states">Состояния</button>
+  </nav>
+
+  <section id="chat-page" class="page">
+    <div id="messages" aria-live="polite"></div>
+    <div id="suggestions">
+      <button type="button" class="chip" data-question="Сколько человек в зале?">Сколько человек в зале?</button>
+      <button type="button" class="chip" data-question="Сколько человек на улице?">Сколько человек на улице?</button>
+      <button type="button" class="chip" data-question="Что сейчас в зале?">Что сейчас в зале?</button>
+      <button type="button" class="chip" data-question="Следи за домом">Следи за домом</button>
+      <button type="button" class="chip" data-question="Ты следишь за домом?">Ты следишь за домом?</button>
+    </div>
+    <form id="chat-form">
+      <input id="chat-input" type="text" placeholder="Спросите что-нибудь…" autocomplete="off" maxlength="2000">
+      <button type="submit" id="send-button">Отправить</button>
+    </form>
+  </section>
+
+  <section id="states-page" class="page hidden" aria-label="Состояния">
+    <h2>Состояния</h2>
+    <div id="states-list"></div>
+  </section>
 </div>
 
 <script>
@@ -213,12 +323,19 @@
   var loginButton = document.getElementById("login-button");
   var loginError = document.getElementById("login-error");
 
-  var chatView = document.getElementById("chat-view");
+  var appView = document.getElementById("app-view");
+  var chatPage = document.getElementById("chat-page");
+  var statesPage = document.getElementById("states-page");
+  var navButtons = Array.prototype.slice.call(
+    document.querySelectorAll("#main-nav .nav-button")
+  );
   var messages = document.getElementById("messages");
   var chatForm = document.getElementById("chat-form");
   var chatInput = document.getElementById("chat-input");
   var sendButton = document.getElementById("send-button");
   var logoutButton = document.getElementById("logout-button");
+
+  var statesList = document.getElementById("states-list");
 
   // Идентификатор диалога: один на браузер, в localStorage
   // (crypto.randomUUID недоступен по HTTP; при запрете localStorage — в переменной).
@@ -236,21 +353,55 @@
   } catch (e) { /* localStorage недоступен — остаёмся на переменной */ }
 
   function showLogin() {
+    // Повторные вызовы (поздний 401 от висящего запроса) не должны
+    // затирать пароль, который пользователь уже вводит.
+    if (!loginView.classList.contains("hidden")) { return; }
+    // Реальный переход на экран входа (logout, 401): идущий чат-запрос
+    // больше не актуален — сбрасываем кнопку/индикатор, поздний ответ
+    // будет проигнорирован по токену.
+    resetChatRequest();
     loginError.textContent = "";
     passwordInput.value = "";
-    chatView.classList.add("hidden");
+    appView.classList.add("hidden");
     loginView.classList.remove("hidden");
     passwordInput.focus();
   }
 
-  function showChat() {
+  function showApp() {
     loginView.classList.add("hidden");
-    chatView.classList.remove("hidden");
+    appView.classList.remove("hidden");
+    showPage("chat");
     if (!messages.childElementCount) {
       addMessage("system", "Спросите что угодно — например, «Сколько человек в зале?» или «Что сейчас происходит в зале?»");
     }
     chatInput.focus();
   }
+
+  // Переключение страниц без перезагрузки: чат остаётся в DOM,
+  // поэтому история, введённый текст и идущие запросы не теряются.
+  function showPage(name) {
+    var isChat = name === "chat";
+    chatPage.classList.toggle("hidden", !isChat);
+    statesPage.classList.toggle("hidden", isChat);
+    navButtons.forEach(function (button) {
+      if (button.getAttribute("data-page") === name) {
+        button.setAttribute("aria-current", "page");
+      } else {
+        button.removeAttribute("aria-current");
+      }
+    });
+    if (!isChat) {
+      // При каждом открытии перечитываем список: он мог измениться
+      // через чат или Telegram.
+      loadStates();
+    }
+  }
+
+  navButtons.forEach(function (button) {
+    button.addEventListener("click", function () {
+      showPage(button.getAttribute("data-page"));
+    });
+  });
 
   // Текст пользователя/сервера выводится только через textContent — без innerHTML.
   function addMessage(kind, text) {
@@ -291,6 +442,259 @@
     typingMessage = null;
   }
 
+  // Монотонный токен чат-запроса: обработчики устаревшего запроса
+  // (после выхода из аккаунта или возврата на экран входа) не меняют DOM.
+  var chatRequestToken = 0;
+
+  // Сброс состояния отправки при реальном переходе на экран входа:
+  // кнопка и поле ввода активны, индикатор «печатает…» скрыт,
+  // идущий запрос объявляется неактуальным.
+  function resetChatRequest() {
+    chatRequestToken += 1;
+    setSending(false);
+    hideTyping();
+  }
+
+  /* Страница «Состояния» */
+
+  // Счётчик запросов: ответ устаревшего GET игнорируется
+  // (быстрое переключение вкладок, выход из аккаунта).
+  var statesLoadToken = 0;
+
+  // Гонка GET/PATCH: если ответ GET перерисовал список, пока идёт PATCH,
+  // он мог отразить значение до фиксации изменения. После завершения
+  // последнего PATCH список перечитывается (см. finishStatePatch).
+  var statesPatchActive = 0;
+  var statesLoadedDuringPatch = false;
+
+  function clearStatesList() {
+    while (statesList.firstChild) {
+      statesList.removeChild(statesList.firstChild);
+    }
+  }
+
+  function renderStatesLoading() {
+    clearStatesList();
+    var box = document.createElement("div");
+    box.className = "state-status";
+    var hint = document.createElement("div");
+    hint.className = "loading-hint";
+    hint.textContent = "Загрузка…";
+    box.appendChild(hint);
+    statesList.appendChild(box);
+  }
+
+  function renderStatesError(message) {
+    clearStatesList();
+    var box = document.createElement("div");
+    box.className = "state-status";
+    var text = document.createElement("div");
+    text.className = "error-text";
+    text.textContent = message;
+    var retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "retry-button";
+    retry.textContent = "Повторить";
+    retry.addEventListener("click", loadStates);
+    box.appendChild(text);
+    box.appendChild(retry);
+    statesList.appendChild(box);
+  }
+
+  function renderStatesEmpty() {
+    clearStatesList();
+    var box = document.createElement("div");
+    box.className = "state-status";
+    box.textContent = "Нет состояний";
+    statesList.appendChild(box);
+  }
+
+  function extractDetail(data) {
+    return data && typeof data.detail === "string" ? data.detail : "";
+  }
+
+  function formatUpdatedAt(iso) {
+    if (!iso) { return ""; }
+    var date = new Date(iso);
+    if (isNaN(date.getTime())) { return ""; }
+    return "Обновлено " + date.toLocaleString("ru-RU", {
+      day: "2-digit",
+      month: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit"
+    });
+  }
+
+  function buildStateRow(state, index) {
+    var row = document.createElement("div");
+    row.className = "state-row";
+
+    var switchId = "state-switch-" + index;
+    var info = document.createElement("div");
+    info.className = "state-info";
+
+    var title = document.createElement("label");
+    title.className = "state-title";
+    title.setAttribute("for", switchId);
+    title.textContent = state.title || state.key;
+    info.appendChild(title);
+
+    if (state.description) {
+      var desc = document.createElement("div");
+      desc.className = "state-desc";
+      desc.textContent = state.description;
+      info.appendChild(desc);
+    }
+
+    var meta = document.createElement("div");
+    meta.className = "state-meta";
+    meta.textContent = formatUpdatedAt(state.updated_at);
+    info.appendChild(meta);
+
+    var sw = document.createElement("input");
+    sw.type = "checkbox";
+    sw.id = switchId;
+    sw.className = "switch";
+    sw.setAttribute("role", "switch");
+    sw.setAttribute("aria-label", state.title || state.key);
+    sw.checked = state.value === true;
+    sw.addEventListener("change", function () {
+      onStateToggle(sw, meta, state);
+    });
+
+    row.appendChild(info);
+    row.appendChild(sw);
+    return row;
+  }
+
+  function renderStates(states) {
+    clearStatesList();
+    if (!states.length) {
+      renderStatesEmpty();
+      return;
+    }
+    states.forEach(function (state, index) {
+      statesList.appendChild(buildStateRow(state, index));
+    });
+  }
+
+  function loadStates() {
+    var token = ++statesLoadToken;
+    renderStatesLoading();
+    fetch("/api/states", { credentials: "same-origin" })
+      .then(function (response) {
+        if (token !== statesLoadToken) { return null; }
+        if (response.status === 401) {
+          showLogin();
+          return null;
+        }
+        if (!response.ok) {
+          return response.json().catch(function () { return null; }).then(function (data) {
+            if (token !== statesLoadToken) { return null; }
+            renderStatesError(extractDetail(data) || "Не удалось загрузить состояния");
+            return null;
+          });
+        }
+        return response.json().catch(function () { return null; });
+      })
+      .then(function (data) {
+        if (!data || token !== statesLoadToken) { return; }
+        if (statesPatchActive > 0) {
+          // Ответ мог прийти раньше фиксации идущего PATCH — после его
+          // завершения список будет перечитан (см. finishStatePatch).
+          statesLoadedDuringPatch = true;
+        }
+        renderStates(Array.isArray(data.states) ? data.states : []);
+      })
+      .catch(function () {
+        if (token !== statesLoadToken) { return; }
+        renderStatesError("Не удалось связаться с сервером");
+      });
+  }
+
+  // Завершение PATCH (успех/ошибка/сбой сети): когда закончился последний
+  // из идущих PATCH и за это время успел примениться возможно устаревший GET,
+  // перечитываем список — но только при открытой вкладке «Состояния»
+  // (иначе свежий GET всё равно выполнится при следующем открытии вкладки).
+  function finishStatePatch() {
+    statesPatchActive -= 1;
+    if (statesPatchActive > 0) { return; }
+    var stale = statesLoadedDuringPatch;
+    statesLoadedDuringPatch = false;
+    if (stale
+        && !appView.classList.contains("hidden")
+        && !statesPage.classList.contains("hidden")) {
+      loadStates();
+    }
+  }
+
+  function applyStateError(sw, meta, state, previous, message) {
+    sw.disabled = false;
+    sw.checked = previous;
+    state.value = previous;
+    meta.textContent = message;
+    meta.classList.add("error-text");
+  }
+
+  function stateErrorText(status, data) {
+    var detail = extractDetail(data);
+    if (detail) { return detail; }
+    if (status === 404) { return "Состояние не найдено"; }
+    if (status === 422) { return "Некорректное значение"; }
+    return "Не удалось изменить состояние";
+  }
+
+  // Переключение состояния: без «оптимистичного» вида — прежнее положение
+  // возвращается на время запроса, новое применяется только после 200.
+  function onStateToggle(sw, meta, state) {
+    if (sw.disabled) { return; }
+    var desired = sw.checked;
+    var previous = state.value === true;
+    sw.checked = previous;
+    sw.disabled = true;
+    meta.classList.remove("error-text");
+    meta.textContent = "Сохранение…";
+    statesPatchActive += 1;
+
+    fetch("/api/states/" + encodeURIComponent(state.key), {
+      method: "PATCH",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ value: desired })
+    })
+      .then(function (response) {
+        if (response.status === 401) {
+          sw.disabled = false;
+          showLogin();
+          return null;
+        }
+        if (!response.ok) {
+          return response.json().catch(function () { return null; }).then(function (data) {
+            applyStateError(sw, meta, state, previous, stateErrorText(response.status, data));
+            return null;
+          });
+        }
+        return response.json().catch(function () { return null; });
+      })
+      .then(function (data) {
+        if (data && !data.state) {
+          applyStateError(sw, meta, state, previous, "Некорректный ответ сервера");
+          data = null;
+        }
+        if (data) {
+          sw.disabled = false;
+          sw.checked = data.state.value === true;
+          state.value = data.state.value;
+          meta.textContent = formatUpdatedAt(data.state.updated_at);
+        }
+        finishStatePatch();
+      })
+      .catch(function () {
+        applyStateError(sw, meta, state, previous, "Не удалось связаться с сервером");
+        finishStatePatch();
+      });
+  }
+
   loginForm.addEventListener("submit", function (event) {
     event.preventDefault();
     loginError.textContent = "";
@@ -303,7 +707,7 @@
     }).then(function (response) {
       loginButton.disabled = false;
       if (response.ok) {
-        showChat();
+        showApp();
       } else {
         loginError.textContent = "Неверный пароль";
         passwordInput.select();
@@ -319,17 +723,20 @@
     fetch("/api/logout", { method: "POST", credentials: "same-origin" })
       .then(function () {
         logoutButton.disabled = false;
+        resetChatRequest(); // идущий чат-запрос не актуален: сброс кнопки/индикатора
         messages.textContent = "";
+        statesLoadToken += 1; // ответы «висящих» запросов состояний больше не актуальны
         showLogin();
       })
       .catch(function () {
         logoutButton.disabled = false;
-        // Остаемся в чате: сервер мог временно не ответить, cookie ещё действителен.
+        // Остаемся в приложении: сервер мог временно не ответить, cookie ещё действителен.
         addMessage("system", "Не удалось выйти: сервер не отвечает");
       });
   });
 
   function ask(text) {
+    var token = ++chatRequestToken;
     addMessage("user", text);
     setSending(true);
     showTyping();
@@ -339,6 +746,7 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: text, conversation_id: conversationId })
     }).then(function (response) {
+      if (token !== chatRequestToken) { return null; }
       setSending(false);
       hideTyping();
       if (response.status === 401) {
@@ -352,7 +760,7 @@
       }
       return response.json();
     }).then(function (data) {
-      if (!data) { return; }
+      if (!data || token !== chatRequestToken) { return; }
       // Ошибки получения данных — системным сообщением, чтобы не выглядеть ответом.
       if (data.status === "error") {
         addMessage("system", data.reply);
@@ -360,6 +768,7 @@
         addMessage("assistant", data.reply);
       }
     }).catch(function () {
+      if (token !== chatRequestToken) { return; }
       setSending(false);
       hideTyping();
       addMessage("system", "Не удалось связаться с сервером");
@@ -382,10 +791,10 @@
     });
   });
 
-  // При загрузке: 200 от /api/me → чат, иначе экран входа.
+  // При загрузке: 200 от /api/me → приложение, иначе экран входа.
   fetch("/api/me", { credentials: "same-origin" })
     .then(function (response) {
-      if (response.ok) { showChat(); } else { showLogin(); }
+      if (response.ok) { showApp(); } else { showLogin(); }
     })
     .catch(showLogin);
 })();

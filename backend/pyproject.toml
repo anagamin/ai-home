@@ -13,6 +13,7 @@ dependencies = [
     "uvicorn==0.58.0",
     "httpx==0.29.0",
     "pydantic==2.14.4",
+    "asyncpg==0.32.0",
     "tzdata==2026.6",
 ]
 
@@ -26,10 +27,13 @@ dev = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-ai_house = ["static/*.html"]
+ai_house = ["static/*.html", "migrations/*.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "postgres: интеграционные тесты с реальным PostgreSQL (нужен TEST_POSTGRES_DSN)",
+]
 
 [tool.ruff]
 line-length = 100

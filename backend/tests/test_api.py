@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from conftest import (
+    DEFAULT_TEST_STATES,
     TEST_PASSWORD,
     FakeAIProvider,
     FakeCameraGateway,
@@ -17,6 +20,7 @@ from conftest import (
 from ai_house.conversations import ConversationStore
 from ai_house.frigate import CameraUnavailableError, FrigateUnavailableError
 from ai_house.security import COOKIE_NAME
+from ai_house.states import InMemoryStateStore, StatesUnavailableError
 
 
 def test_health() -> None:
@@ -227,3 +231,134 @@ def test_chat_describe_camera_not_called_for_disallowed_camera() -> None:
     assert response.json()["status"] == "ok"
     assert frigate.frame_requests == []  # кадр не запрашивался
     assert ai.image_calls == []  # в облако ничего не ушло
+
+
+# --- Состояния дома: GET/PATCH /api/states ---
+
+
+def test_states_without_cookie_401() -> None:
+    assert make_client().get("/api/states").status_code == 401
+    response = make_client().patch("/api/states/watch_home", json={"value": True})
+    assert response.status_code == 401
+
+
+def test_get_states_ok() -> None:
+    client = make_client()
+    login(client)
+    response = client.get("/api/states")
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["states"]) == 1
+    item = body["states"][0]
+    assert item["key"] == "watch_home"
+    assert item["value_type"] == "boolean"
+    assert item["value"] is False
+    assert item["title"] == "Слежение за домом"
+    assert "Frigate" in item["description"]
+    # updated_at — ISO 8601 с UTC-смещением
+    assert datetime.fromisoformat(item["updated_at"]).utcoffset() is not None
+    assert item["updated_at"].endswith("+00:00")
+
+
+def test_patch_state_true_and_false() -> None:
+    store = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    client = make_client(states=store)
+    login(client)
+    response = client.patch("/api/states/watch_home", json={"value": True})
+    assert response.status_code == 200
+    item = response.json()["state"]
+    assert item["key"] == "watch_home"
+    assert item["value"] is True
+    assert item["value_type"] == "boolean"
+    response = client.patch("/api/states/watch_home", json={"value": False})
+    assert response.status_code == 200
+    assert response.json()["state"]["value"] is False
+
+
+def test_patch_state_idempotent() -> None:
+    store = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    client = make_client(states=store)
+    login(client)
+    for _ in range(2):
+        response = client.patch("/api/states/watch_home", json={"value": True})
+        assert response.status_code == 200
+        assert response.json()["state"]["value"] is True
+
+
+def test_patch_state_string_true_422() -> None:
+    client = make_client()
+    login(client)
+    response = client.patch("/api/states/watch_home", json={"value": "true"})
+    assert response.status_code == 422
+
+
+def test_patch_state_int_422() -> None:
+    client = make_client()
+    login(client)
+    response = client.patch("/api/states/watch_home", json={"value": 1})
+    assert response.status_code == 422
+
+
+def test_patch_state_null_422() -> None:
+    client = make_client()
+    login(client)
+    response = client.patch("/api/states/watch_home", json={"value": None})
+    assert response.status_code == 422
+
+
+def test_patch_state_missing_value_422() -> None:
+    client = make_client()
+    login(client)
+    response = client.patch("/api/states/watch_home", json={})
+    assert response.status_code == 422
+
+
+def test_patch_state_extra_field_422() -> None:
+    client = make_client()
+    login(client)
+    response = client.patch("/api/states/watch_home", json={"value": True, "force": True})
+    assert response.status_code == 422
+
+
+def test_patch_state_unknown_key_404() -> None:
+    client = make_client()
+    login(client)
+    response = client.patch("/api/states/alarm", json={"value": True})
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Неизвестное состояние"}
+
+
+def test_states_store_unavailable_503() -> None:
+    store = InMemoryStateStore(
+        dict(DEFAULT_TEST_STATES), failure=StatesUnavailableError("БД недоступна")
+    )
+    client = make_client(states=store)
+    login(client)
+    response = client.get("/api/states")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Хранилище состояний недоступно"}
+    response = client.patch("/api/states/watch_home", json={"value": True})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Хранилище состояний недоступно"}
+    # Детали ошибки хранилища наружу не отдаются
+    assert "БД недоступна" not in response.text
+
+
+def test_patch_unknown_key_with_broken_store_still_404() -> None:
+    # Неизвестный ключ не должен обращаться к хранилищу — 404 даже при сбое БД.
+    store = InMemoryStateStore(
+        dict(DEFAULT_TEST_STATES), failure=StatesUnavailableError("БД недоступна")
+    )
+    client = make_client(states=store)
+    login(client)
+    response = client.patch("/api/states/unknown", json={"value": True})
+    assert response.status_code == 404
+
+
+def test_health_independent_of_store() -> None:
+    store = InMemoryStateStore(
+        dict(DEFAULT_TEST_STATES), failure=StatesUnavailableError("БД недоступна")
+    )
+    client = make_client(states=store)
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/health").json() == {"status": "ok"}

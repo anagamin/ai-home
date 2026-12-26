@@ -6,7 +6,8 @@
 
 - **Mosquitto 2.0.23** на сервере (порт 1883, LAN); единственный известный MQTT-пользователь — `frigate` с ACL `readwrite frigate/#`; пароль в `mosquitto/config/passwd` на сервере (после утечки в чат смена **не подтверждена** — проверить).
 - **Frigate публикует свои стандартные топики** вида `frigate/<camera>/person` (счётчики детекций) — работают.
-- **webchat и telegram-bot MQTT не используют** — читают REST API Frigate; топики `aihouse/` из этого документа пока никем не публикуются.
+- **webchat, telegram-bot и frigate-notifier MQTT не используют** — читают REST API Frigate. Топики `aihouse/` из этого документа пока никем не публикуются.
+- **Уведомления о детекциях Frigate идут через REST, не через MQTT**: воркер `frigate-notifier` опрашивает `GET /api/events` Frigate и отправляет снимки в Telegram (`sendPhoto`); дедупликация — в PostgreSQL (ADR-0009). Схема `aihouse/...` ниже — целевая, на случай будущих MQTT-интеграций.
 
 ## 1. Соглашение об именовании
 

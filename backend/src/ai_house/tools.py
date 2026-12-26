@@ -1,7 +1,8 @@
-"""Инструменты LLM: count_people (детекция Frigate) и describe_camera (облачный vision).
+"""Инструменты LLM: count_people (детекция Frigate), describe_camera (облачный vision)
+и постоянные состояния дома (get_home_states, set_watch_home).
 
 Generic-доступа (shell/sql/http) здесь нет и быть не может: только типизированные
-действия над камерами. Ошибки наружу не пробрасываются — модель получает JSON с ok=false.
+действия. Ошибки наружу не пробрасываются — модель получает JSON с ok=false.
 """
 
 from __future__ import annotations
@@ -9,9 +10,12 @@ from __future__ import annotations
 import json
 import logging
 
+from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
+
 from ai_house.frigate import CameraGateway, FrigateError
 from ai_house.intents import LIVING_ROOM, OUTDOOR
 from ai_house.llm import AIError, AIProvider
+from ai_house.states import STATE_DEFINITIONS, WATCH_HOME, StateError, StateStore
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +26,10 @@ _CAMERA_HINTS = {"living_room": "зал/гостиная", "outdoor": "улиц�
 
 COUNT_PEOPLE_NAME = "count_people"
 DESCRIBE_CAMERA_NAME = "describe_camera"
+GET_HOME_STATES_NAME = "get_home_states"
+SET_WATCH_HOME_NAME = "set_watch_home"
+
+_STATE_UNAVAILABLE_ERROR = "Хранилище состояний недоступно"
 
 COUNT_PEOPLE_SPEC: dict[str, object] = {
     "type": "function",
@@ -84,11 +92,66 @@ def describe_camera_spec(allowed_cameras: frozenset[str]) -> dict[str, object]:
     }
 
 
+GET_HOME_STATES_SPEC: dict[str, object] = {
+    "type": "function",
+    "function": {
+        "name": GET_HOME_STATES_NAME,
+        "description": (
+            "Возвращает постоянные состояния дома (ключ, значение, время "
+            "обновления). Используйте для вопросов вида «следишь ли за домом», "
+            "«включена ли охрана/сигнализация»."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+}
+
+SET_WATCH_HOME_SPEC: dict[str, object] = {
+    "type": "function",
+    "function": {
+        "name": SET_WATCH_HOME_NAME,
+        "description": (
+            "Включает или выключает слежение за домом — уведомления в Telegram "
+            "о детекциях Frigate (не физическая охранная система). "
+            "«следи за домом»/«включи охрану» → enabled=true; "
+            "«перестань следить»/«выключи охрану» → enabled=false."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "type": "boolean",
+                    "description": "true — включить слежение, false — выключить.",
+                },
+            },
+            "required": ["enabled"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+class SetWatchHomeArgs(BaseModel):
+    """Аргументы set_watch_home: строго bool, без лишних полей."""
+
+    enabled: StrictBool
+    model_config = ConfigDict(extra="forbid")
+
+
+class NoArgs(BaseModel):
+    """Инструмент без параметров: любые аргументы запрещены."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
 def tool_specs(cloud_vision_cameras: frozenset[str]) -> list[dict[str, object]]:
     """Спецификации инструментов для модели; describe_camera — только при непустом allowlist."""
-    specs: list[dict[str, object]] = [COUNT_PEOPLE_SPEC]
+    specs: list[dict[str, object]] = [COUNT_PEOPLE_SPEC, GET_HOME_STATES_SPEC, SET_WATCH_HOME_SPEC]
     if cloud_vision_cameras:
-        specs.append(describe_camera_spec(cloud_vision_cameras))
+        specs.insert(1, describe_camera_spec(cloud_vision_cameras))
     return specs
 
 
@@ -99,6 +162,7 @@ async def execute_tool(
     frigate: CameraGateway,
     ai: AIProvider,
     cloud_vision_cameras: frozenset[str],
+    states: StateStore,
 ) -> str:
     """Исполняет вызов инструмента и возвращает JSON-результат; исключений не бросает."""
     try:
@@ -114,6 +178,10 @@ async def execute_tool(
         return await _count_people(arguments, frigate)
     if name == DESCRIBE_CAMERA_NAME:
         return await _describe_camera(arguments, frigate, ai, cloud_vision_cameras)
+    if name == GET_HOME_STATES_NAME:
+        return await _get_home_states(arguments, states)
+    if name == SET_WATCH_HOME_NAME:
+        return await _set_watch_home(arguments, states)
     logger.warning("Вызван неизвестный инструмент %s", name)
     return _error_result("неизвестный инструмент")
 
@@ -176,4 +244,55 @@ async def _describe_camera(
         )
     return json.dumps(
         {"ok": True, "camera": camera, "description": description}, ensure_ascii=False
+    )
+
+
+async def _get_home_states(arguments: dict[str, object], states: StateStore) -> str:
+    try:
+        NoArgs.model_validate(arguments)
+    except ValidationError:
+        logger.warning("get_home_states: невалидные аргументы")
+        return _error_result("невалидные аргументы инструмента")
+    try:
+        items = await states.list_states()
+    except StateError as exc:
+        logger.warning("get_home_states: хранилище недоступно (%s)", type(exc).__name__)
+        return _error_result(_STATE_UNAVAILABLE_ERROR)
+    payload: dict[str, object] = {
+        "ok": True,
+        "states": {
+            item.key: {"value": item.value, "updated_at": item.updated_at.isoformat()}
+            for item in items
+        },
+    }
+    return json.dumps(payload, ensure_ascii=False)
+
+
+async def _set_watch_home(arguments: dict[str, object], states: StateStore) -> str:
+    try:
+        parsed = SetWatchHomeArgs.model_validate(arguments)
+    except ValidationError:
+        logger.warning("set_watch_home: невалидные аргументы")
+        return _error_result("невалидные аргументы инструмента")
+    definition = STATE_DEFINITIONS.get(WATCH_HOME)
+    if definition is None or not definition.llm_writable:
+        # Реестр состояний запрещает LLM менять это состояние. Канал человека
+        # (REST PATCH /api/states) этой проверкой не ограничивается.
+        logger.warning("set_watch_home: состояние недоступно LLM для записи")
+        return _error_result("Изменение этого состояния недоступно")
+    try:
+        state = await states.set_boolean(WATCH_HOME, parsed.enabled)
+    except StateError as exc:
+        logger.warning("set_watch_home: хранилище недоступно (%s)", type(exc).__name__)
+        return _error_result(_STATE_UNAVAILABLE_ERROR)
+    return json.dumps(
+        {
+            "ok": True,
+            "state": {
+                "key": state.key,
+                "value": state.value,
+                "updated_at": state.updated_at.isoformat(),
+            },
+        },
+        ensure_ascii=False,
     )

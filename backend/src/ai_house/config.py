@@ -31,6 +31,46 @@ _DEFAULT_TELEGRAM_API_BASE_URL = "https://api.telegram.org"
 _DEFAULT_TELEGRAM_POLL_TIMEOUT_SECONDS = 25  # < 30, чтобы контейнер успевал останавливаться
 _MIN_TELEGRAM_POLL_TIMEOUT_SECONDS = 1
 _MAX_TELEGRAM_POLL_TIMEOUT_SECONDS = 60
+_DEFAULT_POSTGRES_HOST = "postgres"
+_DEFAULT_POSTGRES_PORT = 5432
+_MIN_POSTGRES_PORT = 1
+_MAX_POSTGRES_PORT = 65535
+_DEFAULT_POSTGRES_DB = "ai_house"
+_DEFAULT_POSTGRES_USER = "ai_house"
+_DEFAULT_POSTGRES_COMMAND_TIMEOUT_SECONDS = 3.0
+_DEFAULT_FRIGATE_NOTIFY_ENABLED = True
+_MIN_FRIGATE_NOTIFY_POLL_SECONDS = 0.5
+_MAX_FRIGATE_NOTIFY_POLL_SECONDS = 60.0
+_DEFAULT_FRIGATE_NOTIFY_POLL_SECONDS = 2.0
+_DEFAULT_FRIGATE_NOTIFY_CAMERAS = "living_room,outdoor"
+_DEFAULT_FRIGATE_NOTIFY_LABELS = (
+    "person,bicycle,car,motorcycle,bus,boat,bird,cat,dog,horse,"
+    "sheep,cow,bear,elephant,giraffe,zebra,backpack,handbag,suitcase"
+)
+_MIN_FRIGATE_NOTIFY_MAX_EVENT_AGE_SECONDS = 10.0
+_MAX_FRIGATE_NOTIFY_MAX_EVENT_AGE_SECONDS = 3600.0
+_DEFAULT_FRIGATE_NOTIFY_MAX_EVENT_AGE_SECONDS = 180.0
+_MIN_FRIGATE_NOTIFY_SNAPSHOT_WAIT_SECONDS = 0.0
+_MAX_FRIGATE_NOTIFY_SNAPSHOT_WAIT_SECONDS = 120.0
+_DEFAULT_FRIGATE_NOTIFY_SNAPSHOT_WAIT_SECONDS = 10.0
+_MIN_FRIGATE_NOTIFY_RETENTION_DAYS = 1
+_MAX_FRIGATE_NOTIFY_RETENTION_DAYS = 365
+_DEFAULT_FRIGATE_NOTIFY_RETENTION_DAYS = 30
+_MIN_FRIGATE_NOTIFY_MAX_ATTEMPTS = 1
+_MAX_FRIGATE_NOTIFY_MAX_ATTEMPTS = 20
+_DEFAULT_FRIGATE_NOTIFY_MAX_ATTEMPTS = 5
+_MIN_FRIGATE_NOTIFY_EVENT_MAX_SECONDS = 10
+_MAX_FRIGATE_NOTIFY_EVENT_MAX_SECONDS = 3600
+_DEFAULT_FRIGATE_NOTIFY_EVENT_MAX_SECONDS = 60
+_MIN_FRIGATE_NOTIFY_VIDEO_MIN_SECONDS = 0.0
+_MAX_FRIGATE_NOTIFY_VIDEO_MIN_SECONDS = 600.0
+_DEFAULT_FRIGATE_NOTIFY_VIDEO_MIN_SECONDS = 5.0
+_MIN_FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS = 0.0
+_MAX_FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS = 120.0
+_DEFAULT_FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS = 12.0
+_MIN_FRIGATE_NOTIFY_VIDEO_MAX_BYTES = 1_048_576
+_MAX_FRIGATE_NOTIFY_VIDEO_MAX_BYTES = 524_288_000
+_DEFAULT_FRIGATE_NOTIFY_VIDEO_MAX_BYTES = 52_428_800  # 50 MiB
 
 
 class SettingsError(ValueError):
@@ -60,6 +100,44 @@ class Settings:
     telegram_proxy_url: str = ""  # пусто — без прокси
     telegram_api_base_url: str = _DEFAULT_TELEGRAM_API_BASE_URL
     telegram_poll_timeout_seconds: int = _DEFAULT_TELEGRAM_POLL_TIMEOUT_SECONDS
+    postgres_host: str = _DEFAULT_POSTGRES_HOST
+    postgres_port: int = _DEFAULT_POSTGRES_PORT
+    postgres_db: str = _DEFAULT_POSTGRES_DB
+    postgres_user: str = _DEFAULT_POSTGRES_USER
+    postgres_password: str = ""  # пусто — БД не настроена, приложение работает без неё
+    postgres_command_timeout_seconds: float = _DEFAULT_POSTGRES_COMMAND_TIMEOUT_SECONDS
+    frigate_notify_enabled: bool = _DEFAULT_FRIGATE_NOTIFY_ENABLED
+    frigate_notify_poll_seconds: float = _DEFAULT_FRIGATE_NOTIFY_POLL_SECONDS
+    frigate_notify_cameras: tuple[str, ...] = ("living_room", "outdoor")
+    frigate_notify_labels: tuple[str, ...] = (
+        "person",
+        "bicycle",
+        "car",
+        "motorcycle",
+        "bus",
+        "boat",
+        "bird",
+        "cat",
+        "dog",
+        "horse",
+        "sheep",
+        "cow",
+        "bear",
+        "elephant",
+        "giraffe",
+        "zebra",
+        "backpack",
+        "handbag",
+        "suitcase",
+    )
+    frigate_notify_max_event_age_seconds: float = _DEFAULT_FRIGATE_NOTIFY_MAX_EVENT_AGE_SECONDS
+    frigate_notify_snapshot_wait_seconds: float = _DEFAULT_FRIGATE_NOTIFY_SNAPSHOT_WAIT_SECONDS
+    frigate_notify_retention_days: int = _DEFAULT_FRIGATE_NOTIFY_RETENTION_DAYS
+    frigate_notify_max_attempts: int = _DEFAULT_FRIGATE_NOTIFY_MAX_ATTEMPTS
+    frigate_notify_event_max_seconds: int = _DEFAULT_FRIGATE_NOTIFY_EVENT_MAX_SECONDS
+    frigate_notify_video_min_seconds: float = _DEFAULT_FRIGATE_NOTIFY_VIDEO_MIN_SECONDS
+    frigate_notify_video_delay_seconds: float = _DEFAULT_FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS
+    frigate_notify_video_max_bytes: int = _DEFAULT_FRIGATE_NOTIFY_VIDEO_MAX_BYTES
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -154,6 +232,98 @@ class Settings:
             _MAX_TELEGRAM_POLL_TIMEOUT_SECONDS,
         )
 
+        postgres_host = source.get("POSTGRES_HOST", "").strip() or _DEFAULT_POSTGRES_HOST
+        postgres_port = _parse_int_range(
+            source.get("POSTGRES_PORT", ""),
+            _DEFAULT_POSTGRES_PORT,
+            "POSTGRES_PORT",
+            _MIN_POSTGRES_PORT,
+            _MAX_POSTGRES_PORT,
+        )
+        postgres_db = source.get("POSTGRES_DB", "").strip() or _DEFAULT_POSTGRES_DB
+        postgres_user = source.get("POSTGRES_USER", "").strip() or _DEFAULT_POSTGRES_USER
+        postgres_password = source.get("POSTGRES_PASSWORD", "")
+        postgres_command_timeout = _parse_float(
+            source.get("POSTGRES_COMMAND_TIMEOUT_SECONDS", ""),
+            _DEFAULT_POSTGRES_COMMAND_TIMEOUT_SECONDS,
+            "POSTGRES_COMMAND_TIMEOUT_SECONDS",
+        )
+
+        frigate_notify_enabled = _parse_bool_or_default_true(
+            source.get("FRIGATE_NOTIFY_ENABLED", ""), "FRIGATE_NOTIFY_ENABLED"
+        )
+        frigate_notify_poll = _parse_float_range(
+            source.get("FRIGATE_NOTIFY_POLL_SECONDS", ""),
+            _DEFAULT_FRIGATE_NOTIFY_POLL_SECONDS,
+            "FRIGATE_NOTIFY_POLL_SECONDS",
+            _MIN_FRIGATE_NOTIFY_POLL_SECONDS,
+            _MAX_FRIGATE_NOTIFY_POLL_SECONDS,
+        )
+        frigate_notify_cameras = _parse_word_list(
+            source.get("FRIGATE_NOTIFY_CAMERAS", _DEFAULT_FRIGATE_NOTIFY_CAMERAS),
+            "FRIGATE_NOTIFY_CAMERAS",
+        )
+        frigate_notify_labels = _parse_word_list(
+            source.get("FRIGATE_NOTIFY_LABELS", _DEFAULT_FRIGATE_NOTIFY_LABELS),
+            "FRIGATE_NOTIFY_LABELS",
+        )
+        frigate_notify_max_event_age = _parse_float_range(
+            source.get("FRIGATE_NOTIFY_MAX_EVENT_AGE_SECONDS", ""),
+            _DEFAULT_FRIGATE_NOTIFY_MAX_EVENT_AGE_SECONDS,
+            "FRIGATE_NOTIFY_MAX_EVENT_AGE_SECONDS",
+            _MIN_FRIGATE_NOTIFY_MAX_EVENT_AGE_SECONDS,
+            _MAX_FRIGATE_NOTIFY_MAX_EVENT_AGE_SECONDS,
+        )
+        frigate_notify_snapshot_wait = _parse_float_range(
+            source.get("FRIGATE_NOTIFY_SNAPSHOT_WAIT_SECONDS", ""),
+            _DEFAULT_FRIGATE_NOTIFY_SNAPSHOT_WAIT_SECONDS,
+            "FRIGATE_NOTIFY_SNAPSHOT_WAIT_SECONDS",
+            _MIN_FRIGATE_NOTIFY_SNAPSHOT_WAIT_SECONDS,
+            _MAX_FRIGATE_NOTIFY_SNAPSHOT_WAIT_SECONDS,
+        )
+        frigate_notify_retention_days = _parse_int_range(
+            source.get("FRIGATE_NOTIFY_RETENTION_DAYS", ""),
+            _DEFAULT_FRIGATE_NOTIFY_RETENTION_DAYS,
+            "FRIGATE_NOTIFY_RETENTION_DAYS",
+            _MIN_FRIGATE_NOTIFY_RETENTION_DAYS,
+            _MAX_FRIGATE_NOTIFY_RETENTION_DAYS,
+        )
+        frigate_notify_max_attempts = _parse_int_range(
+            source.get("FRIGATE_NOTIFY_MAX_ATTEMPTS", ""),
+            _DEFAULT_FRIGATE_NOTIFY_MAX_ATTEMPTS,
+            "FRIGATE_NOTIFY_MAX_ATTEMPTS",
+            _MIN_FRIGATE_NOTIFY_MAX_ATTEMPTS,
+            _MAX_FRIGATE_NOTIFY_MAX_ATTEMPTS,
+        )
+        frigate_notify_event_max_seconds = _parse_int_range(
+            source.get("FRIGATE_NOTIFY_EVENT_MAX_SECONDS", ""),
+            _DEFAULT_FRIGATE_NOTIFY_EVENT_MAX_SECONDS,
+            "FRIGATE_NOTIFY_EVENT_MAX_SECONDS",
+            _MIN_FRIGATE_NOTIFY_EVENT_MAX_SECONDS,
+            _MAX_FRIGATE_NOTIFY_EVENT_MAX_SECONDS,
+        )
+        frigate_notify_video_min_seconds = _parse_float_range(
+            source.get("FRIGATE_NOTIFY_VIDEO_MIN_SECONDS", ""),
+            _DEFAULT_FRIGATE_NOTIFY_VIDEO_MIN_SECONDS,
+            "FRIGATE_NOTIFY_VIDEO_MIN_SECONDS",
+            _MIN_FRIGATE_NOTIFY_VIDEO_MIN_SECONDS,
+            _MAX_FRIGATE_NOTIFY_VIDEO_MIN_SECONDS,
+        )
+        frigate_notify_video_delay_seconds = _parse_float_range(
+            source.get("FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS", ""),
+            _DEFAULT_FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS,
+            "FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS",
+            _MIN_FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS,
+            _MAX_FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS,
+        )
+        frigate_notify_video_max_bytes = _parse_int_range(
+            source.get("FRIGATE_NOTIFY_VIDEO_MAX_BYTES", ""),
+            _DEFAULT_FRIGATE_NOTIFY_VIDEO_MAX_BYTES,
+            "FRIGATE_NOTIFY_VIDEO_MAX_BYTES",
+            _MIN_FRIGATE_NOTIFY_VIDEO_MAX_BYTES,
+            _MAX_FRIGATE_NOTIFY_VIDEO_MAX_BYTES,
+        )
+
         return cls(
             webchat_password=password,
             webchat_session_secret=secret,
@@ -174,6 +344,24 @@ class Settings:
             telegram_proxy_url=telegram_proxy_url,
             telegram_api_base_url=telegram_api_base_url,
             telegram_poll_timeout_seconds=telegram_poll_timeout,
+            postgres_host=postgres_host,
+            postgres_port=postgres_port,
+            postgres_db=postgres_db,
+            postgres_user=postgres_user,
+            postgres_password=postgres_password,
+            postgres_command_timeout_seconds=postgres_command_timeout,
+            frigate_notify_enabled=frigate_notify_enabled,
+            frigate_notify_poll_seconds=frigate_notify_poll,
+            frigate_notify_cameras=frigate_notify_cameras,
+            frigate_notify_labels=frigate_notify_labels,
+            frigate_notify_max_event_age_seconds=frigate_notify_max_event_age,
+            frigate_notify_snapshot_wait_seconds=frigate_notify_snapshot_wait,
+            frigate_notify_retention_days=frigate_notify_retention_days,
+            frigate_notify_max_attempts=frigate_notify_max_attempts,
+            frigate_notify_event_max_seconds=frigate_notify_event_max_seconds,
+            frigate_notify_video_min_seconds=frigate_notify_video_min_seconds,
+            frigate_notify_video_delay_seconds=frigate_notify_video_delay_seconds,
+            frigate_notify_video_max_bytes=frigate_notify_video_max_bytes,
         )
 
 
@@ -184,6 +372,13 @@ def _parse_bool(raw: str, name: str) -> bool:
     if lowered in _FALSE_VALUES:
         return False
     raise SettingsError(f"{name} должен быть bool-значением (true/false)")
+
+
+def _parse_bool_or_default_true(raw: str, name: str) -> bool:
+    """Bool, который по умолчанию (переменная не задана) включён."""
+    if not raw.strip():
+        return True
+    return _parse_bool(raw, name)
 
 
 def _parse_int(raw: str, default: int, name: str) -> int:
@@ -220,6 +415,24 @@ def _parse_cameras(raw: str) -> frozenset[str]:
             )
         cameras = cameras | {name}
     return cameras
+
+
+def _parse_word_list(raw: str, name: str) -> tuple[str, ...]:
+    """Список слов через запятую: lowercase/trim, без дубликатов, в порядке появления.
+
+    Пустой список (переменная задана, но пуста) — ошибка: пустой список
+    означал бы «не уведомлять ничего» из-за опечатки в конфигурации.
+    """
+    items: list[str] = []
+    for item in raw.split(","):
+        value = item.strip().lower()
+        if not value:
+            continue
+        if value not in items:
+            items.append(value)
+    if not items:
+        raise SettingsError(f"{name}: укажите хотя бы одно значение через запятую")
+    return tuple(items)
 
 
 def _parse_timezone(raw: str) -> ZoneInfo:
@@ -270,4 +483,20 @@ def _parse_float(raw: str, default: float, name: str) -> float:
         raise SettingsError(f"{name} должен быть числом") from exc
     if value <= 0:
         raise SettingsError(f"{name} должен быть положительным")
+    return value
+
+
+def _parse_float_range(
+    raw: str, default: float, name: str, minimum: float, maximum: float
+) -> float:
+    """Число с проверкой диапазона (в отличие от _parse_float допускает 0 и NaN отсекается)."""
+    stripped = raw.strip()
+    if not stripped:
+        return default
+    try:
+        value = float(stripped)
+    except ValueError as exc:
+        raise SettingsError(f"{name} должен быть числом") from exc
+    if not minimum <= value <= maximum:
+        raise SettingsError(f"{name} должен быть в диапазоне от {minimum} до {maximum}")
     return value

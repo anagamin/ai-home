@@ -1,0 +1,244 @@
+# Пример конфигурации Frigate для репозитория (НЕ готов к запуску).
+# Синхронизирован с серверным /srv/ai-house/app/frigate/config/config.yml
+# (Frigate 0.18.4, OpenVINO на iGPU /dev/dri/renderD128, VAAPI) — отличается
+# только заменой учётных данных на плейсхолдеры
+# <RTSP_USER>/<RTSP_PASSWORD>/<MQTT_PASSWORD>.
+#
+# Ключевые настройки (введены этапом 26.12.2026, синхронизированы с сервером):
+#   - расширенный objects.track (COCO-91: человек, животные, птицы, транспорт,
+#     «подозрительные предметы»). ВАЖНО: не все лейблы COCO-91 реально
+#     поддерживаются текущей моделью ssdlite_mobilenet_v2 с labelmap
+#     coco_91cl_bkgr.txt — Frigate 0.18.4 писал WARNING про 'truck', поэтому
+#     truck удалён из track и filters; сверяйте список с логами Frigate;
+#   - objects.filters — стартовые пороги против ложных срабатываний;
+#   - review.alerts.labels — какие лейблы считать алертами;
+#   - snapshots.quality: 90;
+#   - record.enabled: true — запись detect-потока для видео-уведомлений
+#     (эпизоды frigate-notifier; подробный комментарий в секции record ниже).
+#
+# ВАЖНО: per-camera objects.track полностью ЗАМЕНЯЕТ глобальный список
+# (а не дополняет), поэтому список задан только глобально. Фильтры (maps),
+# наоборот, сливаются: camera-уровень добавляет к глобальным, не заменяет.
+#
+# Motion masks и zones (дорога, небо, качающиеся ветки) настраиваются позже
+# по реальным кадрам камер — сейчас не заданы.
+
+mqtt:
+  enabled: true
+  host: mosquitto
+  port: 1883
+  user: frigate
+  password: <MQTT_PASSWORD>
+
+ffmpeg:
+  hwaccel_args: preset-vaapi
+
+detectors:
+  ov:
+    type: openvino
+    device: GPU
+
+model:
+  width: 300
+  height: 300
+  input_tensor: nhwc
+  input_pixel_format: bgr
+  path: /openvino-model/ssdlite_mobilenet_v2.xml
+  labelmap_path: /openvino-model/coco_91cl_bkgr.txt
+
+objects:
+  # Лейблы из COCO-91, поддерживаемые моделью ssdlite_mobilenet_v2
+  # (labelmap coco_91cl_bkgr.txt). Frigate предупреждает о неподдерживаемых
+  # лейблах в логах — 'truck' удалён после такого WARNING на сервере.
+  # Лишние для этой локации (например, boat, elephant, giraffe) можно убрать —
+  # каждый лейбл в track увеличивает количество детекций и риск ложных срабатываний.
+  track:
+    # человек и «подозрительные предметы»
+    - person
+    - backpack
+    - handbag
+    - suitcase
+    # транспорт
+    - bicycle
+    - car
+    - motorcycle
+    - bus
+    - boat
+    # животные и птицы
+    - bird
+    - cat
+    - dog
+    - horse
+    - sheep
+    - cow
+    - bear
+    - elephant
+    - giraffe
+    - zebra
+
+  # Стартовые пороги для снижения ложных срабатываний (дождь/снег/листва/блики).
+  # Подбираются по реальным кадрам (Frigate UI: объект → Debug/стоимость детекций).
+  #   min_score  — минимальный скор одиночной детекции для начала трекинга;
+  #   threshold  — минимальный вычисленный (медианный) скор для «истинного» объекта;
+  #   min_area   — минимальная площадь bounding box: пиксели (целое) или ДОЛЯ
+  #                кадра (дробь 0.000001..0.99; 0.005 = 0.5% кадра);
+  #   max_area / min_ratio / max_ratio — при необходимости (площадь/пропорции).
+  # Значения ниже — стартовые, НЕ подобранные: подстройте по своим камерам.
+  filters:
+    person:
+      # человек в дальней части кадра может быть мелким, но <0.5% кадра —
+      # почти наверняка шум/блик
+      min_score: 0.55
+      threshold: 0.70
+      min_area: 0.005
+
+    # Транспорт: большие объекты, уверенные детекции; порог площади выше,
+    # чтобы отсечь блики фар/окон.
+    car:
+      min_score: 0.55
+      threshold: 0.70
+      min_area: 0.008
+    bus:
+      min_score: 0.55
+      threshold: 0.70
+      min_area: 0.02
+    motorcycle:
+      min_score: 0.55
+      threshold: 0.70
+      min_area: 0.005
+    bicycle:
+      min_score: 0.50
+      threshold: 0.70
+      min_area: 0.003
+    boat:
+      # Для этой локации маловероятен — оставлен как кандидат на удаление.
+      min_score: 0.50
+      threshold: 0.70
+      min_area: 0.01
+
+    # Мелкие животные/птицы: меньшие min_area (0.1–0.2% кадра), иначе
+    # настоящие кошка/птица в дальнем плане не пройдут фильтр.
+    bird:
+      min_score: 0.50
+      threshold: 0.65
+      min_area: 0.001
+    cat:
+      min_score: 0.50
+      threshold: 0.65
+      min_area: 0.0015
+    dog:
+      min_score: 0.50
+      threshold: 0.65
+      min_area: 0.002
+
+    # Крупные животные: в этой местности маловероятны (кроме, возможно,
+    # horse/cow), включены для полноты COCO-91; кандидаты на удаление.
+    horse:
+      min_score: 0.55
+      threshold: 0.70
+      min_area: 0.01
+    sheep:
+      min_score: 0.55
+      threshold: 0.70
+      min_area: 0.008
+    cow:
+      min_score: 0.55
+      threshold: 0.70
+      min_area: 0.01
+    bear:
+      min_score: 0.55
+      threshold: 0.70
+      min_area: 0.02
+    elephant:
+      min_score: 0.55
+      threshold: 0.70
+      min_area: 0.03
+    giraffe:
+      min_score: 0.55
+      threshold: 0.70
+      min_area: 0.03
+    zebra:
+      min_score: 0.55
+      threshold: 0.70
+      min_area: 0.02
+
+    # «Подозрительные предметы»: часто дают ложные срабатывания на сумки,
+    # подушки, тени — пороги повышены намеренно. Если шумят — уберите
+    # лейбл из objects.track целиком.
+    backpack:
+      min_score: 0.60
+      threshold: 0.75
+      min_area: 0.002
+    handbag:
+      min_score: 0.60
+      threshold: 0.75
+      min_area: 0.002
+    suitcase:
+      min_score: 0.60
+      threshold: 0.75
+      min_area: 0.003
+
+# Категоризация уже отслеживаемых объектов в UI/событиях Frigate.
+# ВАЖНО: review.alerts.labels НЕ включает детекцию сам по себе —
+# объект должен быть в objects.track выше (по умолчанию трекается только person).
+# По умолчанию алертами считаются только person и car; здесь расширяем список.
+review:
+  alerts:
+    labels:
+      - person
+      - car
+      - dog
+      - cat
+      - bird
+
+# Запись видео для видео-уведомлений frigate-notifier (эпизоды событий).
+# Пишется detect-поток: роль record назначена на тот же (единственный)
+# input каждой камеры, что и detect — отдельный поток/inputs не заводится.
+# Схема 0.18: по умолчанию continuous.days=0 и motion.days=0 — круглосуточная
+# и motion-запись не хранится; остаются только сегменты вокруг событий
+# (record.alerts/detections.retain.days=10, mode=motion по умолчанию).
+# Клип за диапазон: GET /api/<camera>/start/<ts>/end/<ts>/clip.mp4
+# (сегменты 10 с, сохраняются с задержкой после завершения).
+record:
+  enabled: true
+
+snapshots:
+  enabled: true
+  # Качество JPEG-снапшотов (0..100); было 60 (дефолт), поднято до 90 —
+  # снапшоты используются для vision-описаний и уведомлений.
+  quality: 90
+  retain:
+    default: 7
+
+cameras:
+  living_room:
+    # Зал, IP 192.168.1.111; detect идёт по sub-потоку @5fps. Размер detect
+    # явно не задан — Frigate берёт размер потока (живой поток ~640x368).
+    # Роль record назначена на тот же input (detect-поток): пишутся сегменты
+    # вокруг событий для видео-уведомлений (record.enabled: true выше).
+    ffmpeg:
+      inputs:
+        - path: "rtsp://<RTSP_USER>:<RTSP_PASSWORD>@192.168.1.111:554/ch=1&subtype=1"
+          roles:
+            - record
+            - detect
+    detect:
+      enabled: true
+      fps: 5
+
+  outdoor:
+    # Улица, IP 192.168.1.46; detect-поток 640x720 @5fps (вертикальная ориентация).
+    # Роль record — на том же input (detect-поток), как у living_room.
+    ffmpeg:
+      inputs:
+        - path: "rtsp://192.168.1.46:554/user=<RTSP_USER>&password=<RTSP_PASSWORD>&channel=1&stream=1.sdp"
+          roles:
+            - record
+            - detect
+    detect:
+      enabled: true
+      fps: 5
+      width: 640
+      height: 720
+
+version: 0.18-0

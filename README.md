@@ -4,9 +4,9 @@
 
 ## Текущий статус
 
-**Минимальный вертикальный срез развёрнут на сервере и работает** (актуально: 26.12.2026; полная сводка — [docs/current-state.md](docs/current-state.md)). На домашнем сервере (мини-ПК Intel N150, Debian 13.8, `192.168.1.89`, `/srv/ai-house/app`) в Docker работают: Eclipse Mosquitto 2.0.23; Frigate 0.18.4 (камеры `living_room` — зал и `outdoor` — улица, детекция `person`, запись выключена, снапшоты включены); **webchat** — веб-чат из [backend/](backend/) (порт 8080, вход по паролю, AI-мозг v1: облачная LLM DeepSeek `deepseek-flash` с инструментами `count_people` и `describe_camera` — оба проверены вживую для обеих камер, история в памяти, fallback на детерминированный подсчёт); **telegram-bot** — тот же образ, long polling через HTTP-прокси на VPS, allowlist по user id, работает. Внешний доступ — WireGuard-хаб на VPS (`10.77.0.1`) + tinyproxy для Telegram; доступ из VPN: `http://10.77.0.2:8080` и `https://10.77.0.2:8971`.
+**Минимальный вертикальный срез развёрнут на сервере и работает** (актуально: 26.12.2026; полная сводка — [docs/current-state.md](docs/current-state.md)). На домашнем сервере (мини-ПК Intel N150, Debian 13.8, `192.168.1.89`, `/srv/ai-house/app`) в Docker работают: Eclipse Mosquitto 2.0.23; Frigate 0.18.4 (камеры `living_room` — зал и `outdoor` — улица, детекция `person`, запись включена — detect-потоки, сегменты только вокруг событий, retention 10 дней; снапшоты включены); PostgreSQL 18.6 (состояния дома и уведомления); **webchat** — веб-чат из [backend/](backend/) (порт 8080, вход по паролю, AI-мозг v1: облачная LLM DeepSeek `deepseek-flash` с инструментами `count_people` и `describe_camera` — оба проверены вживую для обеих камер, история в памяти, fallback на детерминированный подсчёт); **telegram-bot** — тот же образ, long polling через HTTP-прокси на VPS, allowlist по user id, работает; **frigate-notifier** — уведомления о детекциях Frigate в Telegram по модели эпизодов (фото в начале каждого 60-с эпизода + видео за эпизод; задеплоено и проверено вживую 26.12.2026). Внешний доступ — WireGuard-хаб на VPS (`10.77.0.1`) + tinyproxy для Telegram; доступ из VPN: `http://10.77.0.2:8080` и `https://10.77.0.2:8971`.
 
-Открытые долги: серверные compose/конфиги не синхронизированы в репозиторий, git не инициализирован, бэкапы не настроены. Ещё нет: Home Assistant, Zigbee2MQTT, PostgreSQL, локальной LLM, голосового стека, React-фронтенда (страница веб-чата временная), полного Tool Registry и аудита. Статусы этапов — в [docs/roadmap.md](docs/roadmap.md).
+Открытые долги: git не инициализирован, регулярные бэкапы не настроены; смена MQTT-пароля пользователя `frigate` (при деплой-скрипте 26.12.2026 пароль попал в вывод агентской сессии — не в репозиторий/логи; менять согласованно в `passwd` Mosquitto и конфиге Frigate). Ещё нет: Home Assistant, Zigbee2MQTT, локальной LLM, голосового стека, React-фронтенда (страница веб-чата временная), полного Tool Registry и аудита. Статусы этапов — в [docs/roadmap.md](docs/roadmap.md).
 
 ## Стек (целевой)
 
@@ -41,7 +41,7 @@
 1. Прочитайте [AGENTS.md](AGENTS.md) — основные правила и ограничения.
 2. Прочитайте [docs/current-state.md](docs/current-state.md) — фактическое состояние: что где лежит, что работает, открытые пункты, очередь шагов. Готовый шаблон стартового промпта — там же (раздел 11).
 3. Профильные docs — по задаче (архитектура, деплой, безопасность и т.д.).
-4. Команды сборки/тестов backend — в [backend/README.md](backend/README.md) (`python -m pytest` — 170 тестов, `ruff check .`).
+4. Команды сборки/тестов backend — в [backend/README.md](backend/README.md) (`python -m pytest` — 472 теста + 4 skipped, `ruff check .`).
 
 ## Открытые вопросы
 

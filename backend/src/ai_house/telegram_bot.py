@@ -11,8 +11,10 @@ import logging
 
 from ai_house.config import Settings, SettingsError
 from ai_house.conversations import ConversationStore
+from ai_house.db import Database
 from ai_house.frigate import FrigateClient
 from ai_house.llm import DeepSeekProvider
+from ai_house.states import PostgresStateStore
 from ai_house.telegram import TelegramAPI, TelegramBot, TelegramError, poll_forever
 
 logger = logging.getLogger("ai_house.telegram_bot")
@@ -38,6 +40,10 @@ async def run() -> int:
         else None  # без LLM — детерминированный fallback
     )
     conversations = ConversationStore()
+    # Состояния — в PostgreSQL; подключение ленивое: без POSTGRES_PASSWORD бот
+    # просто получает честные ok=false от инструментов и fallback-ответы.
+    database = Database(settings)
+    states = PostgresStateStore(database)
     api = TelegramAPI(
         settings.telegram_bot_token,
         base_url=settings.telegram_api_base_url,
@@ -58,7 +64,7 @@ async def run() -> int:
         else:
             logger.info("Telegram-бот запущен")
 
-        bot = TelegramBot(api, settings, frigate, ai, conversations)
+        bot = TelegramBot(api, settings, frigate, ai, conversations, states)
         await poll_forever(api, bot.handle_update, settings.telegram_poll_timeout_seconds)
     except asyncio.CancelledError:
         # Остановка (Ctrl+C/SIGTERM): asyncio.run отменяет задачу — аккуратно выходим.
@@ -66,6 +72,7 @@ async def run() -> int:
     finally:
         await api.aclose()
         await frigate.aclose()
+        await database.close()
         if ai is not None:
             await ai.aclose()
     return 0

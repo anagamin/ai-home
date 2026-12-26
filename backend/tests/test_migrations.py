@@ -1,0 +1,154 @@
+"""Тесты миграций: чистая логика планирования/checksum и загрузка SQL из пакета."""
+
+from __future__ import annotations
+
+import hashlib
+
+import pytest
+
+from ai_house.migrate import (
+    MigrationError,
+    load_migrations,
+    migration_checksum,
+    plan_migrations,
+)
+
+SQL_0001 = "CREATE TABLE IF NOT EXISTS t1 ();"
+SQL_0002 = "CREATE TABLE IF NOT EXISTS t2 ();"
+
+
+def test_checksum_is_sha256_of_sql() -> None:
+    assert migration_checksum(SQL_0001) == hashlib.sha256(SQL_0001.encode()).hexdigest()
+    # Разный SQL — разный checksum
+    assert migration_checksum(SQL_0001) != migration_checksum(SQL_0002)
+
+
+def test_plan_applies_all_when_db_empty() -> None:
+    plan = plan_migrations({"0001": SQL_0001, "0002": SQL_0002}, {})
+    assert [m.version for m in plan] == ["0001", "0002"]
+    assert plan[0].sql == SQL_0001
+    assert plan[0].checksum == migration_checksum(SQL_0001)
+
+
+def test_plan_orders_lexicographically() -> None:
+    plan = plan_migrations({"0010": SQL_0001, "0002": SQL_0002, "0001": SQL_0001}, {})
+    assert [m.version for m in plan] == ["0001", "0002", "0010"]
+
+
+def test_plan_skips_applied_with_matching_checksum() -> None:
+    applied = {"0001": migration_checksum(SQL_0001)}
+    plan = plan_migrations({"0001": SQL_0001, "0002": SQL_0002}, applied)
+    assert [m.version for m in plan] == ["0002"]
+
+
+def test_plan_nothing_to_apply() -> None:
+    available = {"0001": SQL_0001}
+    applied = {"0001": migration_checksum(SQL_0001)}
+    assert plan_migrations(available, applied) == []
+
+
+def test_plan_checksum_mismatch_raises() -> None:
+    applied = {"0001": "deadbeef"}
+    with pytest.raises(MigrationError, match="checksum"):
+        plan_migrations({"0001": SQL_0001}, applied)
+
+
+def test_plan_versions_in_db_missing_in_code_raises() -> None:
+    applied = {"0002": migration_checksum(SQL_0002)}
+    with pytest.raises(MigrationError, match="0002"):
+        plan_migrations({"0001": SQL_0001}, applied)
+
+
+# --- Загрузка SQL из пакета ---
+
+
+def test_load_migrations_reads_package_dir() -> None:
+    migrations = load_migrations()
+    assert "0001_app_states" in migrations
+    sql = migrations["0001_app_states"]
+    assert "CREATE TABLE IF NOT EXISTS app_states" in sql
+    # Сид-строка watch_home с значением false
+    assert "'watch_home'" in sql
+    assert "'false'::jsonb" in sql
+
+
+def test_load_migrations_includes_frigate_notifications() -> None:
+    migrations = load_migrations()
+    assert "0002_frigate_notifications" in migrations
+    sql = migrations["0002_frigate_notifications"]
+    assert "CREATE TABLE IF NOT EXISTS frigate_event_receipts" in sql
+    assert "CREATE TABLE IF NOT EXISTS frigate_notification_deliveries" in sql
+    assert "CREATE TABLE IF NOT EXISTS frigate_notification_cursor" in sql
+    # ограничения-статусы: решения и статы доставок
+    assert "'queued','watch_disabled','stale','unsupported','false_positive'" in sql
+    assert "'pending','sent','failed','cancelled'" in sql
+    # доставки ссылаются на receipts с каскадным удалением
+    assert "REFERENCES frigate_event_receipts(event_id) ON DELETE CASCADE" in sql
+
+
+def test_load_migrations_includes_delivery_status_default() -> None:
+    migrations = load_migrations()
+    assert "0003_delivery_status_default" in migrations
+    sql = migrations["0003_delivery_status_default"]
+    # восстановления дефолта статуса доставок после 0002
+    assert "ALTER TABLE frigate_notification_deliveries" in sql
+    assert "ALTER COLUMN status SET DEFAULT 'pending'" in sql
+
+
+def test_load_migrations_includes_notification_episodes() -> None:
+    migrations = load_migrations()
+    assert "0004_notification_episodes" in migrations
+    sql = migrations["0004_notification_episodes"]
+    assert "CREATE TABLE IF NOT EXISTS frigate_event_episodes" in sql
+    assert "CREATE TABLE IF NOT EXISTS frigate_media_deliveries" in sql
+    # эпизоды: статусы и причины закрытия
+    assert "'event_ended','max_duration','watch_disabled'" in sql
+    # доставки: типы медиа и статусы
+    assert "'photo','video'" in sql
+    assert "'pending','sent','failed','cancelled'" in sql
+    # доставки ссылаются на эпизоды с каскадным удалением
+    assert "REFERENCES frigate_event_episodes(episode_id) ON DELETE CASCADE" in sql
+    # queued-receipt больше не блокирует обработку: старые записи чистятся,
+    # event-level доставки из 0002 удаляются
+    assert "DELETE FROM frigate_event_receipts WHERE decision = 'queued'" in sql
+    assert "DROP TABLE IF EXISTS frigate_notification_deliveries" in sql
+
+
+def test_load_migrations_includes_episode_safety() -> None:
+    migrations = load_migrations()
+    assert "0005_episode_safety" in migrations
+    sql = migrations["0005_episode_safety"]
+    # нормализация закрытых эпизодов без ended_at
+    assert "UPDATE frigate_event_episodes" in sql
+    assert "COALESCE(ended_at, started_at)" in sql
+    # CHECK end_reason расширяется false_positive (пересоздание констрейнта)
+    assert "DROP CONSTRAINT IF EXISTS frigate_event_episodes_end_reason_check" in sql
+    assert "'event_ended','max_duration','watch_disabled','false_positive'" in sql
+
+
+def test_plan_applies_package_migrations_in_order() -> None:
+    migrations = load_migrations()
+    plan = plan_migrations(migrations, {})
+    assert [migration.version for migration in plan] == [
+        "0001_app_states",
+        "0002_frigate_notifications",
+        "0003_delivery_status_default",
+        "0004_notification_episodes",
+        "0005_episode_safety",
+    ]
+    assert all(migration.checksum == migration_checksum(migration.sql) for migration in plan)
+
+
+def test_load_migrations_empty_dir(tmp_path) -> None:
+    assert load_migrations(tmp_path) == {}
+
+
+def test_first_migration_checksum_stable() -> None:
+    # sha256 текста 0001_app_states.sql зафиксирован литералом: любое изменение
+    # файла после применения миграции на сервере приведёт к несовпадению
+    # checksum с записью в schema_migrations и ошибке мигратора.
+    migrations = load_migrations()
+    assert (
+        migration_checksum(migrations["0001_app_states"])
+        == "6e57c56ff40444992ff30cf61442a075adf4bf58ad6a219d6e9c7eca1e1c29b6"
+    )

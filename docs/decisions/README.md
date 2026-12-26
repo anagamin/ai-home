@@ -34,6 +34,7 @@
 | [0003](0003-deepseek-primary-llm-v1.md) | DeepSeek (прямой API) — основной LLM v1, детерминированный fallback; локальная LLM отложена | Принято (реализовано) |
 | [0004](0004-telegram-long-polling.md) | Telegram-канал: long polling через VPS-прокси, allowlist, только текст | Принято (реализовано) |
 | [0005](0005-static-webchat-page.md) | Временная статическая страница веб-чата в backend до React UI | Принято (временное) |
-| [0006](0006-frigate-snapshots.md) | Frigate: снапшоты включены (retention 7) при выключенной записи; API 5000 не публикуется | Принято (реализовано) |
+| [0006](0006-frigate-snapshots.md) | Frigate: снапшоты включены (retention 7) при изначально выключенной записи; API 5000 не публикуется | Принято (реализовано; запись впоследствии включена — ADR-0009) |
 | [0007](0007-in-memory-conversations.md) | История диалога в памяти до PostgreSQL | Принято (временное) |
 | [0008](0008-cloud-vision-allowlist.md) | Политика облачного vision: allowlist `CLOUD_VISION_CAMERAS`, по умолчанию пусто | Принято (реализовано) |
+| [0009](0009-persistent-states-and-frigate-notifications.md) | Постоянные состояния (`app_states` в PostgreSQL, `get_home_states`/`set_watch_home`) и уведомления о детекциях Frigate (REST polling → Telegram, эпизоды по 60 с: фото в начале + видео в конце, запись detect-потока, дедупликация в БД) | Принято (реализовано) |

@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ai_house.frigate import FrigateError, PersonCountProvider
-from ai_house.intents import parse_count_request
+from ai_house.intents import WatchHomeAction, parse_count_request
+from ai_house.states import WATCH_HOME, StateError, StateStore
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,18 @@ _ALL_FAILED_REPLY = (
 # Формулировки для ответов по камерам.
 _CAMERA_LOCATION = {"living_room": "в зале", "outdoor": "на улице"}
 _CAMERA_DATIVE = {"living_room": "по залу", "outdoor": "по улице"}
+
+# Формулировки для ответов о слежении за домом.
+_WATCH_HOME_ENABLED_REPLY = (
+    "Да, слежение за домом включено: уведомления о детекциях Frigate будут приходить в Telegram."
+)
+_WATCH_HOME_DISABLED_REPLY = "Слежение за домом выключено: уведомления приходить не будут."
+_WATCH_HOME_ON_REPLY = "Да, слежение за домом включено."
+_WATCH_HOME_OFF_REPLY = "Нет, слежение за домом выключено."
+_WATCH_HOME_CHECK_FAILED_REPLY = (
+    "Не удалось проверить состояние: хранилище состояний недоступно. Текущее состояние неизвестно."
+)
+_WATCH_HOME_CHANGE_FAILED_REPLY = "Не удалось изменить состояние: хранилище состояний недоступно."
 
 
 def plural_person(count: int) -> str:
@@ -82,3 +95,26 @@ async def answer_chat(provider: PersonCountProvider, text: str) -> ChatAnswer:
             "error",
         )
     return ChatAnswer(_ALL_FAILED_REPLY, "error")
+
+
+async def answer_watch_home(action: WatchHomeAction, states: StateStore) -> ChatAnswer:
+    """Детерминированный ответ о слежении за домом по фактическому состоянию.
+
+    Ошибки хранилища — честный статус error без выдуманных значений.
+    """
+    if action == "status":
+        try:
+            state = await states.get_state(WATCH_HOME)
+        except StateError as exc:
+            logger.warning("Состояние %s недоступно (%s)", WATCH_HOME, type(exc).__name__)
+            return ChatAnswer(_WATCH_HOME_CHECK_FAILED_REPLY, "error")
+        reply = _WATCH_HOME_ON_REPLY if state.value else _WATCH_HOME_OFF_REPLY
+        return ChatAnswer(reply, "ok")
+    value = action == "enable"
+    try:
+        state = await states.set_boolean(WATCH_HOME, value)
+    except StateError as exc:
+        logger.warning("Запись состояния %s не удалась (%s)", WATCH_HOME, type(exc).__name__)
+        return ChatAnswer(_WATCH_HOME_CHANGE_FAILED_REPLY, "error")
+    reply = _WATCH_HOME_ENABLED_REPLY if state.value else _WATCH_HOME_DISABLED_REPLY
+    return ChatAnswer(reply, "ok")
