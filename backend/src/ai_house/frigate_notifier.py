@@ -40,6 +40,7 @@ from ai_house.frigate import (
     FrigateError,
     FrigateEvent,
 )
+from ai_house.intents import CAMERA_TITLES
 from ai_house.notifications import (
     EndReason,
     Episode,
@@ -57,11 +58,7 @@ from ai_house.telegram import (
 
 logger = logging.getLogger("ai_house.frigate_notifier")
 
-# Переводы меток и названия камер — только код, без LLM; неизвестное — как есть.
-CAMERA_TITLES: Mapping[str, str] = {
-    "living_room": "Зал",
-    "outdoor": "Улица",
-}
+# Переводы меток — только код, без LLM; неизвестное — как есть.
 LABEL_TITLES: Mapping[str, str] = {
     "person": "человек",
     "bicycle": "велосипед",

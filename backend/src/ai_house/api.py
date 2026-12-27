@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import secrets
 import time
 from collections.abc import AsyncIterator
@@ -18,7 +19,15 @@ from ai_house.brain import answer_with_ai
 from ai_house.config import Settings
 from ai_house.conversations import ConversationStore
 from ai_house.db import Database
-from ai_house.frigate import CameraGateway, FrigateClient
+from ai_house.frigate import (
+    CameraGateway,
+    CameraInfo,
+    CameraUnavailableError,
+    FrigateClient,
+    FrigateResponseError,
+    FrigateUnavailableError,
+)
+from ai_house.intents import CAMERA_TITLES
 from ai_house.llm import AIProvider, DeepSeekProvider
 from ai_house.security import COOKIE_NAME, create_session_token, verify_session_token
 from ai_house.states import (
@@ -30,12 +39,17 @@ from ai_house.states import (
     UnknownStateError,
 )
 
+logger = logging.getLogger(__name__)
+
 _STATIC_DIR = Path(__file__).parent / "static"
 
 _FAILED_LOGIN_DELAY_SECONDS = 0.3
 
 _STORE_UNAVAILABLE_DETAIL = "Хранилище состояний недоступно"
 _UNKNOWN_STATE_DETAIL = "Неизвестное состояние"
+_FRIGATE_UNAVAILABLE_DETAIL = "Frigate недоступен"
+_FRIGATE_BAD_RESPONSE_DETAIL = "Frigate вернул некорректный ответ"
+_CAMERA_UNAVAILABLE_DETAIL = "Камера недоступна"
 
 
 class LoginRequest(BaseModel):
@@ -89,6 +103,26 @@ class StateUpdateRequest(BaseModel):
 
 class StateResponse(BaseModel):
     state: StateItem
+
+
+class CameraItem(BaseModel):
+    """Камера для вкладки «Камеры»: id, человекочитаемое название и статус."""
+
+    id: str
+    title: str
+    online: bool
+
+
+class CamerasResponse(BaseModel):
+    cameras: list[CameraItem]
+
+
+def _camera_item(camera: CameraInfo) -> CameraItem:
+    return CameraItem(
+        id=camera.name,
+        title=CAMERA_TITLES.get(camera.name, camera.name),
+        online=camera.online,
+    )
 
 
 def _state_item(state: HomeState) -> StateItem:
@@ -243,5 +277,35 @@ def create_app(
         except StateError:
             raise HTTPException(status_code=503, detail=_STORE_UNAVAILABLE_DETAIL) from None
         return StateResponse(state=_state_item(state))
+
+    @app.get("/api/cameras")
+    async def list_cameras(_: None = Depends(require_auth)) -> CamerasResponse:
+        try:
+            cameras = await camera_gateway.list_cameras()
+        except FrigateUnavailableError:
+            logger.warning("Список камер недоступен: Frigate не отвечает")
+            raise HTTPException(status_code=503, detail=_FRIGATE_UNAVAILABLE_DETAIL) from None
+        except FrigateResponseError:
+            logger.warning("Список камер: Frigate вернул некорректный ответ")
+            raise HTTPException(status_code=502, detail=_FRIGATE_BAD_RESPONSE_DETAIL) from None
+        return CamerasResponse(cameras=[_camera_item(camera) for camera in cameras])
+
+    @app.get("/api/cameras/{camera}/frame")
+    async def camera_frame(camera: str, _: None = Depends(require_auth)) -> Response:
+        try:
+            frame = await camera_gateway.get_latest_jpeg(camera)
+        except CameraUnavailableError:
+            raise HTTPException(status_code=404, detail=_CAMERA_UNAVAILABLE_DETAIL) from None
+        except FrigateUnavailableError:
+            logger.warning("Кадр камеры %s недоступен: Frigate не отвечает", camera)
+            raise HTTPException(status_code=503, detail=_FRIGATE_UNAVAILABLE_DETAIL) from None
+        except FrigateResponseError:
+            logger.warning("Кадр камеры %s: Frigate вернул некорректный ответ", camera)
+            raise HTTPException(status_code=502, detail=_FRIGATE_BAD_RESPONSE_DETAIL) from None
+        return Response(
+            content=frame.data,
+            media_type=frame.mime_type,
+            headers={"Cache-Control": "no-store"},
+        )
 
     return app

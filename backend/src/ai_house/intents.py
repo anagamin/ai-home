@@ -11,6 +11,12 @@ OUTDOOR = "outdoor"
 
 DEFAULT_CAMERAS = (LIVING_ROOM, OUTDOOR)
 
+# Названия известных камер для сообщений и Web UI; неизвестная — как есть.
+CAMERA_TITLES: dict[str, str] = {
+    LIVING_ROOM: "Зал",
+    OUTDOOR: "Улица",
+}
+
 WatchHomeAction = Literal["enable", "disable", "status"]
 
 

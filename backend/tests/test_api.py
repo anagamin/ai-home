@@ -18,7 +18,12 @@ from conftest import (
 )
 
 from ai_house.conversations import ConversationStore
-from ai_house.frigate import CameraUnavailableError, FrigateUnavailableError
+from ai_house.frigate import (
+    CameraFrame,
+    CameraUnavailableError,
+    FrigateResponseError,
+    FrigateUnavailableError,
+)
 from ai_house.security import COOKIE_NAME
 from ai_house.states import InMemoryStateStore, StatesUnavailableError
 
@@ -33,6 +38,10 @@ def test_index_page() -> None:
     response = make_client().get("/")
     assert response.status_code == 200
     assert "AI House" in response.text
+    # Вкладка «Камеры» и элементы страницы на месте
+    assert 'data-page="cameras"' in response.text
+    assert 'id="cameras-page"' in response.text
+    assert "Камеры" in response.text
     # Страница не содержит секретов
     assert "sk-" not in response.text
     assert "Bearer" not in response.text
@@ -362,3 +371,100 @@ def test_health_independent_of_store() -> None:
     client = make_client(states=store)
     assert client.get("/api/health").status_code == 200
     assert client.get("/api/health").json() == {"status": "ok"}
+
+
+# --- Камеры: GET /api/cameras и кадр камеры ---
+
+
+def test_cameras_without_cookie_401() -> None:
+    frigate = FakeCameraGateway()
+    client = make_client(frigate)
+    assert client.get("/api/cameras").status_code == 401
+    assert client.get("/api/cameras/living_room/frame").status_code == 401
+    assert frigate.list_cameras_requests == 0
+    assert frigate.jpeg_frame_requests == []
+
+
+def test_get_cameras_ok_titles_and_online() -> None:
+    frigate = FakeCameraGateway(cameras={"living_room": True, "outdoor": False, "garage": True})
+    client = make_client(frigate)
+    login(client)
+    response = client.get("/api/cameras")
+    assert response.status_code == 200
+    assert response.json() == {
+        "cameras": [
+            {"id": "garage", "title": "garage", "online": True},
+            {"id": "living_room", "title": "Зал", "online": True},
+            {"id": "outdoor", "title": "Улица", "online": False},
+        ]
+    }
+
+
+def test_get_cameras_unavailable_503() -> None:
+    frigate = FakeCameraGateway(cameras_error=FrigateUnavailableError("Frigate не отвечает"))
+    client = make_client(frigate)
+    login(client)
+    response = client.get("/api/cameras")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Frigate недоступен"}
+    assert "не отвечает" not in response.text
+
+
+def test_get_cameras_response_error_502() -> None:
+    frigate = FakeCameraGateway(cameras_error=FrigateResponseError("битый stats"))
+    client = make_client(frigate)
+    login(client)
+    response = client.get("/api/cameras")
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Frigate вернул некорректный ответ"}
+    assert "битый stats" not in response.text
+
+
+def test_camera_frame_ok() -> None:
+    frame = CameraFrame(data=b"\xff\xd8jpeg-bytes", mime_type="image/jpeg")
+    frigate = FakeCameraGateway(frames={"living_room": frame})
+    client = make_client(frigate)
+    login(client)
+    response = client.get("/api/cameras/living_room/frame")
+    assert response.status_code == 200
+    assert response.content == b"\xff\xd8jpeg-bytes"
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.headers["cache-control"] == "no-store"
+    assert frigate.jpeg_frame_requests == ["living_room"]
+
+    # Камера без явного кадра: fake отдаёт JPEG по умолчанию.
+    default = client.get("/api/cameras/outdoor/frame")
+    assert default.status_code == 200
+    assert default.headers["content-type"] == "image/jpeg"
+
+
+def test_camera_frame_camera_unavailable_404() -> None:
+    frigate = FakeCameraGateway(frame_errors={"outdoor": CameraUnavailableError("камера offline")})
+    client = make_client(frigate)
+    login(client)
+    response = client.get("/api/cameras/outdoor/frame")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Камера недоступна"}
+    assert "offline" not in response.text
+
+
+def test_camera_frame_frigate_unavailable_503() -> None:
+    frigate = FakeCameraGateway(
+        frame_errors={"living_room": FrigateUnavailableError("Frigate не отвечает")}
+    )
+    client = make_client(frigate)
+    login(client)
+    response = client.get("/api/cameras/living_room/frame")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Frigate недоступен"}
+
+
+def test_camera_frame_response_error_502() -> None:
+    frigate = FakeCameraGateway(
+        frame_errors={"living_room": FrigateResponseError("пустое тело кадра")}
+    )
+    client = make_client(frigate)
+    login(client)
+    response = client.get("/api/cameras/living_room/frame")
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Frigate вернул некорректный ответ"}

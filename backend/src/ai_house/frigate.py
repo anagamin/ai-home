@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import quote
@@ -59,10 +60,22 @@ class CameraFrame:
     mime_type: str
 
 
+@dataclass(frozen=True)
+class CameraInfo:
+    """Камера Frigate: имя и признак работы (camera_fps > 0)."""
+
+    name: str
+    online: bool
+
+
 class CameraGateway(PersonCountProvider, Protocol):
-    """Источник данных камер: счётчик людей и последний кадр."""
+    """Источник данных камер: счётчик людей, список камер и последние кадры."""
+
+    async def list_cameras(self) -> list[CameraInfo]: ...
 
     async def get_latest_frame(self, camera: str) -> CameraFrame: ...
+
+    async def get_latest_jpeg(self, camera: str) -> CameraFrame: ...
 
 
 @dataclass(frozen=True)
@@ -161,16 +174,18 @@ class FrigateClient:
             raise FrigateResponseError("Frigate /api/events: ожидается JSON-список")
         return len(events)
 
-    async def _ensure_camera_online(self, camera: str) -> None:
+    async def _get_stats_cameras(self, camera: str | None = None) -> dict[str, object]:
+        """Объект cameras из GET /api/stats (общий разбор для кадров и списка камер)."""
+        context = f" (камера={camera})" if camera is not None else ""
         try:
             response = await self._http.get("/api/stats")
         except httpx.HTTPError as exc:
             logger.warning(
-                "Frigate /api/stats недоступен (камера=%s, ошибка=%s)", camera, type(exc).__name__
+                "Frigate /api/stats недоступен%s (ошибка=%s)", context, type(exc).__name__
             )
             raise FrigateUnavailableError("Frigate не отвечает") from exc
         if response.status_code >= 400:
-            logger.warning("Frigate /api/stats: HTTP %s (камера=%s)", response.status_code, camera)
+            logger.warning("Frigate /api/stats: HTTP %s%s", response.status_code, context)
             raise FrigateUnavailableError(
                 f"Frigate вернул HTTP {response.status_code} на /api/stats"
             )
@@ -183,12 +198,27 @@ class FrigateClient:
         cameras = stats.get("cameras")
         if not isinstance(cameras, dict):
             raise FrigateResponseError("Frigate /api/stats: отсутствует объект cameras")
+        return cameras
+
+    async def _ensure_camera_online(self, camera: str) -> None:
+        cameras = await self._get_stats_cameras(camera)
         camera_stats = cameras.get(camera)
         if not isinstance(camera_stats, dict):
             raise CameraUnavailableError(f"камера {camera} отсутствует в статистике Frigate")
-        fps = camera_stats.get("camera_fps")
-        if isinstance(fps, bool) or not isinstance(fps, int | float) or fps <= 0:
+        if not _is_camera_online(camera_stats):
             raise CameraUnavailableError(f"камера {camera} не работает (camera_fps <= 0)")
+
+    async def list_cameras(self) -> list[CameraInfo]:
+        """Камеры из /api/stats: имя и признак работы (camera_fps > 0), по имени."""
+        cameras = await self._get_stats_cameras()
+        infos = [
+            CameraInfo(
+                name=name,
+                online=isinstance(stats, Mapping) and _is_camera_online(stats),
+            )
+            for name, stats in cameras.items()
+        ]
+        return sorted(infos, key=lambda camera: camera.name)
 
     async def get_latest_frame(self, camera: str) -> CameraFrame:
         """Последний кадр камеры (WebP).
@@ -490,6 +520,12 @@ def _parse_event(item: object) -> FrigateEvent | None:
         top_score=None if top_score is None else float(top_score),
         end_time=None if end_time is None else float(end_time),
     )
+
+
+def _is_camera_online(camera_stats: Mapping[str, object]) -> bool:
+    """Камера работает, если camera_fps — число > 0 (bool/строки не считаются)."""
+    fps = camera_stats.get("camera_fps")
+    return not isinstance(fps, bool) and isinstance(fps, int | float) and fps > 0
 
 
 def _is_nonempty_str(value: object) -> bool:

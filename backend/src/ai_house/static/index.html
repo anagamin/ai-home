@@ -199,9 +199,9 @@
   #send-button:hover { background: var(--accent-dark); }
   #send-button:disabled { opacity: 0.6; cursor: default; }
 
-  /* Страница состояний */
-  #states-page { overflow-y: auto; padding: 14px 2px; }
-  #states-page h2 { margin: 0 0 12px; font-size: 17px; }
+  /* Страницы состояний и камер */
+  #states-page, #cameras-page { overflow-y: auto; padding: 14px 2px; }
+  #states-page h2, #cameras-page h2 { margin: 0 0 12px; font-size: 17px; }
   #states-list { display: flex; flex-direction: column; gap: 10px; }
   .state-status {
     display: flex;
@@ -268,6 +268,37 @@
   .switch:checked::after { left: 23px; background: #fff; }
   .switch:disabled { opacity: 0.5; cursor: default; }
   .switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* Страница камер */
+  #cameras-list { display: flex; flex-direction: column; gap: 12px; }
+  .camera-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    min-width: 0;
+  }
+  .camera-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 14px;
+  }
+  .camera-title { font-size: 15px; font-weight: 600; overflow-wrap: break-word; }
+  .camera-status { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .camera-status.online { color: var(--accent); }
+  .camera-status.offline { color: var(--error); }
+  .camera-frame-box { background: #000; min-height: 160px; }
+  .camera-frame-box.has-error .camera-frame { visibility: hidden; }
+  .camera-frame {
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    display: block;
+    background: #000;
+    min-height: 160px;
+  }
 </style>
 </head>
 <body>
@@ -290,6 +321,7 @@
   <nav id="main-nav" aria-label="Разделы">
     <button type="button" class="nav-button" data-page="chat" aria-current="page">Чат</button>
     <button type="button" class="nav-button" data-page="states">Состояния</button>
+    <button type="button" class="nav-button" data-page="cameras">Камеры</button>
   </nav>
 
   <section id="chat-page" class="page">
@@ -311,6 +343,11 @@
     <h2>Состояния</h2>
     <div id="states-list"></div>
   </section>
+
+  <section id="cameras-page" class="page hidden" aria-label="Камеры">
+    <h2>Камеры</h2>
+    <div id="cameras-list"></div>
+  </section>
 </div>
 
 <script>
@@ -326,6 +363,7 @@
   var appView = document.getElementById("app-view");
   var chatPage = document.getElementById("chat-page");
   var statesPage = document.getElementById("states-page");
+  var camerasPage = document.getElementById("cameras-page");
   var navButtons = Array.prototype.slice.call(
     document.querySelectorAll("#main-nav .nav-button")
   );
@@ -336,6 +374,7 @@
   var logoutButton = document.getElementById("logout-button");
 
   var statesList = document.getElementById("states-list");
+  var camerasList = document.getElementById("cameras-list");
 
   // Идентификатор диалога: один на браузер, в localStorage
   // (crypto.randomUUID недоступен по HTTP; при запрете localStorage — в переменной).
@@ -360,6 +399,7 @@
     // больше не актуален — сбрасываем кнопку/индикатор, поздний ответ
     // будет проигнорирован по токену.
     resetChatRequest();
+    stopCameraPolling();
     loginError.textContent = "";
     passwordInput.value = "";
     appView.classList.add("hidden");
@@ -379,10 +419,12 @@
 
   // Переключение страниц без перезагрузки: чат остаётся в DOM,
   // поэтому история, введённый текст и идущие запросы не теряются.
+  var pages = { chat: chatPage, states: statesPage, cameras: camerasPage };
+
   function showPage(name) {
-    var isChat = name === "chat";
-    chatPage.classList.toggle("hidden", !isChat);
-    statesPage.classList.toggle("hidden", isChat);
+    Object.keys(pages).forEach(function (key) {
+      pages[key].classList.toggle("hidden", key !== name);
+    });
     navButtons.forEach(function (button) {
       if (button.getAttribute("data-page") === name) {
         button.setAttribute("aria-current", "page");
@@ -390,7 +432,12 @@
         button.removeAttribute("aria-current");
       }
     });
-    if (!isChat) {
+    if (name === "cameras") {
+      loadCameras();
+    } else {
+      stopCameraPolling();
+    }
+    if (name === "states") {
       // При каждом открытии перечитываем список: он мог измениться
       // через чат или Telegram.
       loadStates();
@@ -695,6 +742,240 @@
       });
   }
 
+  /* Страница «Камеры» */
+
+  // Поколение загрузки списка и опроса кадров: поздние ответы прошлого
+  // поколения игнорируются, таймеры прошлых карточек остановлены.
+  var camerasLoadToken = 0;
+  var camerasPollers = [];
+  var camerasAuthCheckPending = false;
+
+  function clearCamerasList() {
+    while (camerasList.firstChild) {
+      camerasList.removeChild(camerasList.firstChild);
+    }
+  }
+
+  function stopCameraPolling() {
+    camerasLoadToken += 1;
+    camerasPollers.forEach(function (poller) { poller.stop(); });
+    camerasPollers = [];
+  }
+
+  function renderCamerasLoading() {
+    clearCamerasList();
+    var box = document.createElement("div");
+    box.className = "state-status";
+    var hint = document.createElement("div");
+    hint.className = "loading-hint";
+    hint.textContent = "Загрузка…";
+    box.appendChild(hint);
+    camerasList.appendChild(box);
+  }
+
+  function renderCamerasError(message) {
+    clearCamerasList();
+    var box = document.createElement("div");
+    box.className = "state-status";
+    var text = document.createElement("div");
+    text.className = "error-text";
+    text.textContent = message;
+    var retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "retry-button";
+    retry.textContent = "Повторить";
+    retry.addEventListener("click", loadCameras);
+    box.appendChild(text);
+    box.appendChild(retry);
+    camerasList.appendChild(box);
+  }
+
+  function renderCamerasEmpty() {
+    clearCamerasList();
+    var box = document.createElement("div");
+    box.className = "state-status";
+    box.textContent = "Нет камер";
+    camerasList.appendChild(box);
+  }
+
+  function setCameraStatus(statusEl, text, online) {
+    statusEl.textContent = text;
+    statusEl.className = "camera-status " + (online ? "online" : "offline");
+  }
+
+  // Опрос кадра: следующий запрос планируется только после завершения
+  // предыдущего (onload/onerror), без наложения запросов; ошибка — повтор
+  // через 3 с, успешный кадр — через 1 с.
+  function createCameraPoller(cameraId, img, frameBox, statusEl) {
+    var stopped = false;
+    var timerId = null;
+    var inFlight = false;
+    var authChecked = false;
+
+    function schedule(delay) {
+      if (stopped || document.hidden) { return; }
+      timerId = window.setTimeout(requestFrame, delay);
+    }
+
+    function requestFrame() {
+      timerId = null;
+      if (stopped || inFlight || document.hidden) { return; }
+      inFlight = true;
+      img.onload = function () {
+        if (stopped) { return; }
+        inFlight = false;
+        authChecked = false;
+        frameBox.classList.remove("has-error");
+        setCameraStatus(statusEl, "Онлайн", true);
+        schedule(1000);
+      };
+      img.onerror = function () {
+        if (stopped) { return; }
+        inFlight = false;
+        frameBox.classList.add("has-error");
+        setCameraStatus(statusEl, "Нет кадра", false);
+        if (!authChecked) {
+          // <img> не отдаёт HTTP-статус: при ошибке кадра проверяем сессию
+          // один раз на серию ошибок, чтобы 401 вёл на экран входа.
+          authChecked = true;
+          if (!camerasAuthCheckPending) {
+            camerasAuthCheckPending = true;
+            fetch("/api/me", { credentials: "same-origin" })
+              .then(function (response) {
+                camerasAuthCheckPending = false;
+                if (response.status === 401) { showLogin(); }
+              }, function () {
+                camerasAuthCheckPending = false;
+                authChecked = false;
+              });
+          }
+        }
+        schedule(3000);
+      };
+      img.src = "/api/cameras/" + encodeURIComponent(cameraId) + "/frame?t=" + Date.now();
+    }
+
+    return {
+      start: function () {
+        if (document.hidden) { return; }
+        requestFrame();
+      },
+      pause: function () {
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+      },
+      resume: function () {
+        if (stopped || inFlight || timerId !== null || document.hidden) { return; }
+        requestFrame();
+      },
+      stop: function () {
+        stopped = true;
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+        img.onload = null;
+        img.onerror = null;
+        img.removeAttribute("src");
+      }
+    };
+  }
+
+  function buildCameraCard(camera) {
+    var card = document.createElement("div");
+    card.className = "camera-card";
+
+    var head = document.createElement("div");
+    head.className = "camera-head";
+
+    var title = document.createElement("div");
+    title.className = "camera-title";
+    title.textContent = camera.title || camera.id;
+
+    var status = document.createElement("div");
+    setCameraStatus(status, camera.online === true ? "Онлайн" : "Офлайн", camera.online === true);
+
+    head.appendChild(title);
+    head.appendChild(status);
+
+    var frameBox = document.createElement("div");
+    frameBox.className = "camera-frame-box";
+
+    var img = document.createElement("img");
+    img.className = "camera-frame";
+    img.alt = "";
+    img.setAttribute("aria-label", "Кадр камеры " + (camera.title || camera.id));
+    img.decoding = "async";
+    frameBox.appendChild(img);
+
+    card.appendChild(head);
+    card.appendChild(frameBox);
+
+    var poller = createCameraPoller(camera.id, img, frameBox, status);
+    camerasPollers.push(poller);
+    poller.start();
+    return card;
+  }
+
+  function renderCameras(cameras) {
+    clearCamerasList();
+    cameras.forEach(function (camera) {
+      if (!camera || typeof camera.id !== "string" || !camera.id) { return; }
+      camerasList.appendChild(buildCameraCard(camera));
+    });
+    if (!camerasList.childElementCount) {
+      renderCamerasEmpty();
+    }
+  }
+
+  function loadCameras() {
+    stopCameraPolling();
+    var token = camerasLoadToken;
+    renderCamerasLoading();
+    fetch("/api/cameras", { credentials: "same-origin" })
+      .then(function (response) {
+        if (token !== camerasLoadToken) { return; }
+        if (response.status === 401) {
+          showLogin();
+          return;
+        }
+        if (!response.ok) {
+          return response.json().catch(function () { return null; }).then(function (data) {
+            if (token !== camerasLoadToken) { return; }
+            renderCamerasError(extractDetail(data) || "Не удалось загрузить камеры");
+          });
+        }
+        return response.json().catch(function () { return null; }).then(function (data) {
+          if (token !== camerasLoadToken) { return; }
+          if (!data || !Array.isArray(data.cameras)) {
+            renderCamerasError("Некорректный ответ сервера");
+            return;
+          }
+          if (camerasPage.classList.contains("hidden")) { return; }
+          renderCameras(data.cameras);
+        });
+      })
+      .catch(function () {
+        if (token !== camerasLoadToken) { return; }
+        renderCamerasError("Не удалось связаться с сервером");
+      });
+  }
+
+  function isCamerasVisible() {
+    return !appView.classList.contains("hidden")
+      && !camerasPage.classList.contains("hidden");
+  }
+
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      camerasPollers.forEach(function (poller) { poller.pause(); });
+    } else if (isCamerasVisible()) {
+      camerasPollers.forEach(function (poller) { poller.resume(); });
+    }
+  });
+
   loginForm.addEventListener("submit", function (event) {
     event.preventDefault();
     loginError.textContent = "";
@@ -726,6 +1007,8 @@
         resetChatRequest(); // идущий чат-запрос не актуален: сброс кнопки/индикатора
         messages.textContent = "";
         statesLoadToken += 1; // ответы «висящих» запросов состояний больше не актуальны
+        stopCameraPolling(); // опрос кадров камер останавливается
+        clearCamerasList();
         showLogin();
       })
       .catch(function () {

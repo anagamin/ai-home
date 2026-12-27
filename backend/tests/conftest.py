@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from ai_house.api import create_app
 from ai_house.config import Settings
 from ai_house.conversations import ConversationStore
-from ai_house.frigate import CameraFrame
+from ai_house.frigate import CameraFrame, CameraInfo
 from ai_house.llm import AssistantTurn, ToolCall
 from ai_house.security import COOKIE_NAME
 from ai_house.states import InMemoryStateStore
@@ -33,7 +33,7 @@ def make_settings(**overrides: object) -> Settings:
 
 
 class FakeCameraGateway:
-    """Подменяет FrigateClient: счётчики, кадры и настраиваемые ошибки."""
+    """Подменяет FrigateClient: счётчики, список камер, кадры и настраиваемые ошибки."""
 
     def __init__(
         self,
@@ -41,17 +41,33 @@ class FakeCameraGateway:
         errors: Mapping[str, Exception] | None = None,
         frames: Mapping[str, CameraFrame] | None = None,
         frame_errors: Mapping[str, Exception] | None = None,
+        cameras: Mapping[str, bool] | None = None,
+        cameras_error: Exception | None = None,
     ) -> None:
         self.values: dict[str, int] = dict(values or {})
         self.errors: dict[str, Exception] = dict(errors or {})
         self.frames: dict[str, CameraFrame] = dict(frames or {})
         self.frame_errors: dict[str, Exception] = dict(frame_errors or {})
+        self.cameras: dict[str, bool] = (
+            {"living_room": True, "outdoor": True} if cameras is None else dict(cameras)
+        )
+        self.cameras_error = cameras_error
         self.frame_requests: list[str] = []
+        self.jpeg_frame_requests: list[str] = []
+        self.list_cameras_requests: int = 0
 
     async def count_persons(self, camera: str) -> int:
         if camera in self.errors:
             raise self.errors[camera]
         return self.values.get(camera, 0)
+
+    async def list_cameras(self) -> list[CameraInfo]:
+        self.list_cameras_requests += 1
+        if self.cameras_error is not None:
+            raise self.cameras_error
+        return [
+            CameraInfo(name=name, online=online) for name, online in sorted(self.cameras.items())
+        ]
 
     async def get_latest_frame(self, camera: str) -> CameraFrame:
         self.frame_requests.append(camera)
@@ -60,6 +76,14 @@ class FakeCameraGateway:
         if camera in self.frames:
             return self.frames[camera]
         return CameraFrame(data=f"frame:{camera}".encode(), mime_type="image/webp")
+
+    async def get_latest_jpeg(self, camera: str) -> CameraFrame:
+        self.jpeg_frame_requests.append(camera)
+        if camera in self.frame_errors:
+            raise self.frame_errors[camera]
+        if camera in self.frames:
+            return self.frames[camera]
+        return CameraFrame(data=f"jpeg:{camera}".encode(), mime_type="image/jpeg")
 
 
 class FakeAIProvider:
