@@ -148,6 +148,21 @@ def test_load_migrations_includes_camera_scenarios() -> None:
     assert "ON camera_scenario_deliveries (status, next_attempt_at)" in sql
 
 
+def test_load_migrations_includes_debug_logs() -> None:
+    migrations = load_migrations()
+    assert "0007_debug_logs" in migrations
+    sql = migrations["0007_debug_logs"]
+    assert "CREATE TABLE IF NOT EXISTS debug_logs" in sql
+    assert "GENERATED ALWAYS AS IDENTITY PRIMARY KEY" in sql
+    assert "level IN ('info','warning','error')" in sql
+    assert "char_length(source) BETWEEN 1 AND 64" in sql
+    assert "char_length(message) BETWEEN 1 AND 1000" in sql
+    assert "jsonb_typeof(details) = 'object'" in sql
+    assert "ON debug_logs (created_at)" in sql
+    assert "ON debug_logs (source, id DESC)" in sql
+    assert "ON debug_logs (level, id DESC)" in sql
+
+
 def test_plan_applies_package_migrations_in_order() -> None:
     migrations = load_migrations()
     plan = plan_migrations(migrations, {})
@@ -158,6 +173,7 @@ def test_plan_applies_package_migrations_in_order() -> None:
         "0004_notification_episodes",
         "0005_episode_safety",
         "0006_camera_scenarios",
+        "0007_debug_logs",
     ]
     assert all(migration.checksum == migration_checksum(migration.sql) for migration in plan)
 

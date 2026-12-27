@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 
 from ai_house.config import Settings, SettingsError
 from ai_house.db import Database, DatabaseError
+from ai_house.debug_log import DebugLogger, DebugLogLevel, PostgresDebugLogStore
 from ai_house.frigate import (
     CameraFrame,
     EventGateway,
@@ -168,6 +169,14 @@ def _truncate_reason(reason: str) -> str:
     return reason[: _VISION_REASON_MAX_LENGTH - 3] + "..."
 
 
+def _truncate_text(value: object, limit: int) -> str:
+    """Безопасное сокращение строки для деталей журнала отладки."""
+    text = value if isinstance(value, str) else f"<{type(value).__name__}>"
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
 def _truncate_caption(caption: str) -> str:
     """Обрезает подпись до лимита Telegram (1024 символа)."""
     if len(caption) <= _TELEGRAM_CAPTION_MAX_LENGTH:
@@ -235,6 +244,7 @@ class VisionScenarioWorker:
         store: ScenarioStore,
         ai: AIProvider | None,
         clock: Callable[[], float] | None = None,
+        debug_log: DebugLogger | None = None,
     ) -> None:
         self._settings = settings
         self._frigate = frigate
@@ -249,6 +259,55 @@ class VisionScenarioWorker:
         # Кропы, отправленные в vision и подтверждённые: доставка должна
         # использовать тот же кадр, что проверяла модель (m1).
         self._fixed_frames: dict[UUID, CameraFrame] = {}
+        self._debug = debug_log or DebugLogger(None, "vision-scenarios")
+        self._logged_candidates: set[tuple[str, str]] = set()
+        self._zone_missed_logged: set[str] = set()
+        self._frigate_poll_failed = False
+
+    async def _dlog(
+        self,
+        level: DebugLogLevel,
+        message: str,
+        details: dict[str, object] | None = None,
+        *,
+        dedup_key: str | None = None,
+        dedup_ttl_seconds: float | None = None,
+    ) -> None:
+        await self._debug.log(
+            level, message, details, dedup_key=dedup_key, dedup_ttl_seconds=dedup_ttl_seconds
+        )
+
+    def _recipient_index(self, chat_id: int) -> int:
+        try:
+            return self._chat_ids.index(chat_id)
+        except ValueError:
+            return -1
+
+    async def _db_stage_error(self, stage: str, exc: Exception) -> None:
+        await self._dlog(
+            "warning",
+            "Сбой хранилища сценариев",
+            {"stage": stage, "error_type": type(exc).__name__},
+            dedup_key=f"db:{stage}",
+        )
+
+    async def _log_expired(
+        self,
+        incident: ScenarioIncident,
+        reason: str,
+        *,
+        extra: dict[str, object] | None = None,
+    ) -> None:
+        details: dict[str, object] = {
+            "scenario_id": str(incident.scenario_id),
+            "incident_id": str(incident.id),
+            "event_id": incident.event_id,
+            "reason": reason,
+            "status": "expired",
+        }
+        if extra:
+            details.update(extra)
+        await self._dlog("info", "Кандидат сценария истёк", details)
 
     async def run_once(self) -> None:
         """Один цикл наблюдения/dwell/действий/доставок; vision — фоном."""
@@ -258,15 +317,17 @@ class VisionScenarioWorker:
 
         try:
             scenarios = await self._store.list_scenarios()
-        except DatabaseError:
+        except DatabaseError as exc:
             logger.warning("Хранилище сценариев недоступно — цикл пропущен")
+            await self._db_stage_error("list_scenarios", exc)
             return
         scenarios_by_id = {scenario.id: scenario for scenario in scenarios}
 
         try:
             active = await self._store.list_active_incidents()
-        except DatabaseError:
+        except DatabaseError as exc:
             logger.warning("Хранилище инцидентов недоступно — цикл пропущен")
+            await self._db_stage_error("list_active_incidents", exc)
             return
         active = await self._reconcile(scenarios_by_id, active, now_dt)
         enabled = [scenario for scenario in scenarios if scenario.enabled]
@@ -275,33 +336,38 @@ class VisionScenarioWorker:
         if enabled:
             try:
                 poll_ok = await self._observe_and_expire(enabled, active, now_dt)
-            except DatabaseError:
+            except DatabaseError as exc:
                 logger.warning("Сбой хранилища при наблюдении сценариев — цикл наблюдения прерван")
+                await self._db_stage_error("observe", exc)
 
         # Dwell продвигается только по свежим наблюдениям успешного опроса (M1).
         if poll_ok:
             try:
                 active = await self._store.list_active_incidents()
                 await self._advance_dwell(active, scenarios_by_id, now_dt)
-            except DatabaseError:
+            except DatabaseError as exc:
                 logger.warning("Сбой хранилища при обработке dwell сценариев")
+                await self._db_stage_error("advance_dwell", exc)
 
         try:
             active = await self._store.list_active_incidents()
             await self._run_actions(active, scenarios_by_id, now_dt)
-        except DatabaseError:
+        except DatabaseError as exc:
             logger.warning("Сбой хранилища при выполнении действий сценариев")
+            await self._db_stage_error("run_actions", exc)
 
         # Доставки — раньше vision; vision-вызовы не блокируют основной цикл.
         try:
             await self._deliver(now_dt)
-        except DatabaseError:
+        except DatabaseError as exc:
             logger.warning("Сбой хранилища при доставке сценариев — повторим в следующем цикле")
+            await self._db_stage_error("deliver", exc)
 
         try:
             active_after = await self._store.list_active_incidents()
-        except DatabaseError:
+        except DatabaseError as exc:
             logger.warning("Хранилище инцидентов недоступно — пропускаем vision-проверки")
+            await self._db_stage_error("list_active_before_vision", exc)
             active_after = []
         self._schedule_vision(active_after, scenarios_by_id)
 
@@ -316,8 +382,14 @@ class VisionScenarioWorker:
         while stop_event is None or not stop_event.is_set():
             try:
                 await self.run_once()
-            except Exception:
+            except Exception as exc:
                 logger.exception("Неожиданная ошибка цикла сценариев — продолжаем после паузы")
+                await self._dlog(
+                    "error",
+                    "Неожиданная ошибка цикла сценариев",
+                    {"error_type": type(exc).__name__},
+                    dedup_key="cycle_unexpected_error",
+                )
             await sleep(poll_seconds)
 
     async def wait_for_vision(self) -> None:
@@ -331,6 +403,12 @@ class VisionScenarioWorker:
             raise
         except Exception as exc:  # pragma: no cover - защита от неожиданного сбоя задачи
             logger.warning("Фоновая vision-задача завершилась с ошибкой (%s)", type(exc).__name__)
+            await self._dlog(
+                "warning",
+                "Фоновая vision-задача завершилась с ошибкой",
+                {"error_type": type(exc).__name__},
+                dedup_key="vision_task_error",
+            )
         finally:
             if self._vision_task is task:
                 self._vision_task = None
@@ -352,14 +430,23 @@ class VisionScenarioWorker:
         self._last_cleanup = now
         try:
             removed = await self._store.cleanup(self._settings.vision_scenarios_retention_days)
-        except DatabaseError:
+        except DatabaseError as exc:
             logger.warning("Очистка старых инцидентов сценариев не выполнена")
+            await self._db_stage_error("cleanup", exc)
             return
         if removed:
             logger.info(
                 "Очистка сценариев: удалено инцидентов старше %s дней: %s",
                 self._settings.vision_scenarios_retention_days,
                 removed,
+            )
+            await self._dlog(
+                "info",
+                "Очистка старых инцидентов сценариев",
+                {
+                    "removed": removed,
+                    "retention_days": self._settings.vision_scenarios_retention_days,
+                },
             )
 
     async def _reconcile(
@@ -377,20 +464,39 @@ class VisionScenarioWorker:
                 or not scenario.enabled
                 or scenario.config_version != incident.scenario_version
             ):
+                reason = (
+                    "scenario_deleted"
+                    if scenario is None
+                    else (
+                        "scenario_disabled" if not scenario.enabled else "scenario_version_changed"
+                    )
+                )
                 try:
                     cancelled = await self._store.cancel_incident(
                         incident.id, now_dt, "сценарий изменён, отключён или удалён"
                     )
-                except DatabaseError:
+                except DatabaseError as exc:
                     logger.warning(
                         "Не удалось отменить инцидент %s (сбой БД) — повторим в следующем цикле",
                         incident.id,
                     )
+                    await self._db_stage_error("reconcile_cancel", exc)
                     continue
                 if cancelled is not None:
                     logger.info(
                         "Инцидент %s отменён: сценарий изменён/отключён/удалён",
                         incident.id,
+                    )
+                    await self._dlog(
+                        "info",
+                        "Кандидат сценария отменён",
+                        {
+                            "scenario_id": str(incident.scenario_id),
+                            "incident_id": str(incident.id),
+                            "event_id": incident.event_id,
+                            "reason": reason,
+                            "status": "cancelled",
+                        },
                     )
                 continue
             kept.append(incident)
@@ -414,18 +520,69 @@ class VisionScenarioWorker:
                 "Frigate недоступен при опросе сценариев (%s) — опрос пропущен",
                 type(exc).__name__,
             )
+            self._frigate_poll_failed = True
+            await self._dlog(
+                "warning",
+                "Ошибка опроса Frigate в сценариях",
+                {"stage": "get_events", "error_type": type(exc).__name__},
+                dedup_key="frigate_poll_failed",
+            )
             return False
+        if self._frigate_poll_failed:
+            self._frigate_poll_failed = False
+            await self._dlog(
+                "info",
+                "Опрос Frigate в сценариях восстановлен",
+                {"stage": "get_events"},
+            )
         events_by_id = {event.id: event for event in events if not event.false_positive}
         sorted_events = sorted(
             events_by_id.values(), key=lambda event: (event.start_time, event.id)
         )
+        # Диагностика промахов по зонам: камера/метка подходят, зоны нет.
+        # Один раз на event_id за процесс, со всеми ожидаемыми сценариями.
+        for event in sorted_events:
+            if event.id in self._zone_missed_logged:
+                continue
+            expected_zones = [
+                {"scenario_id": str(scenario.id), "zone": scenario.zone}
+                for scenario in enabled
+                if event.camera == scenario.camera
+                and event.label in scenario.labels
+                and scenario.zone not in event.zones
+            ]
+            if expected_zones:
+                self._zone_missed_logged.add(event.id)
+                await self._dlog(
+                    "info",
+                    "Событие подходит по камере/метке, но нужной зоны нет",
+                    {
+                        "event_id": event.id,
+                        "camera": event.camera,
+                        "label": event.label,
+                        "zones": list(event.zones),
+                        "expected_zones": expected_zones,
+                    },
+                    dedup_key=f"zone_missed:{event.id}",
+                )
+        active_by_key = {
+            (str(incident.scenario_id), incident.event_id): incident for incident in active
+        }
+        gap_seconds = self._settings.vision_scenarios_dwell_gap_seconds
         matched_by_scenario: dict[UUID, set[str]] = {scenario.id: set() for scenario in enabled}
         for scenario in enabled:
             for event in sorted_events:
                 if not _event_matches_scenario(event, scenario):
                     continue
                 matched_by_scenario[scenario.id].add(event.id)
-                await self._store.observe_candidate(
+                previous = active_by_key.get((str(scenario.id), event.id))
+                restarted = (
+                    previous is not None
+                    and previous.status == "dwelling"
+                    and previous.dwell_reached_at is None
+                    and (now_dt - previous.last_seen_at).total_seconds() > gap_seconds
+                )
+                observed = await self._store.observe_candidate(
                     scenario.id,
                     scenario.config_version,
                     event.id,
@@ -434,9 +591,49 @@ class VisionScenarioWorker:
                     event.label,
                     event.box,
                     now_dt,
-                    self._settings.vision_scenarios_dwell_gap_seconds,
+                    gap_seconds,
                     has_snapshot=event.has_snapshot,
                 )
+                candidate_key = (str(scenario.id), event.id)
+                if candidate_key not in self._logged_candidates:
+                    self._logged_candidates.add(candidate_key)
+                    details: dict[str, object] = {
+                        "scenario_id": str(scenario.id),
+                        "scenario_name": scenario.name,
+                        "event_id": event.id,
+                        "camera": event.camera,
+                        "zone": scenario.zone,
+                        "label": event.label,
+                        "zones": list(event.zones),
+                        "dwell_seconds": scenario.dwell_seconds,
+                        "has_snapshot": event.has_snapshot,
+                        "box": list(event.box) if event.box is not None else None,
+                    }
+                    if observed is not None:
+                        details["incident_id"] = str(observed.id)
+                    await self._dlog(
+                        "info",
+                        "Кандидат сценария наблюдается",
+                        details,
+                        dedup_key=f"candidate:{scenario.id}:{event.id}",
+                    )
+                if restarted and observed is not None and observed.dwell_reached_at is None:
+                    await self._dlog(
+                        "info",
+                        "Dwell сценария перезапущен после разрыва наблюдений",
+                        {
+                            "scenario_id": str(scenario.id),
+                            "incident_id": str(observed.id),
+                            "event_id": event.id,
+                            "gap_seconds": gap_seconds,
+                            "first_seen_at": previous.first_seen_at.isoformat()  # type: ignore[union-attr]
+                            if previous is not None
+                            else None,
+                            "last_seen_at": previous.last_seen_at.isoformat()  # type: ignore[union-attr]
+                            if previous is not None
+                            else None,
+                        },
+                    )
         await self._expire_disappeared(enabled, active, matched_by_scenario, now_dt)
         return True
 
@@ -469,23 +666,38 @@ class VisionScenarioWorker:
                     incident.event_id,
                     type(exc).__name__,
                 )
+                await self._dlog(
+                    "warning",
+                    "Событие сценария недоступно в Frigate",
+                    {
+                        "scenario_id": str(incident.scenario_id),
+                        "incident_id": str(incident.id),
+                        "event_id": incident.event_id,
+                        "error_type": type(exc).__name__,
+                    },
+                    dedup_key=f"frigate_event:{incident.event_id}",
+                )
                 continue
             if event is None:
-                await self._store.finish_incident(
+                finished = await self._store.finish_incident(
                     incident.id, "expired", now_dt, error="событие не найдено (404)"
                 )
                 logger.info(
                     "Кандидат %s истёк: событие %s не найдено", incident.id, incident.event_id
                 )
+                if finished is not None:
+                    await self._log_expired(incident, "event_not_found")
             elif event.false_positive:
-                await self._store.finish_incident(
+                finished = await self._store.finish_incident(
                     incident.id, "expired", now_dt, error="событие помечено false_positive"
                 )
+                if finished is not None:
+                    await self._log_expired(incident, "false_positive")
             elif event.end_time is not None:
                 dwell_deadline = incident.first_seen_at.timestamp() + scenario.dwell_seconds
                 last_seen_age = (now_dt - incident.last_seen_at).total_seconds()
                 if event.end_time < dwell_deadline:
-                    await self._store.finish_incident(
+                    finished = await self._store.finish_incident(
                         incident.id, "expired", now_dt, error="событие завершилось до dwell"
                     )
                     logger.info(
@@ -493,10 +705,12 @@ class VisionScenarioWorker:
                         incident.id,
                         incident.event_id,
                     )
+                    if finished is not None:
+                        await self._log_expired(incident, "ended_before_dwell")
                 elif last_seen_age > gap_seconds:
                     # Событие завершилось после dwell-дедлайна, но наблюдения
                     # прерваны дольше gap — непрерывный dwell не доказан (M3).
-                    await self._store.finish_incident(
+                    finished = await self._store.finish_incident(
                         incident.id,
                         "expired",
                         now_dt,
@@ -508,6 +722,10 @@ class VisionScenarioWorker:
                         last_seen_age,
                         gap_seconds,
                     )
+                    if finished is not None:
+                        await self._log_expired(
+                            incident, "observation_gap", extra={"gap_seconds": gap_seconds}
+                        )
                 # Иначе dwell был набран до завершения события — кандидат
                 # обрабатывается обычным путём (dwell pass) на этом же цикле.
 
@@ -542,12 +760,37 @@ class VisionScenarioWorker:
                 continue
             if updated.status == "cancelled":
                 logger.info("Сценарий %s: кандидат %s отменён", scenario.id, incident.id)
+                await self._dlog(
+                    "info",
+                    "Кандидат сценария отменён",
+                    {
+                        "scenario_id": str(incident.scenario_id),
+                        "incident_id": str(incident.id),
+                        "event_id": incident.event_id,
+                        "reason": "scenario_changed_or_disabled",
+                        "status": "cancelled",
+                    },
+                )
             elif updated.dwell_reached_at is not None:
                 logger.info(
                     "Сценарий «%s»: dwell %s с достигнут для события %s",
                     scenario.name,
                     scenario.dwell_seconds,
                     incident.event_id,
+                )
+                await self._dlog(
+                    "info",
+                    "Dwell сценария достигнут",
+                    {
+                        "scenario_id": str(scenario.id),
+                        "scenario_name": scenario.name,
+                        "incident_id": str(incident.id),
+                        "event_id": incident.event_id,
+                        "camera": incident.camera,
+                        "zone": incident.zone,
+                        "label": incident.label,
+                        "dwell_seconds": scenario.dwell_seconds,
+                    },
                 )
 
     async def _run_actions(
@@ -574,6 +817,19 @@ class VisionScenarioWorker:
                         scenario.name,
                         incident.id,
                     )
+                    await self._dlog(
+                        "info",
+                        "Инцидент передан в vision-проверку",
+                        {
+                            "scenario_id": str(scenario.id),
+                            "incident_id": str(incident.id),
+                            "event_id": incident.event_id,
+                            "camera": incident.camera,
+                            "zone": incident.zone,
+                            "label": incident.label,
+                            "status": "vision_pending",
+                        },
+                    )
                 continue
             reached_at = incident.dwell_reached_at.timestamp()
             message = render_message(
@@ -591,6 +847,11 @@ class VisionScenarioWorker:
             )
             if confirmed is None:
                 continue
+            base_details: dict[str, object] = {
+                "scenario_id": str(scenario.id),
+                "incident_id": str(incident.id),
+                "event_id": incident.event_id,
+            }
             if confirmed.status == "confirmed":
                 logger.info(
                     "Сценарий «%s»: подтверждён инцидент %s (доставок: %s)",
@@ -598,14 +859,38 @@ class VisionScenarioWorker:
                     incident.id,
                     len(self._chat_ids),
                 )
+                await self._dlog(
+                    "info",
+                    "Инцидент сценария подтверждён",
+                    {
+                        **base_details,
+                        "status": "confirmed",
+                        "reason": "dwell_reached",
+                        "recipients_count": len(self._chat_ids),
+                    },
+                )
             elif confirmed.status == "suppressed":
                 logger.info(
                     "Сценарий «%s»: кандидат %s подавлен кулдауном",
                     scenario.name,
                     incident.id,
                 )
+                await self._dlog(
+                    "info",
+                    "Кандидат сценария подавлен кулдауном",
+                    {**base_details, "status": "suppressed", "reason": "cooldown"},
+                )
             elif confirmed.status == "cancelled":
                 logger.info("Сценарий «%s»: кандидат %s отменён", scenario.name, incident.id)
+                await self._dlog(
+                    "info",
+                    "Кандидат сценария отменён",
+                    {
+                        **base_details,
+                        "status": "cancelled",
+                        "reason": "scenario_changed_or_disabled",
+                    },
+                )
 
     def _schedule_vision(
         self,
@@ -659,23 +944,50 @@ class VisionScenarioWorker:
                 ):
                     continue
                 await self._process_vision(incident, scenario, now_dt)
-            except DatabaseError:
+            except DatabaseError as exc:
                 logger.warning("Сбой хранилища при vision-проверке инцидента %s", candidate.id)
+                await self._db_stage_error("vision_batch", exc)
             except Exception as exc:
                 logger.warning(
                     "Неожиданная ошибка vision-проверки инцидента %s (%s)",
                     candidate.id,
                     type(exc).__name__,
                 )
+                await self._dlog(
+                    "warning",
+                    "Неожиданная ошибка vision-проверки инцидента",
+                    {
+                        "incident_id": str(candidate.id),
+                        "scenario_id": str(candidate.scenario_id),
+                        "event_id": candidate.event_id,
+                        "error_type": type(exc).__name__,
+                    },
+                    dedup_key=f"vision_unexpected:{candidate.id}",
+                )
                 try:
-                    await self._store.finish_incident(
+                    finished = await self._store.finish_incident(
                         candidate.id,
                         "unknown",
                         now_dt,
                         error=f"внутренняя ошибка vision: {type(exc).__name__}",
                     )
-                except DatabaseError:
+                except DatabaseError as db_exc:
                     logger.warning("Не удалось завершить инцидент во vision-ошибке")
+                    await self._db_stage_error("vision_finish_internal", db_exc)
+                else:
+                    if finished is not None:
+                        await self._dlog(
+                            "info",
+                            "Инцидент сценария завершён: unknown",
+                            {
+                                "incident_id": str(candidate.id),
+                                "scenario_id": str(candidate.scenario_id),
+                                "event_id": candidate.event_id,
+                                "status": "unknown",
+                                "reason": "internal_error",
+                                "error_type": type(exc).__name__,
+                            },
+                        )
 
     async def _process_vision(
         self,
@@ -683,6 +995,11 @@ class VisionScenarioWorker:
         scenario: CameraScenario,
         now_dt: datetime,
     ) -> None:
+        base_details: dict[str, object] = {
+            "scenario_id": str(scenario.id),
+            "incident_id": str(incident.id),
+            "event_id": incident.event_id,
+        }
         if incident.vision_attempted_at is not None:
             await self._store.finish_incident(
                 incident.id,
@@ -693,11 +1010,21 @@ class VisionScenarioWorker:
             logger.warning(
                 "Инцидент %s: зависшая vision-попытка после рестарта — unknown", incident.id
             )
+            await self._dlog(
+                "info",
+                "Инцидент сценария завершён: unknown",
+                {**base_details, "status": "unknown", "reason": "already_attempted"},
+            )
             return
         prompt = scenario.vision_prompt
         if not prompt:
             await self._store.finish_incident(
                 incident.id, "unknown", now_dt, error="vision_prompt не задан"
+            )
+            await self._dlog(
+                "info",
+                "Инцидент сценария завершён: unknown",
+                {**base_details, "status": "unknown", "reason": "no_prompt"},
             )
             return
         if incident.camera not in self._settings.cloud_vision_cameras:
@@ -711,6 +1038,17 @@ class VisionScenarioWorker:
                 "Инцидент %s: камера %s не в CLOUD_VISION_CAMERAS — unknown",
                 incident.id,
                 incident.camera,
+            )
+            await self._dlog(
+                "warning",
+                "Камера вне CLOUD_VISION_CAMERAS",
+                {**base_details, "camera": incident.camera},
+                dedup_key=f"camera_not_allowed:{incident.camera}",
+            )
+            await self._dlog(
+                "info",
+                "Инцидент сценария завершён: unknown",
+                {**base_details, "status": "unknown", "reason": "allowlist"},
             )
             return
         # has_snapshot у in_progress-события Frigate может стать true позже:
@@ -729,12 +1067,32 @@ class VisionScenarioWorker:
                 incident.id,
                 int(snapshot_wait),
             )
+            await self._dlog(
+                "warning",
+                "Таймаут ожидания снимка события",
+                {**base_details, "snapshot_wait_seconds": snapshot_wait},
+            )
+            await self._dlog(
+                "info",
+                "Инцидент сценария завершён: unknown",
+                {**base_details, "status": "unknown", "reason": "snapshot_timeout"},
+            )
             return
         try:
             box = validate_box(incident.snapshot_box)
-        except CropError:
+        except CropError as exc:
             await self._store.finish_incident(
                 incident.id, "unknown", now_dt, error="bbox отсутствует или невалиден"
+            )
+            await self._dlog(
+                "info",
+                "Инцидент сценария завершён: unknown",
+                {
+                    **base_details,
+                    "status": "unknown",
+                    "reason": "bbox",
+                    "error_type": type(exc).__name__,
+                },
             )
             return
         window_now = datetime.fromtimestamp(self._clock(), tz=UTC)
@@ -751,10 +1109,31 @@ class VisionScenarioWorker:
             logger.warning(
                 "Инцидент %s: исчерпан бюджет vision-проверок (%s/ч)", incident.id, max_calls
             )
+            await self._dlog(
+                "warning",
+                "Исчерпан почасовой бюджет vision-проверок",
+                {**base_details, "max_calls": max_calls, "count": attempts},
+            )
+            await self._dlog(
+                "info",
+                "Инцидент сценария завершён: unknown",
+                {**base_details, "status": "unknown", "reason": "budget"},
+            )
             return
         if self._ai is None:
             await self._store.finish_incident(
                 incident.id, "unknown", now_dt, error="AI-провайдер не настроен"
+            )
+            await self._dlog(
+                "warning",
+                "AI-провайдер не настроен",
+                {**base_details, "reason": "no_ai_provider"},
+                dedup_key="no_ai_provider",
+            )
+            await self._dlog(
+                "info",
+                "Инцидент сценария завершён: unknown",
+                {**base_details, "status": "unknown", "reason": "no_ai_provider"},
             )
             return
         try:
@@ -765,6 +1144,12 @@ class VisionScenarioWorker:
                 incident.id,
                 type(exc).__name__,
             )
+            await self._dlog(
+                "warning",
+                "Снимок события недоступен в Frigate",
+                {**base_details, "error_type": type(exc).__name__},
+                dedup_key=f"snapshot_fetch:{incident.event_id}",
+            )
             return
         if snapshot is None:
             logger.info(
@@ -772,10 +1157,27 @@ class VisionScenarioWorker:
                 incident.id,
                 incident.event_id,
             )
+            await self._dlog(
+                "info",
+                "Снимок события ещё недоступен — ожидаем",
+                {**base_details, "reason": "snapshot_missing"},
+                dedup_key=f"snapshot_waiting:{incident.id}",
+                dedup_ttl_seconds=3600.0,
+            )
             return
         if len(snapshot.data) > _MAX_SNAPSHOT_BYTES:
             await self._store.finish_incident(
                 incident.id, "unknown", now_dt, error="снимок события слишком большой"
+            )
+            await self._dlog(
+                "warning",
+                "Снимок события слишком большой",
+                {**base_details, "snapshot_size": len(snapshot.data)},
+            )
+            await self._dlog(
+                "info",
+                "Инцидент сценария завершён: unknown",
+                {**base_details, "status": "unknown", "reason": "snapshot_too_large"},
             )
             return
         try:
@@ -789,6 +1191,16 @@ class VisionScenarioWorker:
                 incident.id,
                 type(exc).__name__,
             )
+            await self._dlog(
+                "warning",
+                "Ошибка подготовки кропа для vision",
+                {**base_details, "error_type": type(exc).__name__},
+            )
+            await self._dlog(
+                "info",
+                "Инцидент сценария завершён: unknown",
+                {**base_details, "status": "unknown", "reason": "crop_error"},
+            )
             return
         cropped_frame = CameraFrame(data=cropped, mime_type="image/jpeg")
         claim_now = datetime.fromtimestamp(self._clock(), tz=UTC)
@@ -799,10 +1211,38 @@ class VisionScenarioWorker:
             renewed = await self._store.get_incident(incident.id)
             if renewed is not None and renewed.vision_attempted_at is not None:
                 error = "визуальная проверка уже выполнялась"
+                reason_code = "already_attempted"
             else:
                 error = "исчерпан почасовой бюджет визуальных проверок"
+                reason_code = "budget"
+                await self._dlog(
+                    "warning",
+                    "Исчерпан почасовой бюджет vision-проверок",
+                    {**base_details, "max_calls": max_calls},
+                )
             await self._store.finish_incident(incident.id, "unknown", now_dt, error=error)
+            await self._dlog(
+                "info",
+                "Инцидент сценария завершён: unknown",
+                {**base_details, "status": "unknown", "reason": reason_code},
+            )
             return
+        await self._dlog(
+            "info",
+            "Запрос vision-проверки",
+            {
+                **base_details,
+                "camera": incident.camera,
+                "zone": incident.zone,
+                "label": incident.label,
+                "prompt": prompt,
+                "model": self._settings.llm_model,
+                "min_confidence": self._settings.vision_scenarios_min_confidence,
+                "box": list(box),
+                "snapshot_size": len(snapshot.data),
+                "crop_size": len(cropped),
+            },
+        )
         question = build_vision_question(prompt)
         try:
             raw = await self._ai.analyze_image(cropped, "image/jpeg", question)
@@ -810,11 +1250,26 @@ class VisionScenarioWorker:
             logger.warning(
                 "Инцидент %s: LLM недоступна (%s) — unknown", incident.id, type(exc).__name__
             )
+            await self._dlog(
+                "warning",
+                "Ошибка vision-провайдера",
+                {**base_details, "error_type": type(exc).__name__},
+            )
             await self._store.finish_incident(
                 incident.id,
                 "unknown",
                 now_dt,
                 error=f"ошибка LLM: {type(exc).__name__}",
+            )
+            await self._dlog(
+                "info",
+                "Инцидент сценария завершён: unknown",
+                {
+                    **base_details,
+                    "status": "unknown",
+                    "reason": "llm_error",
+                    "error_type": type(exc).__name__,
+                },
             )
             return
         except Exception as exc:
@@ -823,22 +1278,61 @@ class VisionScenarioWorker:
                 incident.id,
                 type(exc).__name__,
             )
+            await self._dlog(
+                "warning",
+                "Ошибка vision-провайдера",
+                {**base_details, "error_type": type(exc).__name__},
+            )
             await self._store.finish_incident(
                 incident.id,
                 "unknown",
                 now_dt,
                 error=f"ошибка LLM: {type(exc).__name__}",
             )
+            await self._dlog(
+                "info",
+                "Инцидент сценария завершён: unknown",
+                {
+                    **base_details,
+                    "status": "unknown",
+                    "reason": "llm_error",
+                    "error_type": type(exc).__name__,
+                },
+            )
             return
         try:
             result = parse_vision_result(raw)
-        except VisionResponseError:
+        except VisionResponseError as exc:
             logger.warning("Инцидент %s: невалидный ответ vision — unknown", incident.id)
+            await self._dlog(
+                "warning",
+                "Невалидный ответ vision",
+                {
+                    **base_details,
+                    "error_type": type(exc).__name__,
+                    "raw_response": _truncate_text(raw, 2000),
+                },
+            )
             await self._store.finish_incident(
                 incident.id, "unknown", now_dt, error="невалидный ответ LLM"
             )
+            await self._dlog(
+                "info",
+                "Инцидент сценария завершён: unknown",
+                {**base_details, "status": "unknown", "reason": "invalid_response"},
+            )
             return
         reason = _truncate_reason(result.reason)
+        await self._dlog(
+            "info",
+            "Ответ vision-проверки",
+            {
+                **base_details,
+                "match": result.match,
+                "confidence": result.confidence,
+                "reason": reason,
+            },
+        )
         if result.match is True and result.confidence >= (
             self._settings.vision_scenarios_min_confidence
         ):
@@ -872,17 +1366,42 @@ class VisionScenarioWorker:
                     incident.id,
                     result.confidence,
                 )
+                await self._dlog(
+                    "info",
+                    "Инцидент сценария подтверждён",
+                    {
+                        **base_details,
+                        "status": "confirmed",
+                        "reason": "vision_match",
+                        "confidence": result.confidence,
+                        "recipients_count": len(self._chat_ids),
+                    },
+                )
             elif confirmed.status == "suppressed":
                 logger.info(
                     "Сценарий «%s»: кандидат %s подавлен кулдауном после vision",
                     scenario.name,
                     incident.id,
                 )
+                await self._dlog(
+                    "info",
+                    "Кандидат сценария подавлен кулдауном",
+                    {**base_details, "status": "suppressed", "reason": "cooldown_after_vision"},
+                )
             elif confirmed.status == "cancelled":
                 logger.info("Сценарий «%s»: кандидат %s отменён", scenario.name, incident.id)
+                await self._dlog(
+                    "info",
+                    "Кандидат сценария отменён",
+                    {
+                        **base_details,
+                        "status": "cancelled",
+                        "reason": "scenario_changed_or_disabled",
+                    },
+                )
             return
         if result.match is False:
-            await self._store.finish_incident(
+            finished = await self._store.finish_incident(
                 incident.id,
                 "rejected",
                 now_dt,
@@ -891,13 +1410,25 @@ class VisionScenarioWorker:
                 vision_reason=reason,
             )
             logger.info("Сценарий «%s»: инцидент %s отклонён vision", scenario.name, incident.id)
+            if finished is not None:
+                await self._dlog(
+                    "info",
+                    "Инцидент сценария отклонён",
+                    {
+                        **base_details,
+                        "status": "rejected",
+                        "reason": "match_false",
+                        "confidence": result.confidence,
+                    },
+                )
             return
         error = (
             "низкая уверенность vision"
             if result.match is True
             else "vision не дал однозначного ответа"
         )
-        await self._store.finish_incident(
+        reason_code = "low_confidence" if result.match is True else "match_null"
+        finished = await self._store.finish_incident(
             incident.id,
             "unknown",
             now_dt,
@@ -907,6 +1438,18 @@ class VisionScenarioWorker:
             vision_reason=reason,
         )
         logger.info("Сценарий «%s»: инцидент %s — unknown (%s)", scenario.name, incident.id, error)
+        if finished is not None:
+            await self._dlog(
+                "info",
+                "Инцидент сценария завершён: unknown",
+                {
+                    **base_details,
+                    "status": "unknown",
+                    "reason": reason_code,
+                    "match": result.match,
+                    "confidence": result.confidence,
+                },
+            )
 
     def _remember_fixed_frame(self, incident_id: UUID, frame: CameraFrame) -> None:
         self._fixed_frames.pop(incident_id, None)
@@ -921,14 +1464,25 @@ class VisionScenarioWorker:
         for delivery in deliveries:
             try:
                 await self._deliver_one(delivery, batch)
-            except DatabaseError:
+            except DatabaseError as exc:
                 logger.warning("Сбой хранилища при доставке сценария — продолжим в следующем цикле")
+                await self._db_stage_error("deliver_one", exc)
                 return
             except Exception as exc:
                 logger.warning(
                     "Неожиданная ошибка доставки сценария %s (%s)",
                     delivery.incident_id,
                     type(exc).__name__,
+                )
+                await self._dlog(
+                    "warning",
+                    "Неожиданная ошибка доставки сценария",
+                    {
+                        "incident_id": str(delivery.incident_id),
+                        "event_id": delivery.event_id,
+                        "error_type": type(exc).__name__,
+                    },
+                    dedup_key=f"delivery_unexpected:{delivery.incident_id}",
                 )
         # Для ясности цикла: due_deliveries уже ограничен _DELIVERY_BATCH_LIMIT.
 
@@ -948,6 +1502,17 @@ class VisionScenarioWorker:
             snapshot = await self._frigate.get_event_snapshot(delivery.event_id)
         except FrigateError as exc:
             batch.image_errors[delivery.incident_id] = exc
+            await self._dlog(
+                "warning",
+                "Снимок события недоступен для доставки",
+                {
+                    "incident_id": str(delivery.incident_id),
+                    "event_id": delivery.event_id,
+                    "camera": delivery.camera,
+                    "error_type": type(exc).__name__,
+                },
+                dedup_key=f"delivery_snapshot_error:{delivery.event_id}",
+            )
             raise
         fallback_error: Exception | None = None
         if snapshot is not None:
@@ -961,6 +1526,17 @@ class VisionScenarioWorker:
                 if box is None:
                     # bbox отсутствует/невалиден (Frigate может отдавать
                     # data.box=None) — отправляем полный снимок события (M6).
+                    await self._dlog(
+                        "info",
+                        "Доставка сценария: полный снимок события",
+                        {
+                            "incident_id": str(delivery.incident_id),
+                            "event_id": delivery.event_id,
+                            "camera": delivery.camera,
+                            "reason": "no_box",
+                        },
+                        dedup_key=f"delivery_fallback:{delivery.incident_id}:no_box",
+                    )
                     batch.image_cache[delivery.incident_id] = snapshot
                     return snapshot
                 try:
@@ -972,6 +1548,18 @@ class VisionScenarioWorker:
                         delivery.incident_id,
                         type(exc).__name__,
                     )
+                    await self._dlog(
+                        "info",
+                        "Доставка сценария: полный снимок события",
+                        {
+                            "incident_id": str(delivery.incident_id),
+                            "event_id": delivery.event_id,
+                            "camera": delivery.camera,
+                            "reason": "crop_error",
+                            "error_type": type(exc).__name__,
+                        },
+                        dedup_key=f"delivery_fallback:{delivery.incident_id}:crop_error",
+                    )
                     batch.image_cache[delivery.incident_id] = snapshot
                     return snapshot
                 else:
@@ -980,6 +1568,18 @@ class VisionScenarioWorker:
                     return frame
         # Снимок события отсутствует (404/недоступен после попытки) или слишком
         # большой — свежий кадр камеры, как у frigate-notifier (M6).
+        fallback_reason = "snapshot_too_large" if fallback_error is not None else "snapshot_missing"
+        await self._dlog(
+            "info",
+            "Доставка сценария: свежий кадр камеры",
+            {
+                "incident_id": str(delivery.incident_id),
+                "event_id": delivery.event_id,
+                "camera": delivery.camera,
+                "reason": fallback_reason,
+            },
+            dedup_key=f"delivery_fallback:{delivery.incident_id}:{fallback_reason}",
+        )
         try:
             latest = await self._frigate.get_latest_jpeg(delivery.camera)
         except FrigateError as exc:
@@ -1023,17 +1623,49 @@ class VisionScenarioWorker:
                 delivery.chat_id,
                 exc.error_code,
             )
+            await self._dlog(
+                "error",
+                "Доставка сценария не удалась",
+                {
+                    "incident_id": str(delivery.incident_id),
+                    "event_id": delivery.event_id,
+                    "recipient_index": self._recipient_index(delivery.chat_id),
+                    "recipients_count": len(self._chat_ids),
+                    "attempts": delivery.attempts + 1,
+                    "error_code": exc.error_code,
+                    "error_type": type(exc).__name__,
+                    "reason": "telegram_rejected",
+                },
+            )
         else:
             await self._store.mark_delivery_sent(
                 delivery.incident_id,
                 delivery.chat_id,
                 datetime.fromtimestamp(self._clock(), tz=UTC),
             )
+            await self._dlog(
+                "info",
+                "Доставка сценария отправлена",
+                {
+                    "incident_id": str(delivery.incident_id),
+                    "event_id": delivery.event_id,
+                    "recipient_index": self._recipient_index(delivery.chat_id),
+                    "recipients_count": len(self._chat_ids),
+                    "attempts": delivery.attempts + 1,
+                },
+            )
 
     async def _schedule_media_retry(self, delivery: ScenarioDelivery, exc: Exception) -> None:
         now = self._clock()
         attempts = delivery.attempts + 1
         error = shorten_error(str(exc))
+        base_details: dict[str, object] = {
+            "incident_id": str(delivery.incident_id),
+            "event_id": delivery.event_id,
+            "recipient_index": self._recipient_index(delivery.chat_id),
+            "recipients_count": len(self._chat_ids),
+            "error_type": type(exc).__name__,
+        }
         if attempts >= self._settings.vision_scenarios_max_attempts:
             await self._store.mark_delivery_failed(
                 delivery.incident_id, delivery.chat_id, error, attempts
@@ -1044,13 +1676,19 @@ class VisionScenarioWorker:
                 delivery.chat_id,
                 attempts,
             )
+            await self._dlog(
+                "error",
+                "Доставка сценария не удалась",
+                {**base_details, "attempts": attempts, "reason": "media_error"},
+            )
             return
         delay = backoff_seconds(attempts)
+        next_attempt_at = datetime.fromtimestamp(now + delay, tz=UTC)
         await self._store.mark_delivery_retry(
             delivery.incident_id,
             delivery.chat_id,
             attempts,
-            datetime.fromtimestamp(now + delay, tz=UTC),
+            next_attempt_at,
             error,
         )
         logger.info(
@@ -1060,6 +1698,16 @@ class VisionScenarioWorker:
             delay,
             attempts,
         )
+        await self._dlog(
+            "warning",
+            "Повтор доставки сценария",
+            {
+                **base_details,
+                "attempt": attempts,
+                "next_attempt_at": next_attempt_at.isoformat(),
+                "reason": "media_unavailable",
+            },
+        )
 
     async def _schedule_telegram_retry(
         self, delivery: ScenarioDelivery, exc: TelegramError
@@ -1068,13 +1716,21 @@ class VisionScenarioWorker:
         attempts = delivery.attempts + 1
         error = shorten_error(str(exc))
         retry_after = exc.retry_after if isinstance(exc, TelegramUnavailableError) else None
+        base_details: dict[str, object] = {
+            "incident_id": str(delivery.incident_id),
+            "event_id": delivery.event_id,
+            "recipient_index": self._recipient_index(delivery.chat_id),
+            "recipients_count": len(self._chat_ids),
+            "error_type": type(exc).__name__,
+        }
         if retry_after is not None:
             delay = min(max(backoff_seconds(attempts), retry_after), _RETRY_AFTER_MAX_SECONDS)
+            next_attempt_at = datetime.fromtimestamp(now + delay, tz=UTC)
             await self._store.mark_delivery_retry(
                 delivery.incident_id,
                 delivery.chat_id,
                 delivery.attempts,
-                datetime.fromtimestamp(now + delay, tz=UTC),
+                next_attempt_at,
                 error,
             )
             logger.info(
@@ -1082,6 +1738,17 @@ class VisionScenarioWorker:
                 delivery.incident_id,
                 delivery.chat_id,
                 delay,
+            )
+            await self._dlog(
+                "warning",
+                "Повтор доставки сценария",
+                {
+                    **base_details,
+                    "attempt": delivery.attempts + 1,
+                    "retry_after": retry_after,
+                    "next_attempt_at": next_attempt_at.isoformat(),
+                    "reason": "rate_limit",
+                },
             )
             return
         if attempts >= self._settings.vision_scenarios_max_attempts:
@@ -1094,13 +1761,19 @@ class VisionScenarioWorker:
                 delivery.chat_id,
                 attempts,
             )
+            await self._dlog(
+                "error",
+                "Доставка сценария не удалась",
+                {**base_details, "attempts": attempts, "reason": "telegram_unavailable"},
+            )
             return
         delay = backoff_seconds(attempts)
+        next_attempt_at = datetime.fromtimestamp(now + delay, tz=UTC)
         await self._store.mark_delivery_retry(
             delivery.incident_id,
             delivery.chat_id,
             attempts,
-            datetime.fromtimestamp(now + delay, tz=UTC),
+            next_attempt_at,
             error,
         )
         logger.info(
@@ -1110,6 +1783,16 @@ class VisionScenarioWorker:
             delivery.chat_id,
             delay,
             attempts,
+        )
+        await self._dlog(
+            "warning",
+            "Повтор доставки сценария",
+            {
+                **base_details,
+                "attempt": attempts,
+                "next_attempt_at": next_attempt_at.isoformat(),
+                "reason": "telegram_unavailable",
+            },
         )
 
 
@@ -1148,6 +1831,7 @@ async def run() -> int:
         proxy_url=settings.telegram_proxy_url or None,
     )
     database = Database(settings)
+    debug_log = DebugLogger(PostgresDebugLogStore(database), "vision-scenarios")
     ai: DeepSeekProvider | None = None
     if settings.llm_api_key:
         ai = DeepSeekProvider(
@@ -1159,19 +1843,28 @@ async def run() -> int:
         )
     else:
         logger.warning("LLM_API_KEY не задан — vision-сценарии будут получать unknown")
+        await debug_log.warning(
+            "LLM_API_KEY не задан — vision-сценарии будут получать unknown",
+            {"reason": "no_llm_key"},
+        )
     worker = VisionScenarioWorker(
         settings=settings,
         frigate=frigate,
         telegram=api,
         store=PostgresScenarioStore(database),
         ai=ai,
+        debug_log=debug_log,
     )
     try:
         try:
             me = await api.get_me()
-        except TelegramError:
+        except TelegramError as exc:
             logger.error(
                 "Telegram: не удалось проверить токен (getMe); контейнер будет перезапущен"
+            )
+            await debug_log.error(
+                "Не удалось проверить токен Telegram (getMe)",
+                {"stage": "telegram_get_me", "error_type": type(exc).__name__},
             )
             return 1
         username = me.get("username")
@@ -1179,9 +1872,11 @@ async def run() -> int:
             logger.info("Воркер сценариев камер запущен (@%s)", username)
         else:
             logger.info("Воркер сценариев камер запущен")
+        await debug_log.info("Воркер сценариев камер запущен", {"status": "started"})
         await worker.run_forever()
     except asyncio.CancelledError:
         logger.info("Воркер сценариев камер останавливается")
+        await debug_log.info("Воркер сценариев камер остановлен", {"status": "stopped"})
     finally:
         await worker.aclose()
         await api.aclose()

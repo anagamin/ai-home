@@ -6,7 +6,7 @@
 
 - **Frigate**: снапшоты включены, `retain.default: 7` (7 дней), `snapshots.quality: 90`; **запись включена** (`record.enabled: true`, включена 26.12.2026 для видео-уведомлений): пишутся detect-потоки (HEVC, `-c copy`), сегменты только вокруг событий (continuous/motion days=0), retention alerts/detections 10 дней (mode motion); фактический объём записей незначителен (~6,6 МБ за день движения). Пороги диска (раздел 3) не автоматизированы — контроля свободного места нет.
 - **Docker-логи**: `json-file` с `max-size: 10m` / `max-file: 3` на сервис (текущие значения на сервере).
-- **PostgreSQL развёрнут и работает** (`postgres:18.6-trixie`): постоянные состояния (`app_states`), дедупликация/эпизоды/доставки уведомлений Frigate (`frigate_event_receipts`, `frigate_event_episodes`, `frigate_media_deliveries`, `frigate_notification_cursor` — миграция 0004; старые queued-receipts и таблица `frigate_notification_deliveries` удалены; записи старше `FRIGATE_NOTIFY_RETENTION_DAYS` = 30 дней очищаются). История диалогов — по-прежнему в памяти (≈12 реплик, TTL ≈24 ч, ≤200 диалогов); таблицы политики из раздела 1 (`conversations`, `messages`, `heatmap_cells`, `audit_log` и т.п.) — целевые, не созданы.
+- **PostgreSQL развёрнут и работает** (`postgres:18.6-trixie`): постоянные состояния (`app_states`), дедупликация/эпизоды/доставки уведомлений Frigate (`frigate_event_receipts`, `frigate_event_episodes`, `frigate_media_deliveries`, `frigate_notification_cursor` — миграция 0004; старые queued-receipts и таблица `frigate_notification_deliveries` удалены; записи старше `FRIGATE_NOTIFY_RETENTION_DAYS` = 30 дней очищаются), сценарии камер (`camera_scenarios`, `camera_scenario_incidents`, `camera_scenario_deliveries` — миграция 0006; очистка старше `VISION_SCENARIOS_RETENTION_DAYS` = 30 дней раз в час делает `vision-scenarios`), **диагностический журнал значимых событий/ошибок (`debug_logs` — миграция 0007, задеплоена 27.12.2026): очистка старше `DEBUG_LOG_RETENTION_DAYS` = 30 дней фоновой задачей `webchat` при старте и раз в час**. История диалогов — по-прежнему в памяти (≈12 реплик, TTL ≈24 ч, ≤200 диалогов); таблицы политики из раздела 1 (`conversations`, `messages`, `heatmap_cells`, `audit_log` и т.п.) — целевые, не созданы.
 - Медиа-хранилище Frigate — в его docker-томе/каталоге на сервере; отдельная политика `media/` ещё не действует.
 - **Фактический диск — 1,9 ТБ** (не 512 ГБ, как считалось ранее; причина расхождения не выяснена — `docs/hardware.md`); пороги раздела 3 от этого не меняются.
 
@@ -18,7 +18,8 @@
 | Снимки событий | 30 дней | `media/` |
 | Видеофрагменты событий | 14 дней | `media/` |
 | Обычные логи | 14 дней / лимит 2 ГБ | Docker-логи + `logs/` |
-| Отладочные логи | 3 дня / лимит 1 ГБ | `logs/` |
+| Отладочные логи (сырые, файлы/stdout) | 3 дня / лимит 1 ГБ | `logs/` |
+| Диагностический журнал значимых событий/ошибок (`debug_logs`) | 30 дней (`DEBUG_LOG_RETENTION_DAYS`, 1..365); очистка при старте и раз в час; отдельно от сырых отладочных логов 3 дня | PostgreSQL |
 | История диалогов | 30 дней | PostgreSQL (`conversations`, `messages`) |
 | Тепловые карты | 1 год | PostgreSQL (`heatmap_cells`) |
 | Аудит (`audit_log`, `tool_calls`) | 1 год | PostgreSQL |

@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo
 
 from ai_house.config import Settings, SettingsError
 from ai_house.db import Database, DatabaseError
+from ai_house.debug_log import DebugLogger, DebugLogLevel, PostgresDebugLogStore
 from ai_house.frigate import (
     CameraFrame,
     EventGateway,
@@ -200,6 +201,7 @@ class _DeliveryBatch:
     """
 
     snapshot_cache: dict[str, CameraFrame | None] = field(default_factory=dict)
+    snapshot_errors: set[str] = field(default_factory=set)
     frame_cache: dict[str, CameraFrame] = field(default_factory=dict)
     frame_errors: dict[str, FrigateError] = field(default_factory=dict)
     clip_cache: dict[tuple[str, float, float], bytes] = field(default_factory=dict)
@@ -232,6 +234,7 @@ class FrigateNotifier:
         store: NotificationStore,
         states: StateStore,
         clock: Callable[[], float] | None = None,
+        debug_log: DebugLogger | None = None,
     ) -> None:
         self._settings = settings
         self._frigate = frigate
@@ -242,6 +245,45 @@ class FrigateNotifier:
         self._chat_ids = sorted(settings.telegram_allowed_user_ids)
         self._timezone = settings.house_timezone
         self._last_cleanup: float | None = None
+        self._debug = debug_log or DebugLogger(None, "frigate-notifier")
+        self._failed_stages: set[str] = set()
+
+    async def _dlog(
+        self,
+        level: DebugLogLevel,
+        message: str,
+        details: dict[str, object] | None = None,
+        *,
+        dedup_key: str | None = None,
+        dedup_ttl_seconds: float | None = None,
+    ) -> None:
+        await self._debug.log(
+            level, message, details, dedup_key=dedup_key, dedup_ttl_seconds=dedup_ttl_seconds
+        )
+
+    async def _stage_error(self, stage: str, error_type: str) -> None:
+        self._failed_stages.add(stage)
+        await self._dlog(
+            "warning",
+            "Ошибка стадии воркера уведомлений",
+            {"stage": stage, "error_type": error_type},
+            dedup_key=f"stage_error:{stage}",
+        )
+
+    async def _stage_recovered(self, stage: str) -> None:
+        if stage in self._failed_stages:
+            self._failed_stages.discard(stage)
+            await self._dlog(
+                "info",
+                "Стадия воркера уведомлений восстановлена",
+                {"stage": stage},
+            )
+
+    def _recipient_index(self, chat_id: int) -> int:
+        try:
+            return self._chat_ids.index(chat_id)
+        except ValueError:
+            return -1
 
     async def run_once(self) -> None:
         """Один цикл опроса и доставки. Исключения наружу не выходят."""
@@ -250,15 +292,19 @@ class FrigateNotifier:
 
         try:
             watch = (await self._states.get_state(WATCH_HOME)).value
-        except StateError:
+        except StateError as exc:
             logger.warning("watch_home недоступен — цикл пропущен (ничего не отправляем)")
+            await self._stage_error("watch_home", type(exc).__name__)
             return
+        await self._stage_recovered("watch_home")
         if not watch:
             try:
                 await self._disable_watch()
-            except DatabaseError:
+            except DatabaseError as exc:
                 logger.warning("Хранилище уведомлений недоступно — цикл пропущен")
+                await self._stage_error("watch_disabled", type(exc).__name__)
                 return
+            await self._stage_recovered("watch_disabled")
 
         try:
             cursor = await self._store.get_cursor()
@@ -270,23 +316,35 @@ class FrigateNotifier:
                     "Курсор уведомлений инициализирован текущим временем "
                     "(исторические события не уведомляются; активные — обрабатываются)"
                 )
-        except DatabaseError:
+                await self._dlog(
+                    "info",
+                    "Курсор уведомлений инициализирован",
+                    {"reason": "first_run"},
+                )
+        except DatabaseError as exc:
             logger.warning("Хранилище уведомлений недоступно — цикл пропущен")
+            await self._stage_error("cursor", type(exc).__name__)
             return
+        await self._stage_recovered("cursor")
 
         try:
             await self._process_events(now, cursor, watch, first_run=first_run)
-        except FrigateError:
+        except FrigateError as exc:
             logger.warning("Frigate недоступен — повтор в следующем цикле (курсор не двигается)")
+            await self._stage_error("frigate_events", type(exc).__name__)
             return
-        except DatabaseError:
+        except DatabaseError as exc:
             logger.warning("Сбой хранилища при обработке событий — цикл прерван, курсор цел")
+            await self._stage_error("event_store", type(exc).__name__)
             return
+        await self._stage_recovered("frigate_events")
+        await self._stage_recovered("event_store")
 
         try:
             await self._deliver(now)
-        except DatabaseError:
+        except DatabaseError as exc:
             logger.warning("Сбой хранилища при доставке — продолжим в следующем цикле")
+            await self._stage_error("delivery_store", type(exc).__name__)
 
     async def run_forever(
         self,
@@ -304,8 +362,14 @@ class FrigateNotifier:
         while stop_event is None or not stop_event.is_set():
             try:
                 await self.run_once()
-            except Exception:
+            except Exception as exc:
                 logger.exception("Неожиданная ошибка цикла уведомлений — продолжаем после паузы")
+                await self._dlog(
+                    "error",
+                    "Неожиданная ошибка цикла уведомлений",
+                    {"error_type": type(exc).__name__},
+                    dedup_key="cycle_unexpected_error",
+                )
             await sleep(poll_seconds)
 
     async def _maybe_cleanup(self, now: float) -> None:
@@ -315,14 +379,24 @@ class FrigateNotifier:
         self._last_cleanup = now
         try:
             removed = await self._store.cleanup(self._settings.frigate_notify_retention_days)
-        except DatabaseError:
+        except DatabaseError as exc:
             logger.warning("Очистка старых записей уведомлений не выполнена — продолжаем цикл")
+            await self._stage_error("cleanup", type(exc).__name__)
             return
+        await self._stage_recovered("cleanup")
         if removed:
             logger.info(
                 "Очистка уведомлений: удалено %s записей старше %s дней",
                 removed,
                 self._settings.frigate_notify_retention_days,
+            )
+            await self._dlog(
+                "info",
+                "Очистка старых записей уведомлений",
+                {
+                    "removed": removed,
+                    "retention_days": self._settings.frigate_notify_retention_days,
+                },
             )
 
     async def _disable_watch(self) -> None:
@@ -338,6 +412,16 @@ class FrigateNotifier:
             logger.info("watch_home выключен: закрыто открытых эпизодов: %s", closed)
         if cancelled:
             logger.info("watch_home выключен: отменено pending-доставок: %s", cancelled)
+        if closed or cancelled:
+            await self._dlog(
+                "info",
+                "watch_home выключен: открытые эпизоды закрыты",
+                {
+                    "closed_episodes": closed,
+                    "cancelled_deliveries": cancelled,
+                    "end_reason": "watch_disabled",
+                },
+            )
 
     async def _process_events(
         self,
@@ -388,6 +472,7 @@ class FrigateNotifier:
         max_age = self._settings.frigate_notify_max_event_age_seconds
         frontier = cursor
         now_dt = datetime.fromtimestamp(now, tz=UTC)
+        watch_disabled_count = 0
         for event in events:
             terminal = await self._store.has_terminal_receipt(event.id)
             if terminal is not None:
@@ -395,12 +480,22 @@ class FrigateNotifier:
                 # эпизоды (сбой между решением и закрытием, ручные правки) —
                 # иначе добор get_event по id зацикливается на таком событие.
                 if event.id in open_episode_ids:
-                    await self._store.abandon_event_episodes(event.id, now, "event_ended")
+                    closed = await self._store.abandon_event_episodes(event.id, now, "event_ended")
                     logger.info(
                         "Событие %s уже покинуло отслеживание (%s) — открытые эпизоды"
                         " закрыты, pending-доставки отменены",
                         event.id,
                         terminal,
+                    )
+                    await self._dlog(
+                        "info",
+                        "Событие уже покинуло отслеживание: открытые эпизоды закрыты",
+                        {
+                            "event_id": event.id,
+                            "decision": terminal,
+                            "closed_episodes": closed,
+                            "end_reason": "event_ended",
+                        },
                     )
                 frontier = max(frontier, event.start_time)
                 continue
@@ -409,15 +504,45 @@ class FrigateNotifier:
                 await self._store.record_receipt(
                     event.id, event.camera, event.label, event.start_time, "false_positive"
                 )
+                await self._dlog(
+                    "info",
+                    "Терминальное решение по событию",
+                    {
+                        "event_id": event.id,
+                        "camera": event.camera,
+                        "label": event.label,
+                        "decision": "false_positive",
+                    },
+                )
             elif event.camera not in camera_set or event.label not in label_set:
                 await self._abandon_event_episodes(event.id, now, "event_ended")
                 await self._store.record_receipt(
                     event.id, event.camera, event.label, event.start_time, "unsupported"
                 )
+                await self._dlog(
+                    "info",
+                    "Терминальное решение по событию",
+                    {
+                        "event_id": event.id,
+                        "camera": event.camera,
+                        "label": event.label,
+                        "decision": "unsupported",
+                    },
+                )
             elif not event.in_progress and await self._completed_is_stale(event, now, max_age):
                 await self._abandon_event_episodes(event.id, now, "event_ended")
                 await self._store.record_receipt(
                     event.id, event.camera, event.label, event.start_time, "stale"
+                )
+                await self._dlog(
+                    "info",
+                    "Терминальное решение по событию",
+                    {
+                        "event_id": event.id,
+                        "camera": event.camera,
+                        "label": event.label,
+                        "decision": "stale",
+                    },
                 )
             elif not watch:
                 # watch_disabled делается терминальным только для событий без
@@ -427,9 +552,16 @@ class FrigateNotifier:
                     await self._store.record_receipt(
                         event.id, event.camera, event.label, event.start_time, "watch_disabled"
                     )
+                    watch_disabled_count += 1
             else:
                 await self._process_episodes(now, now_dt, event)
             frontier = max(frontier, event.start_time)
+        if watch_disabled_count:
+            await self._dlog(
+                "info",
+                "События пропущены при выключенном watch_home",
+                {"decision": "watch_disabled", "count": watch_disabled_count},
+            )
         if frontier > cursor:
             await self._store.advance_cursor(frontier)
 
@@ -482,6 +614,12 @@ class FrigateNotifier:
                     event_id,
                     type(exc).__name__,
                 )
+                await self._dlog(
+                    "warning",
+                    "Событие с открытым эпизодом недоступно в Frigate",
+                    {"event_id": event_id, "error_type": type(exc).__name__},
+                    dedup_key=f"open_episode_fetch:{event_id}",
+                )
                 continue
             if event is not None:
                 merged[event.id] = event
@@ -493,6 +631,16 @@ class FrigateNotifier:
                     "(event_ended, без видео; pending-доставки отменены)",
                     event_id,
                     closed,
+                )
+                await self._dlog(
+                    "info",
+                    "Событие исчезло из Frigate: эпизоды прекращены",
+                    {
+                        "event_id": event_id,
+                        "closed_episodes": closed,
+                        "decision": "not_found",
+                        "end_reason": "event_ended",
+                    },
                 )
         return open_episode_ids
 
@@ -514,6 +662,16 @@ class FrigateNotifier:
                 event_id,
                 closed,
                 reason,
+            )
+            await self._dlog(
+                "info",
+                "Эпизоды события прекращены",
+                {
+                    "event_id": event_id,
+                    "closed_episodes": closed,
+                    "end_reason": reason,
+                    "reason": "event_abandoned",
+                },
             )
 
     async def _process_episodes(self, now: float, now_dt: datetime, event: FrigateEvent) -> None:
@@ -665,6 +823,19 @@ class FrigateNotifier:
             event.id, index, event.camera, event.label, started, self._chat_ids, now_dt
         )
         logger.info("Эпизод %s начат (%s, %s)", episode.episode_id, episode.label, episode.camera)
+        await self._dlog(
+            "info",
+            "Эпизод уведомления начат",
+            {
+                "episode_id": episode.episode_id,
+                "episode_index": episode.episode_index,
+                "event_id": event.id,
+                "camera": episode.camera,
+                "label": episode.label,
+                "started_at": episode.started_at,
+                "recipients_count": len(self._chat_ids),
+            },
+        )
         return episode
 
     async def _split_open_episode(
@@ -709,6 +880,31 @@ class FrigateNotifier:
         logger.info(
             "Эпизод %s начат (%s, %s)", next_episode.episode_id, episode.label, episode.camera
         )
+        await self._dlog(
+            "info",
+            "Эпизод уведомления начат",
+            {
+                "episode_id": next_episode.episode_id,
+                "previous_episode_id": episode.episode_id,
+                "episode_index": next_episode.episode_index,
+                "event_id": event.id,
+                "camera": next_episode.camera,
+                "label": next_episode.label,
+                "started_at": next_episode.started_at,
+                "recipients_count": len(self._chat_ids),
+            },
+        )
+        await self._dlog(
+            "info",
+            "Эпизод уведомления разбит по границе",
+            {
+                "event_id": event.id,
+                "episode_id": next_episode.episode_id,
+                "previous_episode_id": episode.episode_id,
+                "episode_index": next_episode.episode_index,
+                "reason": "max_duration",
+            },
+        )
         return next_episode
 
     async def _finish_episode(
@@ -750,6 +946,22 @@ class FrigateNotifier:
             duration,
             " — видео запланировано" if video_at is not None else "",
         )
+        await self._dlog(
+            "info",
+            "Эпизод уведомления закрыт",
+            {
+                "episode_id": episode.episode_id,
+                "episode_index": episode.episode_index,
+                "event_id": episode.event_id,
+                "camera": episode.camera,
+                "label": episode.label,
+                "started_at": episode.started_at,
+                "ended_at": ended_at,
+                "duration_seconds": duration,
+                "end_reason": reason,
+                "video_planned": video_at is not None,
+            },
+        )
 
     async def _deliver(self, now: float) -> None:
         """Отправка due-медиа; watch_home проверяется до батча и внутри него."""
@@ -758,11 +970,18 @@ class FrigateNotifier:
             if not watch:
                 await self._disable_watch()
                 return
+            await self._stage_recovered("delivery_watch")
             now_dt = datetime.fromtimestamp(now, tz=UTC)
             deliveries = await self._store.due_deliveries(now_dt, limit=_DELIVERY_BATCH_LIMIT)
-        except (StateError, DatabaseError):
+        except StateError as exc:
             logger.warning("Доставки отложены: состояние или хранилище недоступны")
+            await self._stage_error("delivery_watch", type(exc).__name__)
             return
+        except DatabaseError as exc:
+            logger.warning("Доставки отложены: состояние или хранилище недоступны")
+            await self._stage_error("delivery_store", type(exc).__name__)
+            return
+        await self._stage_recovered("delivery_store")
         # Кэши источников на батч: снимок/кадр/клип (и их ошибки) запрашиваются
         # у Frigate один раз на всех получателей; клип — только последний ключ.
         batch = _DeliveryBatch()
@@ -772,9 +991,11 @@ class FrigateNotifier:
                 # каждые несколько доставок и отменяем оставшиеся.
                 try:
                     watch = (await self._states.get_state(WATCH_HOME)).value
-                except StateError:
+                except StateError as exc:
                     logger.warning("watch_home недоступен — оставшиеся доставки отложены")
+                    await self._stage_error("delivery_watch", type(exc).__name__)
                     return
+                await self._stage_recovered("delivery_watch")
                 if not watch:
                     await self._disable_watch()
                     logger.info("watch_home выключен во время батча — оставшиеся доставки отменены")
@@ -824,12 +1045,39 @@ class FrigateNotifier:
                 delivery.chat_id,
                 exc.error_code,
             )
+            await self._dlog(
+                "error",
+                "Доставка медиа не удалась",
+                {
+                    "episode_id": delivery.episode_id,
+                    "event_id": delivery.event_id,
+                    "kind": "photo",
+                    "recipient_index": self._recipient_index(delivery.chat_id),
+                    "recipients_count": len(self._chat_ids),
+                    "attempts": delivery.attempts + 1,
+                    "error_code": exc.error_code,
+                    "error_type": type(exc).__name__,
+                    "reason": "telegram_rejected",
+                },
+            )
         else:
             await self._store.mark_sent(
                 delivery.episode_id,
                 "photo",
                 delivery.chat_id,
                 datetime.fromtimestamp(self._clock(), tz=UTC),
+            )
+            await self._dlog(
+                "info",
+                "Доставка медиа отправлена",
+                {
+                    "episode_id": delivery.episode_id,
+                    "event_id": delivery.event_id,
+                    "kind": "photo",
+                    "recipient_index": self._recipient_index(delivery.chat_id),
+                    "recipients_count": len(self._chat_ids),
+                    "attempts": delivery.attempts + 1,
+                },
             )
 
     async def _episode_photo(self, delivery: MediaDelivery, batch: _DeliveryBatch) -> CameraFrame:
@@ -845,15 +1093,42 @@ class FrigateNotifier:
                     batch.snapshot_cache[
                         delivery.event_id
                     ] = await self._frigate.get_event_snapshot(delivery.event_id)
-                except FrigateError:
+                except FrigateError as exc:
                     logger.warning(
                         "Снимок события %s недоступен — берём свежий кадр камеры",
                         delivery.event_id,
                     )
                     batch.snapshot_cache[delivery.event_id] = None
+                    batch.snapshot_errors.add(delivery.event_id)
+                    await self._dlog(
+                        "info",
+                        "Доставка медиа: fallback на свежий кадр камеры",
+                        {
+                            "episode_id": delivery.episode_id,
+                            "event_id": delivery.event_id,
+                            "camera": delivery.camera,
+                            "kind": "photo",
+                            "reason": "snapshot_unavailable",
+                            "error_type": type(exc).__name__,
+                        },
+                        dedup_key=f"snapshot_fallback:{delivery.event_id}",
+                    )
             snapshot = batch.snapshot_cache[delivery.event_id]
             if snapshot is not None:
                 return snapshot
+            if delivery.event_id not in batch.snapshot_errors:
+                await self._dlog(
+                    "info",
+                    "Доставка медиа: fallback на свежий кадр камеры",
+                    {
+                        "episode_id": delivery.episode_id,
+                        "event_id": delivery.event_id,
+                        "camera": delivery.camera,
+                        "kind": "photo",
+                        "reason": "snapshot_missing",
+                    },
+                    dedup_key=f"snapshot_fallback:{delivery.event_id}",
+                )
         cached_error = batch.frame_errors.get(delivery.camera)
         if cached_error is not None:
             raise cached_error
@@ -876,6 +1151,19 @@ class FrigateNotifier:
             )
             logger.warning(
                 "Видео эпизода %s: эпизод без времени окончания — failed", delivery.episode_id
+            )
+            await self._dlog(
+                "error",
+                "Доставка медиа не удалась",
+                {
+                    "episode_id": delivery.episode_id,
+                    "event_id": delivery.event_id,
+                    "kind": "video",
+                    "recipient_index": self._recipient_index(delivery.chat_id),
+                    "recipients_count": len(self._chat_ids),
+                    "attempts": 1,
+                    "reason": "episode_not_closed",
+                },
             )
             return
         if delivery.episode_id not in batch.video_attempted:
@@ -947,12 +1235,39 @@ class FrigateNotifier:
                 delivery.chat_id,
                 exc.error_code,
             )
+            await self._dlog(
+                "error",
+                "Доставка медиа не удалась",
+                {
+                    "episode_id": delivery.episode_id,
+                    "event_id": delivery.event_id,
+                    "kind": "video",
+                    "recipient_index": self._recipient_index(delivery.chat_id),
+                    "recipients_count": len(self._chat_ids),
+                    "attempts": delivery.attempts + 1,
+                    "error_code": exc.error_code,
+                    "error_type": type(exc).__name__,
+                    "reason": "telegram_rejected",
+                },
+            )
         else:
             await self._store.mark_sent(
                 delivery.episode_id,
                 "video",
                 delivery.chat_id,
                 datetime.fromtimestamp(self._clock(), tz=UTC),
+            )
+            await self._dlog(
+                "info",
+                "Доставка медиа отправлена",
+                {
+                    "episode_id": delivery.episode_id,
+                    "event_id": delivery.event_id,
+                    "kind": "video",
+                    "recipient_index": self._recipient_index(delivery.chat_id),
+                    "recipients_count": len(self._chat_ids),
+                    "attempts": delivery.attempts + 1,
+                },
             )
 
     async def _schedule_media_retry(self, delivery: MediaDelivery, exc: FrigateError) -> None:
@@ -964,6 +1279,14 @@ class FrigateNotifier:
         now = self._clock()
         attempts = delivery.attempts + 1
         error = shorten_error(str(exc))
+        base_details: dict[str, object] = {
+            "episode_id": delivery.episode_id,
+            "event_id": delivery.event_id,
+            "kind": delivery.kind,
+            "recipient_index": self._recipient_index(delivery.chat_id),
+            "recipients_count": len(self._chat_ids),
+            "error_type": type(exc).__name__,
+        }
         if attempts >= self._settings.frigate_notify_max_attempts:
             await self._store.mark_failed(
                 delivery.episode_id, delivery.kind, delivery.chat_id, error, attempts
@@ -974,14 +1297,20 @@ class FrigateNotifier:
                 delivery.chat_id,
                 attempts,
             )
+            await self._dlog(
+                "error",
+                "Доставка медиа не удалась",
+                {**base_details, "attempts": attempts, "reason": "media_error"},
+            )
             return
         delay = backoff_seconds(attempts)
+        next_attempt_at = datetime.fromtimestamp(now + delay, tz=UTC)
         await self._store.mark_retry(
             delivery.episode_id,
             delivery.kind,
             delivery.chat_id,
             attempts,
-            datetime.fromtimestamp(now + delay, tz=UTC),
+            next_attempt_at,
             error,
         )
         logger.info(
@@ -991,24 +1320,43 @@ class FrigateNotifier:
             delay,
             attempts,
         )
+        await self._dlog(
+            "warning",
+            "Повтор доставки медиа",
+            {
+                **base_details,
+                "attempt": attempts,
+                "next_attempt_at": next_attempt_at.isoformat(),
+                "reason": "media_unavailable",
+            },
+        )
 
     async def _schedule_telegram_retry(self, delivery: MediaDelivery, exc: TelegramError) -> None:
         now = self._clock()  # актуальное время: батч может быть длинным
         attempts = delivery.attempts + 1
         error = shorten_error(str(exc))
         retry_after = exc.retry_after if isinstance(exc, TelegramUnavailableError) else None
+        base_details: dict[str, object] = {
+            "episode_id": delivery.episode_id,
+            "event_id": delivery.event_id,
+            "kind": delivery.kind,
+            "recipient_index": self._recipient_index(delivery.chat_id),
+            "recipients_count": len(self._chat_ids),
+            "error_type": type(exc).__name__,
+        }
         if retry_after is not None:
             # HTTP 429 с retry_after: попытки не расходуются (rate-limit — не
             # сбой доставки), пауза — сколько просит Telegram, но не меньше
             # обычного backoff и не больше часа; доставка не становится failed
             # из-за 429.
             delay = min(max(backoff_seconds(attempts), retry_after), _RETRY_AFTER_MAX_SECONDS)
+            next_attempt_at = datetime.fromtimestamp(now + delay, tz=UTC)
             await self._store.mark_retry(
                 delivery.episode_id,
                 delivery.kind,
                 delivery.chat_id,
                 delivery.attempts,
-                datetime.fromtimestamp(now + delay, tz=UTC),
+                next_attempt_at,
                 error,
             )
             logger.info(
@@ -1016,6 +1364,17 @@ class FrigateNotifier:
                 delivery.kind,
                 delivery.chat_id,
                 delay,
+            )
+            await self._dlog(
+                "warning",
+                "Повтор доставки медиа",
+                {
+                    **base_details,
+                    "attempt": delivery.attempts + 1,
+                    "retry_after": retry_after,
+                    "next_attempt_at": next_attempt_at.isoformat(),
+                    "reason": "rate_limit",
+                },
             )
             return
         if attempts >= self._settings.frigate_notify_max_attempts:
@@ -1029,14 +1388,20 @@ class FrigateNotifier:
                 delivery.chat_id,
                 attempts,
             )
+            await self._dlog(
+                "error",
+                "Доставка медиа не удалась",
+                {**base_details, "attempts": attempts, "reason": "telegram_unavailable"},
+            )
             return
         delay = backoff_seconds(attempts)
+        next_attempt_at = datetime.fromtimestamp(now + delay, tz=UTC)
         await self._store.mark_retry(
             delivery.episode_id,
             delivery.kind,
             delivery.chat_id,
             attempts,
-            datetime.fromtimestamp(now + delay, tz=UTC),
+            next_attempt_at,
             error,
         )
         logger.info(
@@ -1047,6 +1412,16 @@ class FrigateNotifier:
             delivery.chat_id,
             delay,
             attempts,
+        )
+        await self._dlog(
+            "warning",
+            "Повтор доставки медиа",
+            {
+                **base_details,
+                "attempt": attempts,
+                "next_attempt_at": next_attempt_at.isoformat(),
+                "reason": "telegram_unavailable",
+            },
         )
 
 
@@ -1076,20 +1451,26 @@ async def run() -> int:
         proxy_url=settings.telegram_proxy_url or None,
     )
     database = Database(settings)
+    debug_log = DebugLogger(PostgresDebugLogStore(database), "frigate-notifier")
     notifier = FrigateNotifier(
         settings=settings,
         frigate=frigate,
         telegram=api,
         store=PostgresNotificationStore(database),
         states=PostgresStateStore(database),
+        debug_log=debug_log,
     )
     try:
         try:
             me = await api.get_me()
-        except TelegramError:
+        except TelegramError as exc:
             logger.error(
                 "Telegram: не удалось проверить токен (getMe) — проверьте TELEGRAM_BOT_TOKEN "
                 "и TELEGRAM_PROXY_URL; контейнер будет перезапущен"
+            )
+            await debug_log.error(
+                "Не удалось проверить токен Telegram (getMe)",
+                {"stage": "telegram_get_me", "error_type": type(exc).__name__},
             )
             return 1
         username = me.get("username")
@@ -1097,6 +1478,7 @@ async def run() -> int:
             logger.info("Воркер уведомлений Frigate запущен (@%s)", username)
         else:
             logger.info("Воркер уведомлений Frigate запущен")
+        await debug_log.info("Воркер уведомлений Frigate запущен", {"status": "started"})
         await notifier.run_forever()
     except asyncio.CancelledError:
         # Отмена главной задачи (Ctrl+C: asyncio.run отменяет её при выходе) —
@@ -1104,6 +1486,7 @@ async def run() -> int:
         # завершает процесс сразу без этого обработчика — принятый компромисс:
         # состояние воркера живёт в PostgreSQL и переживает жёсткую остановку.
         logger.info("Воркер уведомлений Frigate останавливается")
+        await debug_log.info("Воркер уведомлений Frigate остановлен", {"status": "stopped"})
     finally:
         await api.aclose()
         await frigate.aclose()

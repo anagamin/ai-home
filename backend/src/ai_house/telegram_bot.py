@@ -12,6 +12,7 @@ import logging
 from ai_house.config import Settings, SettingsError
 from ai_house.conversations import ConversationStore
 from ai_house.db import Database
+from ai_house.debug_log import DebugLogger, PostgresDebugLogStore
 from ai_house.frigate import FrigateClient
 from ai_house.llm import DeepSeekProvider
 from ai_house.states import PostgresStateStore
@@ -43,6 +44,7 @@ async def run() -> int:
     # Состояния — в PostgreSQL; подключение ленивое: без POSTGRES_PASSWORD бот
     # просто получает честные ok=false от инструментов и fallback-ответы.
     database = Database(settings)
+    debug_log = DebugLogger(PostgresDebugLogStore(database), "telegram-bot")
     states = PostgresStateStore(database)
     api = TelegramAPI(
         settings.telegram_bot_token,
@@ -52,10 +54,14 @@ async def run() -> int:
     try:
         try:
             me = await api.get_me()
-        except TelegramError:
+        except TelegramError as exc:
             logger.error(
                 "Telegram: не удалось проверить токен (getMe) — проверьте TELEGRAM_BOT_TOKEN "
                 "и TELEGRAM_PROXY_URL; контейнер будет перезапущен"
+            )
+            await debug_log.error(
+                "Не удалось проверить токен Telegram (getMe)",
+                {"stage": "telegram_get_me", "error_type": type(exc).__name__},
             )
             return 1
         username = me.get("username")
@@ -63,12 +69,21 @@ async def run() -> int:
             logger.info("Telegram-бот запущен (@%s)", username)
         else:
             logger.info("Telegram-бот запущен")
+        await debug_log.info("Telegram-бот запущен", {"status": "started"})
 
         bot = TelegramBot(api, settings, frigate, ai, conversations, states)
-        await poll_forever(api, bot.handle_update, settings.telegram_poll_timeout_seconds)
+        try:
+            await poll_forever(api, bot.handle_update, settings.telegram_poll_timeout_seconds)
+        except Exception as exc:
+            await debug_log.error(
+                "Фатальная ошибка long polling Telegram-бота",
+                {"stage": "polling", "error_type": type(exc).__name__},
+            )
+            raise
     except asyncio.CancelledError:
         # Остановка (Ctrl+C/SIGTERM): asyncio.run отменяет задачу — аккуратно выходим.
         logger.info("Telegram-бот останавливается")
+        await debug_log.info("Telegram-бот остановлен", {"status": "stopped"})
     finally:
         await api.aclose()
         await frigate.aclose()

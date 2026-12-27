@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import io
+import json
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
@@ -13,7 +14,8 @@ from conftest import make_settings
 from PIL import Image, ImageDraw
 
 from ai_house.config import Settings
-from ai_house.db import DatabaseError
+from ai_house.db import DatabaseError, DatabaseUnavailableError
+from ai_house.debug_log import DebugLogger, InMemoryDebugLogStore
 from ai_house.frigate import (
     CameraFrame,
     FrigateEvent,
@@ -275,6 +277,7 @@ class Env:
         telegram: FakeTelegram | None = None,
         frigate: FakeScenarioFrigate | None = None,
         store: InMemoryScenarioStore | None = None,
+        debug_log: DebugLogger | None = None,
     ) -> None:
         self.clock = FakeClock()
         self.settings = settings or scenario_settings()
@@ -284,6 +287,10 @@ class Env:
         )
         self.telegram = telegram or FakeTelegram()
         self.ai = ai
+        self.debug_store = InMemoryDebugLogStore(clock=self.clock.dt)
+        self.debug_log = debug_log or DebugLogger(
+            self.debug_store, "vision-scenarios", clock=lambda: self.clock.now
+        )
         self.worker = VisionScenarioWorker(
             settings=self.settings,
             frigate=self.frigate,
@@ -291,7 +298,14 @@ class Env:
             store=self.store,
             ai=ai,
             clock=self.clock,
+            debug_log=self.debug_log,
         )
+
+    def debug_entries(self):
+        return list(reversed(asyncio.run(self.debug_store.list(limit=200))))
+
+    def debug_messages(self) -> list[str]:
+        return [entry.message for entry in self.debug_entries()]
 
     def run_cycle(self) -> None:
         async def cycle() -> None:
@@ -1692,3 +1706,331 @@ def test_worker_no_secrets_in_logs(caplog: pytest.LogCaptureFixture) -> None:
         env.clock.advance(1)
         env.run_cycle()
     assert secret_prompt not in caplog.text
+
+
+# --- Журнал отладки (debug_logs) ---
+
+
+def _debug_by_message(env: Env, message: str):
+    return [entry for entry in env.debug_entries() if entry.message == message]
+
+
+def test_worker_debug_logs_zone_missed_once_per_event_id() -> None:
+    env = Env(events=[scenario_event("evt-cat", label="cat", zones=("yard",))])
+    scenario = env.scenario(zone="cat_await", labels=("cat",))
+
+    env.run_cycle()
+    env.clock.advance(2)
+    env.run_cycle()
+    # даже если зона появилась позже, zone_missed для этого event_id уже не дублируется
+    env.frigate.active_events[0] = scenario_event(
+        "evt-cat", label="cat", zones=("yard", "cat_await")
+    )
+    env.frigate.events_by_id["evt-cat"] = env.frigate.active_events[0]
+    env.run_cycle()
+
+    missed = _debug_by_message(env, "Событие подходит по камере/метке, но нужной зоны нет")
+    assert len(missed) == 1
+    entry = missed[0]
+    assert entry.level == "info"
+    assert entry.source == "vision-scenarios"
+    assert entry.details["event_id"] == "evt-cat"
+    assert entry.details["camera"] == "living_room"
+    assert entry.details["label"] == "cat"
+    assert entry.details["zones"] == ["yard"]
+    assert entry.details["expected_zones"] == [
+        {"scenario_id": str(scenario.id), "zone": "cat_await"}
+    ]
+    # после появления зоны кандидат уже наблюдается
+    assert len(_debug_by_message(env, "Кандидат сценария наблюдается")) == 1
+
+
+def test_worker_debug_logs_full_chain_candidate_dwell_vision_terminal_delivery() -> None:
+    raw = '{"match": true, "confidence": 0.92, "reason": "кот виден"}'
+    ai = ScriptedAI([raw])
+    env = Env(events=[scenario_event()], ai=ai)
+    scenario = env.scenario(dwell_seconds=1.0, vision_prompt="Есть ли кот?")
+
+    env.run_cycle()
+    env.run_cycle()  # повторный цикл не дублирует candidate_observed
+    candidates = _debug_by_message(env, "Кандидат сценария наблюдается")
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert candidate.level == "info"
+    assert candidate.details["event_id"] == "evt-1"
+    assert candidate.details["scenario_id"] == str(scenario.id)
+    assert candidate.details["camera"] == "living_room"
+    assert candidate.details["zone"] == "indoor"
+    assert candidate.details["label"] == "person"
+    assert candidate.details["zones"] == ["indoor"]
+    assert candidate.details["dwell_seconds"] == 1.0
+    assert candidate.details["has_snapshot"] is True
+    assert candidate.details["box"] == list(BOX)
+
+    env.clock.advance(1)
+    env.run_cycle()
+    messages = env.debug_messages()
+    for expected in (
+        "Dwell сценария достигнут",
+        "Инцидент передан в vision-проверку",
+        "Запрос vision-проверки",
+        "Ответ vision-проверки",
+        "Инцидент сценария подтверждён",
+    ):
+        assert expected in messages, expected
+
+    requested = _debug_by_message(env, "Запрос vision-проверки")[0]
+    assert requested.level == "info"
+    assert requested.details["prompt"] == "Есть ли кот?"
+    assert requested.details["model"] == env.settings.llm_model
+    assert requested.details["min_confidence"] == env.settings.vision_scenarios_min_confidence
+    assert requested.details["box"] == list(BOX)
+    assert requested.details["snapshot_size"] == len(DEFAULT_SNAPSHOT)
+    assert requested.details["crop_size"] > 0
+    assert not any(
+        forbidden in requested.details for forbidden in ("image", "base64", "chat_id", "photo")
+    )
+
+    response = _debug_by_message(env, "Ответ vision-проверки")[0]
+    assert response.details["match"] is True
+    assert response.details["confidence"] == 0.92
+    assert response.details["reason"] == "кот виден"
+
+    confirmed = _debug_by_message(env, "Инцидент сценария подтверждён")[0]
+    assert confirmed.details["status"] == "confirmed"
+    assert confirmed.details["reason"] == "vision_match"
+    assert confirmed.details["recipients_count"] == 2
+
+    env.run_cycle()  # доставка фото
+    sent = _debug_by_message(env, "Доставка сценария отправлена")
+    assert len(sent) == 2
+    assert {entry.details["recipient_index"] for entry in sent} == {0, 1}
+    assert all(entry.level == "info" for entry in sent)
+    assert all(entry.details["recipients_count"] == 2 for entry in sent)
+    assert all(entry.details["attempts"] == 1 for entry in sent)
+
+    for entry in env.debug_entries():
+        assert "chat_id" not in entry.details
+        assert "111" not in json.dumps(entry.details, ensure_ascii=False)
+        assert "222" not in json.dumps(entry.details, ensure_ascii=False)
+
+
+def test_worker_debug_logs_vision_invalid_json_and_llm_error() -> None:
+    raw = "x" * 3000
+    env = Env(events=[scenario_event()], ai=ScriptedAI([raw]))
+    scenario = env.scenario(dwell_seconds=1.0, vision_prompt="Проверь")
+    env.run_cycle()
+    env.clock.advance(1)
+    env.run_cycle()
+    assert env.incident(scenario.id).status == "unknown"
+    invalid = _debug_by_message(env, "Невалидный ответ vision")
+    assert len(invalid) == 1
+    assert invalid[0].level == "warning"
+    assert invalid[0].details["error_type"] == "VisionResponseError"
+    assert len(str(invalid[0].details["raw_response"])) <= 2000
+    unknown = _debug_by_message(env, "Инцидент сценария завершён: unknown")
+    assert unknown[-1].details["reason"] == "invalid_response"
+
+    env2 = Env(events=[scenario_event()], ai=ScriptedAI([AIUnavailableError("нет LLM")]))
+    scenario2 = env2.scenario(dwell_seconds=1.0, vision_prompt="Проверь")
+    env2.run_cycle()
+    env2.clock.advance(1)
+    env2.run_cycle()
+    assert env2.incident(scenario2.id).status == "unknown"
+    llm_error = _debug_by_message(env2, "Ошибка vision-провайдера")
+    assert len(llm_error) == 1
+    assert llm_error[0].level == "warning"
+    assert llm_error[0].details["error_type"] == "AIUnavailableError"
+    assert "нет LLM" not in json.dumps(llm_error[0].details, ensure_ascii=False)
+    unknown2 = _debug_by_message(env2, "Инцидент сценария завершён: unknown")
+    assert unknown2[-1].details["reason"] == "llm_error"
+
+
+def test_worker_debug_logs_budget_allowlist_and_crop_errors() -> None:
+    # Бюджет: второй инцидент получает unknown/budget + warning
+    ai = ScriptedAI(['{"match": true, "confidence": 0.95, "reason": "ок"}'] * 2)
+    env = Env(
+        settings=scenario_settings(vision_scenarios_max_vision_calls_per_hour=1),
+        events=[scenario_event("evt-1"), scenario_event("evt-2")],
+        ai=ai,
+    )
+    env.frigate.snapshots["evt-2"] = DEFAULT_SNAPSHOT
+    scenario = env.scenario(dwell_seconds=1.0, vision_prompt="Проверь")
+    env.run_cycle()
+    env.clock.advance(1)
+    env.run_cycle()
+    statuses = {
+        env.incident(scenario.id, "evt-1").status,
+        env.incident(scenario.id, "evt-2").status,
+    }
+    assert statuses == {"confirmed", "unknown"}
+    budget = _debug_by_message(env, "Исчерпан почасовой бюджет vision-проверок")
+    assert budget
+    assert all(entry.level == "warning" for entry in budget)
+    assert budget[0].details["max_calls"] == 1
+    unknown = [e for e in env.debug_entries() if e.message == "Инцидент сценария завершён: unknown"]
+    assert any(entry.details["reason"] == "budget" for entry in unknown)
+
+    # Камера вне allowlist
+    env2 = Env(
+        settings=scenario_settings(cloud_vision_cameras=frozenset()),
+        events=[scenario_event()],
+        ai=ScriptedAI(['{"match": true, "confidence": 0.95, "reason": "ок"}']),
+    )
+    scenario2 = env2.scenario(dwell_seconds=1.0, vision_prompt="Проверь")
+    env2.run_cycle()
+    env2.clock.advance(1)
+    env2.run_cycle()
+    assert env2.incident(scenario2.id).status == "unknown"
+    denied = _debug_by_message(env2, "Камера вне CLOUD_VISION_CAMERAS")
+    assert len(denied) == 1
+    assert denied[0].level == "warning"
+    assert denied[0].details["camera"] == "living_room"
+    unknown2 = _debug_by_message(env2, "Инцидент сценария завершён: unknown")
+    assert unknown2[-1].details["reason"] == "allowlist"
+
+    # Ошибка кропа: повреждённый снимок
+    env3 = Env(
+        events=[scenario_event()],
+        snapshots={"evt-1": b"not-an-image"},
+        ai=ScriptedAI(['{"match": true, "confidence": 0.95, "reason": "ок"}']),
+    )
+    scenario3 = env3.scenario(dwell_seconds=1.0, vision_prompt="Проверь")
+    env3.run_cycle()
+    env3.clock.advance(1)
+    env3.run_cycle()
+    assert env3.incident(scenario3.id).status == "unknown"
+    crop = _debug_by_message(env3, "Ошибка подготовки кропа для vision")
+    assert len(crop) == 1
+    assert crop[0].level == "warning"
+    assert crop[0].details["error_type"] == "CropError"
+    unknown3 = _debug_by_message(env3, "Инцидент сценария завершён: unknown")
+    assert unknown3[-1].details["reason"] == "crop_error"
+
+
+def test_worker_debug_logs_frigate_poll_error_and_recovery() -> None:
+    env = Env(events=[scenario_event()])
+    scenario = env.scenario(dwell_seconds=10.0)
+    env.frigate.events_error = FrigateUnavailableError("Frigate недоступен")
+    env.run_cycle()
+    failed = _debug_by_message(env, "Ошибка опроса Frigate в сценариях")
+    assert len(failed) == 1
+    assert failed[0].level == "warning"
+    assert failed[0].details == {
+        "stage": "get_events",
+        "error_type": "FrigateUnavailableError",
+    }
+    assert "Frigate недоступен" not in json.dumps(failed[0].details, ensure_ascii=False)
+
+    env.frigate.events_error = None
+    env.run_cycle()
+    recovered = _debug_by_message(env, "Опрос Frigate в сценариях восстановлен")
+    assert len(recovered) == 1
+    assert recovered[0].level == "info"
+    incident = asyncio.run(env.store.get_incident_by_event(scenario.id, "evt-1"))
+    assert incident is not None and incident.status == "dwelling"
+
+
+def test_worker_debug_logs_db_errors_do_not_break_cycle() -> None:
+    failing_store = InMemoryScenarioStore(failure=DatabaseUnavailableError("секрет БД"))
+    env = Env(store=failing_store)
+    env.run_cycle()
+    entries = env.debug_entries()
+    assert [entry.message for entry in entries] == [
+        "Сбой хранилища сценариев",
+        "Сбой хранилища сценариев",
+    ]
+    assert all(entry.level == "warning" for entry in entries)
+    assert entries[0].details == {
+        "stage": "cleanup",
+        "error_type": "DatabaseUnavailableError",
+    }
+    assert entries[1].details == {
+        "stage": "list_scenarios",
+        "error_type": "DatabaseUnavailableError",
+    }
+    assert "секрет БД" not in json.dumps([entry.details for entry in entries], ensure_ascii=False)
+
+
+def test_worker_debug_logs_telegram_retry_rate_limit_and_failed() -> None:
+    telegram = FakeTelegram(
+        failures={CHAT_A: TelegramUnavailableError("HTTP 429", retry_after=120.0)}
+    )
+    env = Env(events=[scenario_event()], telegram=telegram)
+    confirm_notify(env)
+    retry = _debug_by_message(env, "Повтор доставки сценария")
+    assert len(retry) == 1
+    assert retry[0].level == "warning"
+    assert retry[0].details["reason"] == "rate_limit"
+    assert retry[0].details["recipient_index"] == 0
+    assert retry[0].details["recipients_count"] == 2
+    assert retry[0].details["retry_after"] == 120.0
+    assert retry[0].details["attempt"] == 1
+    assert "next_attempt_at" in retry[0].details
+    assert "chat_id" not in retry[0].details
+
+    # постоянная ошибка Telegram → error delivery_failed
+    telegram2 = FakeTelegram(failures={CHAT_A: TelegramAPIError("bad request", error_code=400)})
+    env2 = Env(events=[scenario_event()], telegram=telegram2)
+    confirm_notify(env2)
+    failed = _debug_by_message(env2, "Доставка сценария не удалась")
+    assert len(failed) == 1
+    assert failed[0].level == "error"
+    assert failed[0].details["reason"] == "telegram_rejected"
+    assert failed[0].details["error_code"] == 400
+    assert failed[0].details["recipient_index"] == 0
+    assert "chat_id" not in failed[0].details
+    sent = _debug_by_message(env2, "Доставка сценария отправлена")
+    assert len(sent) == 1
+    assert sent[0].details["recipient_index"] == 1
+
+
+def test_worker_debug_logs_fallbacks_expired_suppressed_cancelled() -> None:
+    # fallback на полный снимок (bbox отсутствует) и свежий кадр (снимка нет)
+    env = Env(events=[scenario_event(box=None)])
+    confirm_notify(env)
+    fallback = _debug_by_message(env, "Доставка сценария: полный снимок события")
+    assert fallback and fallback[0].details["reason"] == "no_box"
+
+    env_no_snapshot = Env(events=[scenario_event()], snapshots={})
+    confirm_notify(env_no_snapshot)
+    fresh = _debug_by_message(env_no_snapshot, "Доставка сценария: свежий кадр камеры")
+    assert fresh and fresh[0].details["reason"] == "snapshot_missing"
+
+    # cooldown suppressed
+    env_sup = Env(events=[scenario_event("evt-1")])
+    env_sup.scenario(dwell_seconds=1.0, cooldown_seconds=100.0)
+    env_sup.run_cycle()
+    env_sup.clock.advance(1)
+    env_sup.run_cycle()
+    env_sup.frigate.active_events.append(scenario_event("evt-2", start_time=env_sup.clock.now))
+    env_sup.frigate.events_by_id["evt-2"] = env_sup.frigate.active_events[-1]
+    env_sup.run_cycle()
+    env_sup.clock.advance(1)
+    env_sup.run_cycle()
+    suppressed = _debug_by_message(env_sup, "Кандидат сценария подавлен кулдауном")
+    assert suppressed and suppressed[-1].details["reason"] == "cooldown"
+
+    # cancelled при изменении версии сценария
+    env_cancel = Env(events=[scenario_event()])
+    scenario_cancel = env_cancel.scenario(dwell_seconds=10.0)
+    env_cancel.run_cycle()
+    env_cancel.clock.advance(1)
+    asyncio.run(
+        env_cancel.store.update_scenario(scenario_cancel.id, draft(name="v2", dwell_seconds=10.0))
+    )
+    env_cancel.run_cycle()
+    cancelled = _debug_by_message(env_cancel, "Кандидат сценария отменён")
+    assert cancelled and cancelled[0].details["reason"] == "scenario_version_changed"
+
+    # expired 404
+    env_exp = Env(events=[scenario_event()])
+    env_exp.scenario(dwell_seconds=10.0)
+    env_exp.run_cycle()
+    env_exp.frigate.active_events.clear()
+    env_exp.frigate.events_by_id.clear()
+    env_exp.clock.advance(1)
+    env_exp.run_cycle()
+    expired = _debug_by_message(env_exp, "Кандидат сценария истёк")
+    assert expired and expired[0].details["reason"] == "event_not_found"
+    assert expired[0].details["event_id"] == "evt-1"

@@ -91,6 +91,9 @@ _DEFAULT_VISION_SCENARIOS_DWELL_GAP_SECONDS = 10.0
 _MIN_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS = 0.0
 _MAX_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS = 3600.0
 _DEFAULT_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS = 300.0
+_MIN_DEBUG_LOG_RETENTION_DAYS = 1
+_MAX_DEBUG_LOG_RETENTION_DAYS = 365
+_DEFAULT_DEBUG_LOG_RETENTION_DAYS = 30
 
 
 class SettingsError(ValueError):
@@ -168,6 +171,7 @@ class Settings:
     vision_scenarios_max_attempts: int = _DEFAULT_VISION_SCENARIOS_MAX_ATTEMPTS
     vision_scenarios_dwell_gap_seconds: float = _DEFAULT_VISION_SCENARIOS_DWELL_GAP_SECONDS
     vision_scenarios_snapshot_wait_seconds: float = _DEFAULT_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS
+    debug_log_retention_days: int = _DEFAULT_DEBUG_LOG_RETENTION_DAYS
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -406,6 +410,13 @@ class Settings:
             _MIN_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS,
             _MAX_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS,
         )
+        debug_log_retention_days = _parse_int_range(
+            source.get("DEBUG_LOG_RETENTION_DAYS", ""),
+            _DEFAULT_DEBUG_LOG_RETENTION_DAYS,
+            "DEBUG_LOG_RETENTION_DAYS",
+            _MIN_DEBUG_LOG_RETENTION_DAYS,
+            _MAX_DEBUG_LOG_RETENTION_DAYS,
+        )
 
         return cls(
             webchat_password=password,
@@ -453,6 +464,7 @@ class Settings:
             vision_scenarios_max_attempts=vision_scenarios_max_attempts,
             vision_scenarios_dwell_gap_seconds=vision_scenarios_dwell_gap,
             vision_scenarios_snapshot_wait_seconds=vision_scenarios_snapshot_wait,
+            debug_log_retention_days=debug_log_retention_days,
         )
 
 

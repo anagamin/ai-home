@@ -200,9 +200,9 @@
   #send-button:hover { background: var(--accent-dark); }
   #send-button:disabled { opacity: 0.6; cursor: default; }
 
-  /* Страницы состояний, камер и сценариев */
-  #states-page, #cameras-page, #scenarios-page { overflow-y: auto; padding: 14px 2px; }
-  #states-page h2, #cameras-page h2, #scenarios-page h2 { margin: 0 0 12px; font-size: 17px; }
+  /* Страницы состояний, камер, сценариев и отладки */
+  #states-page, #cameras-page, #scenarios-page, #debug-page { overflow-y: auto; padding: 14px 2px; }
+  #states-page h2, #cameras-page h2, #scenarios-page h2, #debug-page h2 { margin: 0 0 12px; font-size: 17px; }
   #states-list { display: flex; flex-direction: column; gap: 10px; }
   .state-status {
     display: flex;
@@ -415,6 +415,76 @@
     overflow-wrap: break-word;
   }
   .form-actions { display: flex; gap: 8px; }
+
+  /* Страница отладки */
+  .debug-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .debug-header h2 { margin: 0; }
+  .debug-filters { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
+  .debug-filters .form-field { flex: 1; min-width: 140px; }
+  .debug-notice {
+    margin-bottom: 8px;
+    font-size: 13px;
+    color: var(--error);
+    overflow-wrap: break-word;
+  }
+  .debug-notice:empty { display: none; }
+  #debug-list { display: flex; flex-direction: column; gap: 10px; }
+  .debug-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+  }
+  .debug-card.level-info { border-left-color: var(--accent); }
+  .debug-card.level-warning { border-left-color: var(--system); }
+  .debug-card.level-error { border-left-color: var(--error); }
+  .debug-card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .debug-level {
+    padding: 1px 8px;
+    border-radius: 999px;
+    border: 1px solid currentColor;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .debug-level.info { color: var(--accent); }
+  .debug-level.warning { color: var(--system); }
+  .debug-level.error { color: var(--error); }
+  .debug-message { font-size: 14px; line-height: 1.4; overflow-wrap: break-word; }
+  .debug-details summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+  .debug-details pre {
+    margin: 8px 0 0;
+    padding: 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 12px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    max-height: 320px;
+    overflow-y: auto;
+  }
+  .debug-more { display: flex; justify-content: center; padding: 12px 0 4px; }
 </style>
 </head>
 <body>
@@ -439,6 +509,7 @@
     <button type="button" class="nav-button" data-page="states">Состояния</button>
     <button type="button" class="nav-button" data-page="cameras">Камеры</button>
     <button type="button" class="nav-button" data-page="scenarios">Сценарии</button>
+    <button type="button" class="nav-button" data-page="debug">Отладка</button>
   </nav>
 
   <section id="chat-page" class="page">
@@ -524,6 +595,37 @@
     <div id="scenarios-message" aria-live="polite"></div>
     <div id="scenarios-list"></div>
   </section>
+
+  <section id="debug-page" class="page hidden" aria-label="Отладка">
+    <div class="debug-header">
+      <h2>Отладка</h2>
+      <button type="button" id="debug-refresh-button" class="retry-button">Обновить</button>
+    </div>
+    <div class="debug-filters">
+      <label class="form-field" for="debug-level-filter">Уровень
+        <select id="debug-level-filter">
+          <option value="">Все</option>
+          <option value="info">info</option>
+          <option value="warning">warning</option>
+          <option value="error">error</option>
+        </select>
+      </label>
+      <label class="form-field" for="debug-source-filter">Источник
+        <select id="debug-source-filter">
+          <option value="">Все</option>
+          <option value="webchat">webchat</option>
+          <option value="vision-scenarios">vision-scenarios</option>
+          <option value="frigate-notifier">frigate-notifier</option>
+          <option value="telegram-bot">telegram-bot</option>
+        </select>
+      </label>
+    </div>
+    <div id="debug-notice" class="debug-notice" aria-live="polite"></div>
+    <div id="debug-list"></div>
+    <div class="debug-more">
+      <button type="button" id="debug-load-more" class="retry-button hidden">Ранее</button>
+    </div>
+  </section>
 </div>
 
 <script>
@@ -572,6 +674,14 @@
   var scenarioSaveButton = document.getElementById("scenario-save-button");
   var scenarioCancelButton = document.getElementById("scenario-cancel-button");
 
+  var debugPage = document.getElementById("debug-page");
+  var debugList = document.getElementById("debug-list");
+  var debugNotice = document.getElementById("debug-notice");
+  var debugRefreshButton = document.getElementById("debug-refresh-button");
+  var debugLevelFilter = document.getElementById("debug-level-filter");
+  var debugSourceFilter = document.getElementById("debug-source-filter");
+  var debugLoadMoreButton = document.getElementById("debug-load-more");
+
   // Идентификатор диалога: один на браузер, в localStorage
   // (crypto.randomUUID недоступен по HTTP; при запрете localStorage — в переменной).
   function generateConversationId() {
@@ -599,6 +709,11 @@
     stopScenarios();
     clearScenariosList();
     scenariosMessage.textContent = "";
+    stopDebug();
+    clearDebugList();
+    debugNotice.textContent = "";
+    debugNextBeforeId = null;
+    updateDebugControls();
     loginError.textContent = "";
     passwordInput.value = "";
     appView.classList.add("hidden");
@@ -622,7 +737,8 @@
     chat: chatPage,
     states: statesPage,
     cameras: camerasPage,
-    scenarios: scenariosPage
+    scenarios: scenariosPage,
+    debug: debugPage
   };
 
   function showPage(name) {
@@ -651,6 +767,12 @@
       loadScenarios();
     } else {
       stopScenarios();
+    }
+    if (name === "debug") {
+      // Журнал отладки читается заново при каждом открытии вкладки.
+      loadDebugFirstPage(false);
+    } else {
+      stopDebug();
     }
   }
 
@@ -1843,6 +1965,359 @@
   });
   scenarioForm.addEventListener("submit", submitScenarioForm);
 
+  /* Страница «Отладка» */
+
+  var DEBUG_AUTO_REFRESH_MS = 10000;
+  var debugGeneration = 0;
+  var debugLoadToken = 0;
+  var debugInFlight = false;
+  var debugAutoTimer = null;
+  var debugPendingRefresh = false;
+  var debugNextBeforeId = null;
+  var debugTimezone = "";
+  var debugExpanded = {};
+
+  function isDebugPageActive() {
+    return !appView.classList.contains("hidden")
+      && !debugPage.classList.contains("hidden");
+  }
+
+  function canDebugAutoRefresh() {
+    return isDebugPageActive() && !document.hidden;
+  }
+
+  function clearDebugList() {
+    while (debugList.firstChild) {
+      debugList.removeChild(debugList.firstChild);
+    }
+  }
+
+  function clearDebugAutoTimer() {
+    if (debugAutoTimer !== null) {
+      window.clearTimeout(debugAutoTimer);
+      debugAutoTimer = null;
+    }
+  }
+
+  function updateDebugControls() {
+    debugLoadMoreButton.classList.toggle("hidden", debugNextBeforeId === null);
+    debugLoadMoreButton.disabled = debugInFlight;
+    debugRefreshButton.disabled = debugInFlight;
+  }
+
+  function scheduleDebugAutoRefresh() {
+    clearDebugAutoTimer();
+    if (!canDebugAutoRefresh()) { return; }
+    debugAutoTimer = window.setTimeout(function () {
+      debugAutoTimer = null;
+      loadDebugFirstPage(true);
+    }, DEBUG_AUTO_REFRESH_MS);
+  }
+
+  function stopDebug() {
+    debugGeneration += 1;
+    debugLoadToken += 1;
+    debugPendingRefresh = false;
+    debugInFlight = false;
+    clearDebugAutoTimer();
+    updateDebugControls();
+  }
+
+  function renderDebugLoading() {
+    clearDebugList();
+    var box = document.createElement("div");
+    box.className = "state-status";
+    var hint = document.createElement("div");
+    hint.className = "loading-hint";
+    hint.textContent = "Загрузка…";
+    box.appendChild(hint);
+    debugList.appendChild(box);
+  }
+
+  function renderDebugError(message) {
+    clearDebugList();
+    var box = document.createElement("div");
+    box.className = "state-status";
+    var text = document.createElement("div");
+    text.className = "error-text";
+    text.textContent = message;
+    var retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "retry-button";
+    retry.textContent = "Повторить";
+    retry.addEventListener("click", function () {
+      loadDebugFirstPage(false);
+    });
+    box.appendChild(text);
+    box.appendChild(retry);
+    debugList.appendChild(box);
+  }
+
+  function renderDebugEmpty() {
+    clearDebugList();
+    var box = document.createElement("div");
+    box.className = "state-status";
+    box.textContent = "Записей нет";
+    debugList.appendChild(box);
+  }
+
+  function formatDebugTime(iso) {
+    if (!iso) { return ""; }
+    var date = new Date(iso);
+    if (isNaN(date.getTime())) { return ""; }
+    try {
+      var options = {
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit"
+      };
+      if (debugTimezone) { options.timeZone = debugTimezone; }
+      return new Intl.DateTimeFormat("ru-RU", options).format(date);
+    } catch (e) {
+      return date.toLocaleString("ru-RU");
+    }
+  }
+
+  function buildDebugCard(entry) {
+    var idKey = String(entry.id);
+    var level = entry.level === "warning" || entry.level === "error"
+      ? entry.level
+      : "info";
+    var card = document.createElement("div");
+    card.className = "debug-card level-" + level;
+
+    var head = document.createElement("div");
+    head.className = "debug-card-head";
+
+    var levelEl = document.createElement("span");
+    levelEl.className = "debug-level " + level;
+    levelEl.textContent = typeof entry.level === "string" ? entry.level : level;
+    head.appendChild(levelEl);
+
+    var sourceEl = document.createElement("span");
+    sourceEl.className = "debug-source";
+    sourceEl.textContent = typeof entry.source === "string" ? entry.source : "";
+    head.appendChild(sourceEl);
+
+    var timeEl = document.createElement("span");
+    timeEl.className = "debug-time";
+    timeEl.textContent = formatDebugTime(entry.created_at);
+    head.appendChild(timeEl);
+    card.appendChild(head);
+
+    var message = document.createElement("div");
+    message.className = "debug-message";
+    message.textContent = typeof entry.message === "string" ? entry.message : "";
+    card.appendChild(message);
+
+    var details = document.createElement("details");
+    details.className = "debug-details";
+    details.open = debugExpanded[idKey] === true;
+    details.addEventListener("toggle", function () {
+      if (details.open) {
+        debugExpanded[idKey] = true;
+      } else {
+        delete debugExpanded[idKey];
+      }
+    });
+    var summary = document.createElement("summary");
+    summary.textContent = "Детали";
+    details.appendChild(summary);
+    var pre = document.createElement("pre");
+    var payload = entry.details && typeof entry.details === "object"
+      ? entry.details
+      : {};
+    try {
+      pre.textContent = JSON.stringify(payload, null, 2);
+    } catch (e) {
+      pre.textContent = "{}";
+    }
+    details.appendChild(pre);
+    card.appendChild(details);
+    return card;
+  }
+
+  function renderDebugEntries(entries) {
+    clearDebugList();
+    if (!entries.length) {
+      renderDebugEmpty();
+      return;
+    }
+    entries.forEach(function (entry) {
+      if (!entry || entry.id === null || entry.id === undefined) { return; }
+      debugList.appendChild(buildDebugCard(entry));
+    });
+    if (!debugList.childElementCount) {
+      renderDebugEmpty();
+    }
+  }
+
+  function appendDebugEntries(entries) {
+    var added = 0;
+    entries.forEach(function (entry) {
+      if (!entry || entry.id === null || entry.id === undefined) { return; }
+      debugList.appendChild(buildDebugCard(entry));
+      added += 1;
+    });
+    return added;
+  }
+
+  function debugQueryString(includeBeforeId) {
+    var parts = ["limit=100"];
+    var level = debugLevelFilter.value;
+    var source = debugSourceFilter.value;
+    if (level) { parts.push("level=" + encodeURIComponent(level)); }
+    if (source) { parts.push("source=" + encodeURIComponent(source)); }
+    if (includeBeforeId && debugNextBeforeId !== null) {
+      parts.push("before_id=" + encodeURIComponent(String(debugNextBeforeId)));
+    }
+    return parts.join("&");
+  }
+
+  function applyDebugResponseMeta(data) {
+    debugTimezone = typeof data.house_timezone === "string" ? data.house_timezone : "";
+    debugNextBeforeId = typeof data.next_before_id === "number"
+      ? data.next_before_id
+      : null;
+  }
+
+  function finishDebugRequest() {
+    debugInFlight = false;
+    updateDebugControls();
+    if (debugPendingRefresh && canDebugAutoRefresh()) {
+      debugPendingRefresh = false;
+      loadDebugFirstPage(true);
+      return;
+    }
+    debugPendingRefresh = false;
+    scheduleDebugAutoRefresh();
+  }
+
+  function debugFirstPageFailed(isAuto, message) {
+    if (isAuto) {
+      // Неблокирующая ошибка автообновления: список остаётся на экране.
+      debugNotice.textContent = "Не удалось обновить журнал: " + message;
+      finishDebugRequest();
+      return;
+    }
+    debugInFlight = false;
+    updateDebugControls();
+    renderDebugError(message);
+    scheduleDebugAutoRefresh();
+  }
+
+  function loadDebugFirstPage(isAuto) {
+    if (isAuto && (!canDebugAutoRefresh() || debugInFlight)) { return; }
+    var gen = debugGeneration;
+    var token = ++debugLoadToken;
+    debugInFlight = true;
+    updateDebugControls();
+    if (!isAuto) {
+      debugNotice.textContent = "";
+      renderDebugLoading();
+    }
+    fetch("/api/debug/logs?" + debugQueryString(false), { credentials: "same-origin" })
+      .then(function (response) {
+        if (token !== debugLoadToken || gen !== debugGeneration) { return null; }
+        if (response.status === 401) {
+          showLogin();
+          return null;
+        }
+        if (!response.ok) {
+          return response.json().catch(function () { return null; }).then(function (data) {
+            if (token !== debugLoadToken || gen !== debugGeneration) { return; }
+            debugFirstPageFailed(
+              isAuto,
+              formatApiError(data, "Не удалось загрузить журнал отладки")
+            );
+          });
+        }
+        return response.json().catch(function () { return null; }).then(function (data) {
+          if (token !== debugLoadToken || gen !== debugGeneration) { return; }
+          if (!data || !Array.isArray(data.entries)) {
+            debugFirstPageFailed(isAuto, "Некорректный ответ сервера");
+            return;
+          }
+          applyDebugResponseMeta(data);
+          debugNotice.textContent = "";
+          renderDebugEntries(data.entries);
+          finishDebugRequest();
+        });
+      })
+      .catch(function () {
+        if (token !== debugLoadToken || gen !== debugGeneration) { return; }
+        debugFirstPageFailed(isAuto, "Не удалось связаться с сервером");
+      });
+  }
+
+  function loadDebugMore() {
+    if (debugInFlight || debugNextBeforeId === null) { return; }
+    var gen = debugGeneration;
+    var token = ++debugLoadToken;
+    debugInFlight = true;
+    updateDebugControls();
+    fetch("/api/debug/logs?" + debugQueryString(true), { credentials: "same-origin" })
+      .then(function (response) {
+        if (token !== debugLoadToken || gen !== debugGeneration) { return null; }
+        if (response.status === 401) {
+          showLogin();
+          return null;
+        }
+        if (!response.ok) {
+          return response.json().catch(function () { return null; }).then(function (data) {
+            if (token !== debugLoadToken || gen !== debugGeneration) { return; }
+            debugNotice.textContent = "Не удалось загрузить журнал: "
+              + formatApiError(data, "ошибка сервера");
+            finishDebugRequest();
+          });
+        }
+        return response.json().catch(function () { return null; }).then(function (data) {
+          if (token !== debugLoadToken || gen !== debugGeneration) { return; }
+          if (!data || !Array.isArray(data.entries)) {
+            debugNotice.textContent = "Не удалось загрузить журнал: некорректный ответ сервера";
+            finishDebugRequest();
+            return;
+          }
+          applyDebugResponseMeta(data);
+          appendDebugEntries(data.entries);
+          finishDebugRequest();
+        });
+      })
+      .catch(function () {
+        if (token !== debugLoadToken || gen !== debugGeneration) { return; }
+        debugNotice.textContent = "Не удалось загрузить журнал: нет связи с сервером";
+        finishDebugRequest();
+      });
+  }
+
+  debugRefreshButton.addEventListener("click", function () {
+    if (!isDebugPageActive()) { return; }
+    loadDebugFirstPage(false);
+  });
+  debugLoadMoreButton.addEventListener("click", loadDebugMore);
+  debugLevelFilter.addEventListener("change", function () {
+    if (isDebugPageActive()) { loadDebugFirstPage(false); }
+  });
+  debugSourceFilter.addEventListener("change", function () {
+    if (isDebugPageActive()) { loadDebugFirstPage(false); }
+  });
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      clearDebugAutoTimer();
+      return;
+    }
+    if (!isDebugPageActive()) { return; }
+    clearDebugAutoTimer();
+    if (debugInFlight) {
+      debugPendingRefresh = true;
+      return;
+    }
+    loadDebugFirstPage(true);
+  });
+
   loginForm.addEventListener("submit", function (event) {
     event.preventDefault();
     loginError.textContent = "";
@@ -1879,6 +2354,11 @@
         stopScenarios();
         clearScenariosList();
         scenariosMessage.textContent = "";
+        stopDebug();
+        clearDebugList();
+        debugNotice.textContent = "";
+        debugNextBeforeId = null;
+        updateDebugControls();
         showLogin();
       })
       .catch(function () {

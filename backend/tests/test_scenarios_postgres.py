@@ -57,6 +57,7 @@ async def _drop_tables(database: Database) -> None:
         await connection.execute("DROP TABLE IF EXISTS frigate_notification_deliveries")
         await connection.execute("DROP TABLE IF EXISTS frigate_notification_cursor")
         await connection.execute("DROP TABLE IF EXISTS frigate_event_receipts")
+        await connection.execute("DROP TABLE IF EXISTS debug_logs")
         await connection.execute("DROP TABLE IF EXISTS schema_migrations")
         await connection.execute("DROP TABLE IF EXISTS app_states")
 

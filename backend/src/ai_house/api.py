@@ -11,10 +11,10 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
@@ -22,6 +22,14 @@ from ai_house.brain import answer_with_ai
 from ai_house.config import Settings
 from ai_house.conversations import ConversationStore
 from ai_house.db import Database, DatabaseError
+from ai_house.debug_log import (
+    DEBUG_LOG_SOURCE_PATTERN,
+    DebugLogEntry,
+    DebugLogger,
+    DebugLogLevel,
+    DebugLogStore,
+    PostgresDebugLogStore,
+)
 from ai_house.frigate import (
     CameraGateway,
     CameraInfo,
@@ -67,6 +75,11 @@ _SCENARIO_TARGET_DETAIL = "Камера, зона или метки не най�
 _SCENARIO_NAME_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 _SCENARIO_NAME_RE = re.compile(_SCENARIO_NAME_PATTERN)
 _ACTION_UNSUPPORTED_MESSAGE = "Пока поддерживается только notify"
+_DEBUG_LOG_UNAVAILABLE_DETAIL = "Журнал отладки недоступен"
+_DEBUG_LOG_CLEANUP_INTERVAL_SECONDS = 3600.0
+_DEBUG_LOG_CLEANUP_TIMEOUT_SECONDS = 10.0
+_DEBUG_LOG_DEFAULT_LIMIT = 100
+_DEBUG_LOG_MAX_LIMIT = 200
 
 
 class LoginRequest(BaseModel):
@@ -250,6 +263,58 @@ class ScenarioOptionsResponse(BaseModel):
     house_timezone: str
 
 
+class DebugLogItem(BaseModel):
+    """Запись журнала отладки для вкладки «Отладка»."""
+
+    id: int
+    created_at: str
+    level: DebugLogLevel
+    source: str
+    message: str
+    details: dict[str, object]
+
+
+class DebugLogsResponse(BaseModel):
+    entries: list[DebugLogItem]
+    next_before_id: int | None
+    house_timezone: str
+
+
+def _debug_log_item(entry: DebugLogEntry) -> DebugLogItem:
+    return DebugLogItem(
+        id=entry.id,
+        created_at=entry.created_at.isoformat(),
+        level=entry.level,
+        source=entry.source,
+        message=entry.message,
+        details=entry.details,
+    )
+
+
+async def _debug_log_cleanup_loop(store: DebugLogStore, retention_days: int) -> None:
+    """Фоновая очистка журнала при старте и раз в час; ошибки только в stdout."""
+    while True:
+        try:
+            removed = await asyncio.wait_for(
+                store.cleanup(retention_days),
+                timeout=_DEBUG_LOG_CLEANUP_TIMEOUT_SECONDS,
+            )
+            if removed:
+                logger.info(
+                    "Журнал отладки: удалено записей старше %s дней: %s",
+                    retention_days,
+                    removed,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # очистка не должна ломать API
+            print(
+                f"[debug_log] очистка журнала отладки не удалась ({type(exc).__name__})",
+                flush=True,
+            )
+        await asyncio.sleep(_DEBUG_LOG_CLEANUP_INTERVAL_SECONDS)
+
+
 def _iso_or_none(value: datetime | None) -> str | None:
     return None if value is None else value.isoformat()
 
@@ -325,14 +390,16 @@ def create_app(
     conversations: ConversationStore | None = None,
     states: StateStore | None = None,
     scenarios: ScenarioStore | None = None,
+    debug_logs: DebugLogStore | None = None,
 ) -> FastAPI:
     """Создаёт приложение веб-чата.
 
-    settings, frigate, ai, conversations, states и scenarios можно подставить явно
-    (тесты). По умолчанию: настройки из окружения; FrigateClient и — при непустом
-    LLM_API_KEY — DeepSeekProvider (оба закрываются в lifespan); история — новый
-    ConversationStore в памяти; состояния и сценарии — Postgres-хранилища с ленивым
-    подключением (пул по первому обращению, закрывается в lifespan).
+    settings, frigate, ai, conversations, states, scenarios и debug_logs можно
+    подставить явно (тесты). По умолчанию: настройки из окружения; FrigateClient
+    и — при непустом LLM_API_KEY — DeepSeekProvider (оба закрываются в lifespan);
+    история — новый ConversationStore в памяти; состояния, сценарии и журнал
+    отладки — Postgres-хранилища с ленивым подключением (пул по первому
+    обращению, закрывается в lifespan).
     """
     app_settings = settings if settings is not None else Settings.from_env()
     own_frigate: FrigateClient | None = None
@@ -358,7 +425,7 @@ def create_app(
     store = ConversationStore() if conversations is None else conversations
 
     own_database: Database | None = None
-    if states is None or scenarios is None:
+    if states is None or scenarios is None or debug_logs is None:
         own_database = Database(app_settings)
     state_store: StateStore
     if states is None:
@@ -374,16 +441,52 @@ def create_app(
         scenario_store = PostgresScenarioStore(own_database)
     else:
         scenario_store = scenarios
+    debug_log_store: DebugLogStore
+    if debug_logs is None:
+        if own_database is None:  # pragma: no cover - защита инварианта
+            raise RuntimeError("хранилище журнала отладки недоступно")
+        debug_log_store = PostgresDebugLogStore(own_database)
+    else:
+        debug_log_store = debug_logs
+    debug_logger = DebugLogger(debug_log_store, "webchat")
+    camera_online_state: dict[str, bool] = {}
+
+    async def observe_camera_state(
+        camera_id: str, online: bool, *, log_initial_offline: bool = False
+    ) -> None:
+        previous = camera_online_state.get(camera_id)
+        camera_online_state[camera_id] = online
+        if previous is not None and previous is online:
+            return
+        if previous is None and (online or not log_initial_offline):
+            return
+        if online:
+            await debug_logger.info("camera_online", details={"camera": camera_id})
+        else:
+            await debug_logger.warning("camera_offline", details={"camera": camera_id})
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        yield
-        if own_frigate is not None:
-            await own_frigate.aclose()
-        if own_ai is not None:
-            await own_ai.aclose()
-        if own_database is not None:
-            await own_database.close()
+        cleanup_task: asyncio.Task[None] | None = None
+        if debug_log_store is not None:
+            cleanup_task = asyncio.create_task(
+                _debug_log_cleanup_loop(debug_log_store, app_settings.debug_log_retention_days)
+            )
+        try:
+            yield
+        finally:
+            if cleanup_task is not None:
+                cleanup_task.cancel()
+                try:
+                    await cleanup_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            if own_frigate is not None:
+                await own_frigate.aclose()
+            if own_ai is not None:
+                await own_ai.aclose()
+            if own_database is not None:
+                await own_database.close()
 
     app = FastAPI(title="AI House Web Chat", lifespan=lifespan)
 
@@ -468,6 +571,11 @@ def create_app(
             raise HTTPException(status_code=404, detail=_UNKNOWN_STATE_DETAIL) from None
         except StateError:
             raise HTTPException(status_code=503, detail=_STORE_UNAVAILABLE_DETAIL) from None
+        if key == "watch_home":
+            await debug_logger.info(
+                "watch_home_changed",
+                details={"key": key, "watch_home": state.value},
+            )
         return StateResponse(state=_state_item(state))
 
     @app.get("/api/cameras")
@@ -476,10 +584,22 @@ def create_app(
             cameras = await camera_gateway.list_cameras()
         except FrigateUnavailableError:
             logger.warning("Список камер недоступен: Frigate не отвечает")
+            await debug_logger.warning(
+                "frigate_error",
+                details={"endpoint": "/api/cameras", "error_type": "FrigateUnavailableError"},
+                dedup_key="frigate:/api/cameras:unavailable",
+            )
             raise HTTPException(status_code=503, detail=_FRIGATE_UNAVAILABLE_DETAIL) from None
         except FrigateResponseError:
             logger.warning("Список камер: Frigate вернул некорректный ответ")
+            await debug_logger.warning(
+                "frigate_error",
+                details={"endpoint": "/api/cameras", "error_type": "FrigateResponseError"},
+                dedup_key="frigate:/api/cameras:response",
+            )
             raise HTTPException(status_code=502, detail=_FRIGATE_BAD_RESPONSE_DETAIL) from None
+        for camera in cameras:
+            await observe_camera_state(camera.name, camera.online)
         return CamerasResponse(cameras=[_camera_item(camera) for camera in cameras])
 
     @app.get("/api/cameras/{camera}/frame")
@@ -487,13 +607,33 @@ def create_app(
         try:
             frame = await camera_gateway.get_latest_jpeg(camera)
         except CameraUnavailableError:
+            await observe_camera_state(camera, False, log_initial_offline=True)
             raise HTTPException(status_code=404, detail=_CAMERA_UNAVAILABLE_DETAIL) from None
         except FrigateUnavailableError:
             logger.warning("Кадр камеры %s недоступен: Frigate не отвечает", camera)
+            await debug_logger.warning(
+                "frigate_error",
+                details={
+                    "endpoint": "/api/cameras/{camera}/frame",
+                    "camera": camera,
+                    "error_type": "FrigateUnavailableError",
+                },
+                dedup_key=f"frigate:/api/cameras/frame:{camera}:unavailable",
+            )
             raise HTTPException(status_code=503, detail=_FRIGATE_UNAVAILABLE_DETAIL) from None
         except FrigateResponseError:
             logger.warning("Кадр камеры %s: Frigate вернул некорректный ответ", camera)
+            await debug_logger.warning(
+                "frigate_error",
+                details={
+                    "endpoint": "/api/cameras/{camera}/frame",
+                    "camera": camera,
+                    "error_type": "FrigateResponseError",
+                },
+                dedup_key=f"frigate:/api/cameras/frame:{camera}:response",
+            )
             raise HTTPException(status_code=502, detail=_FRIGATE_BAD_RESPONSE_DETAIL) from None
+        await observe_camera_state(camera, True)
         return Response(
             content=frame.data,
             media_type=frame.mime_type,
@@ -548,6 +688,16 @@ def create_app(
             raise HTTPException(
                 status_code=503, detail=_SCENARIO_STORE_UNAVAILABLE_DETAIL
             ) from None
+        await debug_logger.info(
+            "scenario_created",
+            details={
+                "scenario_id": str(scenario.id),
+                "enabled": scenario.enabled,
+                "camera": scenario.camera,
+                "zone": scenario.zone,
+                "action": scenario.action,
+            },
+        )
         return ScenarioResponse(scenario=_scenario_item(scenario))
 
     @app.put("/api/scenarios/{scenario_id}")
@@ -572,6 +722,16 @@ def create_app(
             ) from None
         if updated is None:
             raise HTTPException(status_code=404, detail=_SCENARIO_NOT_FOUND_DETAIL)
+        await debug_logger.info(
+            "scenario_updated",
+            details={
+                "scenario_id": str(updated.id),
+                "enabled": updated.enabled,
+                "camera": updated.camera,
+                "zone": updated.zone,
+                "action": updated.action,
+            },
+        )
         return ScenarioResponse(scenario=_scenario_item(updated))
 
     @app.delete("/api/scenarios/{scenario_id}", status_code=204)
@@ -584,6 +744,39 @@ def create_app(
             ) from None
         if not deleted:
             raise HTTPException(status_code=404, detail=_SCENARIO_NOT_FOUND_DETAIL)
+        await debug_logger.info("scenario_deleted", details={"scenario_id": str(scenario_id)})
         return Response(status_code=204)
+
+    @app.get("/api/debug/logs")
+    async def list_debug_logs(
+        response: Response,
+        limit: Annotated[int, Query(ge=1, le=_DEBUG_LOG_MAX_LIMIT)] = _DEBUG_LOG_DEFAULT_LIMIT,
+        before_id: Annotated[int | None, Query(ge=1)] = None,
+        level: Annotated[DebugLogLevel | None, Query()] = None,
+        source: Annotated[
+            str | None,
+            Query(min_length=1, max_length=64, pattern=DEBUG_LOG_SOURCE_PATTERN),
+        ] = None,
+        _: None = Depends(require_auth),
+    ) -> DebugLogsResponse:
+        # Чтение журнала само себя не логирует.
+        try:
+            rows = await debug_log_store.list(
+                limit=limit + 1,
+                before_id=before_id,
+                level=level,
+                source=source,
+            )
+        except DatabaseError:
+            raise HTTPException(status_code=503, detail=_DEBUG_LOG_UNAVAILABLE_DETAIL) from None
+        has_more = len(rows) > limit
+        entries = rows[:limit]
+        next_before_id = entries[-1].id if has_more and entries else None
+        response.headers["Cache-Control"] = "no-store"
+        return DebugLogsResponse(
+            entries=[_debug_log_item(entry) for entry in entries],
+            next_before_id=next_before_id,
+            house_timezone=app_settings.house_timezone.key,
+        )
 
     return app

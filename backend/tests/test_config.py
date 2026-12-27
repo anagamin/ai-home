@@ -533,3 +533,16 @@ def test_vision_scenarios_validation() -> None:
         ).vision_scenarios_snapshot_wait_seconds
         == 0.0
     )
+
+
+def test_debug_log_retention_defaults() -> None:
+    settings = settings_from({})
+    assert settings.debug_log_retention_days == 30
+
+
+def test_debug_log_retention_validation() -> None:
+    assert settings_from({"DEBUG_LOG_RETENTION_DAYS": "1"}).debug_log_retention_days == 1
+    assert settings_from({"DEBUG_LOG_RETENTION_DAYS": "365"}).debug_log_retention_days == 365
+    for raw in ("abc", "0", "-1", "366", "1.5"):
+        with pytest.raises(SettingsError, match="DEBUG_LOG_RETENTION_DAYS"):
+            settings_from({"DEBUG_LOG_RETENTION_DAYS": raw})

@@ -19,6 +19,7 @@ from conftest import make_settings
 
 from ai_house.config import Settings
 from ai_house.db import DatabaseNotConfiguredError
+from ai_house.debug_log import DebugLogger, InMemoryDebugLogStore
 from ai_house.frigate import (
     CameraFrame,
     FrigateEvent,
@@ -279,6 +280,7 @@ def make_notifier(
     states: InMemoryStateStore | None = None,
     clock: FakeClock | None = None,
     settings: Settings | None = None,
+    debug_log: DebugLogger | None = None,
 ) -> tuple[FrigateNotifier, InMemoryNotificationStore, FakeClock]:
     fake_clock = clock or FakeClock()
     notification_store = store or InMemoryNotificationStore(clock=lambda: fake_clock.as_datetime())
@@ -290,8 +292,19 @@ def make_notifier(
         store=notification_store,
         states=state_store,
         clock=fake_clock,
+        debug_log=debug_log,
     )
     return notifier, notification_store, fake_clock
+
+
+def debug_store_for(clock: FakeClock) -> tuple[InMemoryDebugLogStore, DebugLogger]:
+    store = InMemoryDebugLogStore(clock=lambda: clock.as_datetime())
+    logger = DebugLogger(store, "frigate-notifier", clock=lambda: clock.now)
+    return store, logger
+
+
+def debug_entries(store: InMemoryDebugLogStore):
+    return list(reversed(asyncio.run(store.list(limit=200))))
 
 
 def cycle(notifier: FrigateNotifier) -> None:
@@ -2261,3 +2274,270 @@ def test_video_downloads_limited_per_cycle() -> None:
     assert {
         item.status for item in notification_store._deliveries.values() if item.kind == "video"
     } == {"sent"}
+
+
+# --- Журнал отладки (debug_logs) ---
+
+
+def test_debug_logs_episode_start_split_close_and_delivery() -> None:
+    import json
+
+    fake_clock = FakeClock()
+    store, logger = debug_store_for(fake_clock)
+    live = event("evt-live", start_time=T0 + 1.0)
+    frigate = FakeFrigateEvents(
+        [],
+        {"evt-live": b"jpg"},
+        active_events=[live],
+        clips={"living_room": b"clip"},
+    )
+    telegram = FakeTelegramSender()
+    notifier, _, _ = make_notifier(frigate, telegram, clock=fake_clock, debug_log=logger)
+
+    cycle(notifier)
+    entries = debug_entries(store)
+    started = [e for e in entries if e.message == "Эпизод уведомления начат"]
+    assert len(started) == 1
+    assert started[0].level == "info"
+    assert started[0].source == "frigate-notifier"
+    assert started[0].details["episode_id"] == "evt-live:0"
+    assert started[0].details["episode_index"] == 0
+    assert started[0].details["event_id"] == "evt-live"
+    assert started[0].details["camera"] == "living_room"
+    assert started[0].details["label"] == "person"
+    assert started[0].details["started_at"] == T0 + 1.0
+    photo_sent = [
+        e
+        for e in entries
+        if e.message == "Доставка медиа отправлена" and e.details["kind"] == "photo"
+    ]
+    assert len(photo_sent) == 2
+    assert {e.details["recipient_index"] for e in photo_sent} == {0, 1}
+    assert all(e.details["recipients_count"] == 2 for e in photo_sent)
+    assert all(e.details["attempts"] == 1 for e in photo_sent)
+
+    fake_clock.now = T0 + 61.0
+    cycle(notifier)
+    entries = debug_entries(store)
+    closed = [e for e in entries if e.message == "Эпизод уведомления закрыт"]
+    ep0_closed = [
+        e
+        for e in closed
+        if e.details["episode_id"] == "evt-live:0" and e.details["end_reason"] == "max_duration"
+    ]
+    assert len(ep0_closed) == 1
+    assert ep0_closed[0].details["duration_seconds"] == 60.0
+    assert ep0_closed[0].details["video_planned"] is True
+    split = [e for e in entries if e.message == "Эпизод уведомления разбит по границе"]
+    assert len(split) == 1
+    assert split[0].details["reason"] == "max_duration"
+    assert split[0].details["previous_episode_id"] == "evt-live:0"
+    started = [e for e in entries if e.message == "Эпизод уведомления начат"]
+    assert len(started) == 2
+    assert started[-1].details["episode_index"] == 1
+    assert started[-1].details["previous_episode_id"] == "evt-live:0"
+
+    for entry in entries:
+        assert "chat_id" not in entry.details
+        payload = json.dumps(entry.details, ensure_ascii=False)
+        assert "111" not in payload
+        assert "222" not in payload
+
+
+def test_debug_logs_terminal_decisions() -> None:
+    fake_clock = FakeClock()
+    store, logger = debug_store_for(fake_clock)
+    events = [
+        event("fp", start_time=T0 + 1.0, false_positive=True),
+        event("unsup", camera="garage", start_time=T0 + 2.0),
+        event("stale", start_time=T0 + 3.0, end_time=T0 + 4.0),
+    ]
+    frigate = FakeFrigateEvents(events, filter_results=False)
+    notifier, notification_store, _ = make_notifier(
+        frigate, FakeTelegramSender(), clock=fake_clock, debug_log=logger
+    )
+    cycle(notifier)  # первый запуск: инициализация курсора T0, история не обрабатывается
+    assert notification_store._receipts == {}
+    fake_clock.now = T0 + 1000.0
+    cycle(notifier)
+
+    entries = debug_entries(store)
+    decisions = {
+        e.details["decision"]: e for e in entries if e.message == "Терминальное решение по событию"
+    }
+    assert set(decisions) == {"false_positive", "unsupported", "stale"}
+    assert decisions["false_positive"].details["event_id"] == "fp"
+    assert decisions["unsupported"].details["event_id"] == "unsup"
+    assert decisions["unsupported"].details["label"] == "person"
+    assert decisions["stale"].details["event_id"] == "stale"
+    assert all(e.level == "info" for e in decisions.values())
+    assert notification_store._receipts["fp"].decision == "false_positive"
+    assert notification_store._receipts["unsup"].decision == "unsupported"
+    assert notification_store._receipts["stale"].decision == "stale"
+
+
+def test_debug_logs_watch_disabled_aggregated() -> None:
+    fake_clock = FakeClock()
+    store, logger = debug_store_for(fake_clock)
+    events = [
+        event("wd-1", start_time=T0 + 1.0),
+        event("wd-2", start_time=T0 + 2.0),
+    ]
+    frigate = FakeFrigateEvents([], active_events=events)
+    states = InMemoryStateStore({"watch_home": False})
+    notifier, notification_store, _ = make_notifier(
+        frigate,
+        FakeTelegramSender(),
+        states=states,
+        clock=fake_clock,
+        debug_log=logger,
+    )
+    cycle(notifier)
+    entries = debug_entries(store)
+    aggregated = [e for e in entries if e.message == "События пропущены при выключенном watch_home"]
+    assert len(aggregated) == 1
+    assert aggregated[0].details == {"decision": "watch_disabled", "count": 2}
+    assert notification_store._receipts["wd-1"].decision == "watch_disabled"
+    assert notification_store._receipts["wd-2"].decision == "watch_disabled"
+
+    cycle(notifier)
+    entries = debug_entries(store)
+    assert (
+        len([e for e in entries if e.message == "События пропущены при выключенном watch_home"])
+        == 1
+    )
+
+
+def test_debug_logs_retries_fallbacks_and_failed_no_secrets() -> None:
+    import json
+
+    fake_clock = FakeClock()
+    store, logger = debug_store_for(fake_clock)
+    live = event("evt-1", start_time=T0 + 1.0)
+    frigate = FakeFrigateEvents(
+        [],
+        {},
+        active_events=[live],
+        latest_frames={"living_room": b"jpg"},
+    )
+    telegram = FakeTelegramSender(
+        script=[
+            TelegramUnavailableError("HTTP 429", retry_after=42.0),
+            TelegramAPIError("bad request", error_code=400),
+        ]
+    )
+    notifier, _, _ = make_notifier(frigate, telegram, clock=fake_clock, debug_log=logger)
+    cycle(notifier)
+    entries = debug_entries(store)
+
+    fallback = [e for e in entries if e.message == "Доставка медиа: fallback на свежий кадр камеры"]
+    assert len(fallback) == 1
+    assert fallback[0].level == "info"
+    assert fallback[0].details["reason"] == "snapshot_missing"
+
+    retry = [e for e in entries if e.message == "Повтор доставки медиа"]
+    assert len(retry) == 1
+    assert retry[0].level == "warning"
+    assert retry[0].details["reason"] == "rate_limit"
+    assert retry[0].details["retry_after"] == 42.0
+    assert retry[0].details["attempt"] == 1
+    assert retry[0].details["recipient_index"] == 0
+    assert retry[0].details["recipients_count"] == 2
+    assert retry[0].details["kind"] == "photo"
+    assert "next_attempt_at" in retry[0].details
+
+    failed = [e for e in entries if e.message == "Доставка медиа не удалась"]
+    assert len(failed) == 1
+    assert failed[0].level == "error"
+    assert failed[0].details["reason"] == "telegram_rejected"
+    assert failed[0].details["error_code"] == 400
+    assert failed[0].details["recipient_index"] == 1
+
+    for entry in entries:
+        assert "chat_id" not in entry.details
+        payload = json.dumps(entry.details, ensure_ascii=False)
+        assert "111" not in payload
+        assert "222" not in payload
+        assert "api.telegram.org" not in payload
+        assert "/bot" not in payload
+
+
+def test_debug_logs_media_retry_exhausted_failed() -> None:
+    fake_clock = FakeClock()
+    store, logger = debug_store_for(fake_clock)
+    frigate = FakeFrigateEvents(
+        [],
+        {},
+        active_events=[event("evt-m", start_time=T0 + 1.0)],
+        latest_error=FrigateUnavailableError("камера недоступна"),
+    )
+    notifier, _, _ = make_notifier(
+        frigate,
+        FakeTelegramSender(),
+        clock=fake_clock,
+        settings=notifier_settings(frigate_notify_max_attempts=1),
+        debug_log=logger,
+    )
+    cycle(notifier)
+    entries = debug_entries(store)
+    failed = [e for e in entries if e.message == "Доставка медиа не удалась"]
+    assert failed
+    first = failed[0]
+    assert first.level == "error"
+    assert first.details["reason"] == "media_error"
+    assert first.details["error_type"] == "FrigateUnavailableError"
+    assert first.details["kind"] == "photo"
+    assert first.details["attempts"] == 1
+    assert "chat_id" not in first.details
+
+
+def test_debug_logs_stage_errors_and_recovery() -> None:
+    fake_clock = FakeClock()
+    store, logger = debug_store_for(fake_clock)
+    frigate = FakeFrigateEvents([], events_error=FrigateUnavailableError("Frigate недоступен"))
+    notifier, _, _ = make_notifier(
+        frigate, FakeTelegramSender(), clock=fake_clock, debug_log=logger
+    )
+    cycle(notifier)
+    entries = debug_entries(store)
+    errors = [e for e in entries if e.message == "Ошибка стадии воркера уведомлений"]
+    assert len(errors) == 1
+    assert errors[0].level == "warning"
+    assert errors[0].details == {
+        "stage": "frigate_events",
+        "error_type": "FrigateUnavailableError",
+    }
+    assert "Frigate недоступен" not in str(errors[0].details)
+
+    frigate._events_error = None
+    cycle(notifier)
+    entries = debug_entries(store)
+    recovered = [e for e in entries if e.message == "Стадия воркера уведомлений восстановлена"]
+    assert len(recovered) == 1
+    assert recovered[0].level == "info"
+    assert recovered[0].details == {"stage": "frigate_events"}
+
+    # сбой хранилища на стадии курсора
+    failing_clock = FakeClock()
+    failing_store, failing_logger = debug_store_for(failing_clock)
+    notification_store = InMemoryNotificationStore(
+        failure=DatabaseNotConfiguredError("секрет БД"),
+        clock=lambda: failing_clock.as_datetime(),
+    )
+    notifier2, _, _ = make_notifier(
+        FakeFrigateEvents([]),
+        FakeTelegramSender(),
+        store=notification_store,
+        clock=failing_clock,
+        debug_log=failing_logger,
+    )
+    cycle(notifier2)
+    entries2 = debug_entries(failing_store)
+    db_error = [e for e in entries2 if e.message == "Ошибка стадии воркера уведомлений"]
+    assert db_error
+    cursor_error = next(e for e in db_error if e.details.get("stage") == "cursor")
+    assert cursor_error.details == {
+        "stage": "cursor",
+        "error_type": "DatabaseNotConfiguredError",
+    }
+    assert any(e.details.get("stage") == "cleanup" for e in db_error)

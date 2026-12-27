@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from ai_house.api import create_app
 from ai_house.config import Settings
 from ai_house.conversations import ConversationStore
+from ai_house.debug_log import DebugLogStore, InMemoryDebugLogStore
 from ai_house.frigate import CameraFrame, CameraInfo, FrigateCameraConfig, FrigateConfig
 from ai_house.llm import AssistantTurn, ToolCall
 from ai_house.scenarios import InMemoryScenarioStore
@@ -162,6 +163,7 @@ def make_client(
     conversations: ConversationStore | None = None,
     states: InMemoryStateStore | None = None,
     scenarios: InMemoryScenarioStore | None = None,
+    debug_logs: DebugLogStore | None = None,
 ) -> TestClient:
     return TestClient(
         create_app(
@@ -172,6 +174,7 @@ def make_client(
             # InMemory-хранилища по умолчанию — тесты не ходят в реальную БД.
             states=states or InMemoryStateStore(dict(DEFAULT_TEST_STATES)),
             scenarios=scenarios or InMemoryScenarioStore(),
+            debug_logs=debug_logs or InMemoryDebugLogStore(),
         )
     )
 
