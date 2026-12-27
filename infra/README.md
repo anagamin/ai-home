@@ -13,7 +13,7 @@
 | Файл | Назначение |
 |---|---|
 | `compose.yaml` | Production-версия compose-проекта `ai-house`: 7 задеплоенных сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier и vision-scenarios; синхронизирована с серверной версией, задеплоена 27.12.2026) + подготовленный в репозитории `voice-notifier` (ADR-0011, не задеплоен) |
-| `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input); с 27.12.2026 синхронизирован с сервером: `living_room` — main-поток `subtype=0` и явный detect 1280×720 (зоны/переопределение `objects.track` на сервере в пример не дублируются) |
+| `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input); с 28.12.2026 синхронизирован с сервером: `living_room` — main-поток `subtype=0`, detect 2560×1440, per-camera `motion` и `objects.filters` cat/dog (зоны/переопределение `objects.track` на сервере в пример не дублируются) |
 | `mosquitto/config/mosquitto.conf` | Точная копия серверного конфига Mosquitto 2.0.23 |
 | `mosquitto/config/acl` | ACL: пользователь `frigate`, `topic readwrite frigate/#` |
 | `voice-agent/ai-house-voice-agent.service` | systemd --user юнит хост-агента (`python3 -m ai_house.voice_agent`, пользователь `house`, Unix-сокет) |
@@ -26,9 +26,12 @@
   `vision-scenarios` — сценарии камер, ADR-0010). **`vision-scenarios` задеплоен
   27.12.2026** (бэкап `pre-scenarios-20261227T150758Z`, `docker compose config -q` — OK,
   все 7 сервисов up). 27.12.2026 `living_room` переключён на main-поток `subtype=0`
-  (1280×720, detect 1280×720; бэкап `pre-main-stream-20261227T160141Z`); RTSP-медиа
-  камеры нестабильны — см. [../docs/current-state.md](../docs/current-state.md),
-  раздел 7. Особенности и ограничения сценариев — там же (разделы 3, 7).
+  (1280×720; с 28.12.2026 detect 2560×1440, per-camera `motion` и `objects.filters`
+  cat/dog, бэкап `pre-catdetect-20261227T230914Z`, перезапущен только `frigate`);
+  бэкап переключения — `pre-main-stream-20261227T160141Z`. 27.12.2026 RTSP-медиа
+  камеры были нестабильны, 28.12.2026 после рестарта поток работает — см.
+  [../docs/current-state.md](../docs/current-state.md), раздел 3.
+  Особенности и ограничения сценариев — там же (разделы 3, 7).
   `build.context: ./backend` на сервере указывает на `/srv/ai-house/app/backend`
   (копия `backend/` из репозитория); поэтому запуск `docker compose` с этим файлом
   осмыслен только на сервере.
@@ -56,8 +59,10 @@
   MQTT-пароль заменены на плейсхолдеры `<RTSP_USER>` / `<RTSP_PASSWORD>` / `<MQTT_PASSWORD>`.
   Фактический `config.yml` с секретами живёт только на сервере. Пороги фильтров — стартовые,
   подбираются по реальным кадрам (см. комментарии в файле); motion masks не заданы.
-  С 27.12.2026 пример синхронизирован с сервером: `living_room` использует main-поток
-  (`subtype=0`, 1280×720) с явным detect 1280×720; серверные зоны `cat_await`/`cat_plant`
+  С 28.12.2026 пример синхронизирован с сервером: `living_room` использует main-поток
+  (`subtype=0`, 1280×720), detect 2560×1440, per-camera `motion` (frame_height 200,
+  threshold 25, contour_area 10, improve_contrast true) и `objects.filters` cat/dog
+  (min_score 0.35, threshold 0.4, min_area 0.0008); серверные зоны `cat_await`/`cat_plant`
   и per-camera `objects.track` `living_room` (22 метки) в пример не дублируются.
   Запись видео (`record.enabled: true`, роли `record`+`detect` на одном input) нужна
   видео-уведомлениям за эпизоды событий; включена на сервере 26.12.2026 (проверено:
@@ -97,11 +102,13 @@ vision-модель (только для камер из `CLOUD_VISION_CAMERAS`,
 Задеплоен 27.12.2026 (парсер `data.box` исправлен и передеплоен 27.12.2026, живая
 проверка 50/50 боксов); 27.12.2026 владелец создал в БД 2 сценария (`Впусти кота`
 на `cat_await`, `Охрана растения` на `cat_plant`; инцидентов/доставок 0 — живое
-срабатывание не проверено, камера `living_room` не отдаёт поток). В
+срабатывание не проверено; на 27.12.2026 камера `living_room` не отдавала поток, с
+28.12.2026 поток работает (detect 2560×1440), проверка на коте предстоит). В
 `infra/frigate/config/config.example.yml` зоны `cat_await`/`cat_plant` и per-camera
 `objects.track` `living_room` (есть на сервере) не синхронизированы; main-поток
-`living_room` (`subtype=0`, detect 1280×720) в примере синхронизирован (см.
-`docs/current-state.md`, раздел 7).
+`living_room` (`subtype=0`, detect 2560×1440 с 28.12.2026) и per-camera `motion`/
+`objects.filters` cat/dog в примере синхронизированы (см. `docs/current-state.md`,
+раздел 3).
 
 ## Голосовой контур: хост-агент и voice-notifier (в репозитории, НЕ задеплоено)
 
