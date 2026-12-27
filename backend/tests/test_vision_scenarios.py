@@ -206,7 +206,8 @@ def make_image(width: int = 200, height: int = 100) -> bytes:
 
 
 DEFAULT_SNAPSHOT = make_image()
-# Нормализованный bbox Frigate 0.18.4: (0.4..0.6, 0.3..0.7) на 200x100 = (80..120, 30..70).
+# Внутренний нормализованный bbox (x1, y1, x2, y2): (0.4..0.6, 0.3..0.7) на
+# 200x100 = (80..120, 30..70). Из Frigate data.box [x, y, w, h] его даёт парсер.
 BOX = (0.4, 0.3, 0.6, 0.7)
 
 
@@ -385,6 +386,23 @@ def test_crop_snapshot_normalized_box_margin_position_and_color() -> None:
     assert close_color(decoded.getpixel((30, 30)), FG_COLOR)
     assert close_color(decoded.getpixel((2, 2)), BG_COLOR)
     assert close_color(decoded.getpixel((57, 57)), BG_COLOR)
+
+
+def test_crop_snapshot_live_frigate_xywh_box_position_and_color() -> None:
+    # Живой формат Frigate 0.18.4 data.box [x, y, w, h] → внутренний bbox →
+    # кроп: на 200x100 красный объект в центре, синий фон по углам.
+    from ai_house.frigate import _parse_event_box
+
+    box = _parse_event_box({"box": [0.4, 0.3, 0.2, 0.4]})
+    assert box is not None
+    cropped = crop_snapshot(make_image(200, 100), box)
+    decoded = decode_image(cropped)
+    # 0.4 + 0.2 в float чуть больше 0.6 → ceil даёт +1 px по ширине.
+    assert decoded.size[1] == 60
+    assert abs(decoded.size[0] - 60) <= 1
+    assert close_color(decoded.getpixel((decoded.width // 2, decoded.height // 2)), FG_COLOR)
+    assert close_color(decoded.getpixel((2, 2)), BG_COLOR)
+    assert close_color(decoded.getpixel((decoded.width - 3, decoded.height - 3)), BG_COLOR)
 
 
 def test_crop_snapshot_clamps_to_image_bounds() -> None:

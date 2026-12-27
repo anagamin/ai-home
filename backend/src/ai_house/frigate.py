@@ -112,11 +112,13 @@ class FrigateEvent:
     # держит end_time=null, завершённое — число (проверено на живом API 0.18.4).
     end_time: float | None = None  # None — событие ещё идёт
     # Накопленные зоны события (zones/entered_zones/current_zones ответа) и
-    # нормализованный bbox из data.box (x1, y1, x2, y2 в долях кадра 0..1).
+    # нормализованный bbox из data.box в внутреннем формате (x1, y1, x2, y2 в
+    # долях кадра 0..1).
     zones: tuple[str, ...] = ()
-    # Frigate 0.18.4 отдаёт data.box в НОРМАЛИЗОВАННЫХ координатах 0..1
-    # (x1, y1, x2, y2 относительно кадра; frigate/events/maintainer.py пишет
-    # to_relative_box). Невалидный/пиксельный bbox — None.
+    # Frigate 0.18.4 отдаёт data.box как относительный [x, y, w, h] в долях
+    # кадра 0..1 (to_relative_box в frigate/util/builtin.py: x/W, y/H,
+    # (x2-x1)/W, (y2-y1)/H); парсер переводит его в (x1, y1, x2, y2).
+    # Невалидный/пиксельный bbox — None.
     box: tuple[float, float, float, float] | None = None
 
     @property
@@ -594,10 +596,14 @@ _BOX_EPSILON = 1e-3
 
 
 def _parse_event_box(data: object) -> tuple[float, float, float, float] | None:
-    """Нормализованный bbox события из data.box (0..1), иначе None.
+    """Нормализованный bbox события (x1, y1, x2, y2) из data.box Frigate 0.18.4.
 
-    Ожидается 4 конечных числа 0 <= x1 < x2 <= 1 и 0 <= y1 < y2 <= 1;
-    небольшое отклонение за границы 0..1 в пределах _BOX_EPSILON клэмпится.
+    Frigate отдаёт data.box как относительный [x, y, w, h] в долях кадра 0..1
+    (to_relative_box): 0 <= x <= 1, 0 <= y <= 1, w > 0, h > 0, x+w <= 1,
+    y+h <= 1. На выходе внутренний формат (x, y, x+w, y+h); небольшое
+    отклонение за границы 0..1 в пределах _BOX_EPSILON клэмпится. Неверная
+    длина/типы, не-конечные числа, нулевые/отрицательные размеры и выход за
+    правую/нижнюю границу — None.
     """
     if not isinstance(data, dict):
         return None
@@ -612,11 +618,17 @@ def _parse_event_box(data: object) -> tuple[float, float, float, float] | None:
         if not math.isfinite(number):
             return None
         coords.append(number)
-    x1, y1, x2, y2 = coords
+    x, y, w, h = coords
     if any(value < -_BOX_EPSILON or value > 1.0 + _BOX_EPSILON for value in coords):
         return None
-    x1 = min(1.0, max(0.0, x1))
-    y1 = min(1.0, max(0.0, y1))
+    if w <= 0.0 or h <= 0.0:
+        return None
+    x2 = x + w
+    y2 = y + h
+    if x2 > 1.0 + _BOX_EPSILON or y2 > 1.0 + _BOX_EPSILON:
+        return None
+    x1 = min(1.0, max(0.0, x))
+    y1 = min(1.0, max(0.0, y))
     x2 = min(1.0, max(0.0, x2))
     y2 = min(1.0, max(0.0, y2))
     if x2 <= x1 or y2 <= y1:

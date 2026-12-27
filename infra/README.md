@@ -83,11 +83,12 @@ Compose) в каталоге `/srv/ai-house/app`. Общие правила — 
 vision-модель (только для камер из `CLOUD_VISION_CAMERAS`, с почасовым бюджетом) и доставляет
 подтверждённые фото в Telegram по `TELEGRAM_ALLOWED_USER_IDS`. Независим от `watch_home`
 и `frigate-notifier`. Без портов; `mem_limit: 192m` (замер на сервере 27.12.2026:
-35,17 МиБ / 192 МиБ, 18,32%); `logging` json-file 10m×3; `restart: unless-stopped`;
+35,15 МиБ / 192 МиБ, ~18,3%); `logging` json-file 10m×3; `restart: unless-stopped`;
 `depends_on`: `frigate` (started) и `postgres` (healthy). Healthcheck в compose пока нет.
-Задеплоен 27.12.2026, сценариев в БД пока 0; в `infra/frigate/config/config.example.yml`
-зоны `cat_await`/`cat_plant` (есть на сервере) пока не синхронизированы; выявлен дефект
-формата `data.box` (см. `docs/current-state.md`, раздел 7).
+Задеплоен 27.12.2026 (парсер `data.box` исправлен и передеплоен 27.12.2026, живая
+проверка 50/50 боксов), сценариев в БД пока 0; в `infra/frigate/config/config.example.yml`
+зоны `cat_await`/`cat_plant` (есть на сервере) пока не синхронизированы (см.
+`docs/current-state.md`, раздел 7).
 
 ## Новые переменные окружения (в `.env` на сервере)
 

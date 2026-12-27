@@ -62,28 +62,34 @@ def event_json(
 
 
 def test_get_events_parses_zones_and_normalized_box() -> None:
+    # Frigate 0.18.4 отдаёт data.box как относительный [x, y, w, h]; внутрь
+    # события он попадает в формате (x1, y1, x2, y2) = (x, y, x+w, y+h).
     payload = [
         event_json(
             "evt-1",
             zones=["yard"],
             entered_zones=["porch", "yard"],
-            data={"box": [0.4, 0.3, 0.6, 0.7]},
+            data={"box": [0.4, 0.3, 0.2, 0.4]},
         ),
         event_json("evt-2", zones="broken", data={"box": [1, 2, 3]}),
         event_json("evt-3", data={"box": [0, 0, True, 10]}),
         event_json("evt-4", data={"box": [10, 20, 110.5, 220]}),  # пиксели — не нормализовано
-        event_json("evt-5", data={"box": [0.5, 0.5, 0.5, 0.7]}),
-        event_json("evt-6", data={"box": [0.7, 0.3, 0.4, 0.6]}),
-        event_json("evt-7", data={"box": [-0.5, 0.1, 0.5, 0.5]}),
-        event_json("evt-8", data={"box": [0.1, 0.1, 0.5, 1.5]}),
-        event_json("evt-9", data={"box": [0.1, 0.1, "x", 0.5]}),
-        event_json("evt-10", data={"box": [0.4, 0.3, 0.6, 0.7], "extra": 1}),
+        event_json("evt-5", data={"box": [0.5, 0.5, 0.0, 0.7]}),  # w == 0
+        event_json("evt-6", data={"box": [0.5, 0.5, 0.5, 0.0]}),  # h == 0
+        event_json("evt-7", data={"box": [0.7, 0.3, 0.4, 0.6]}),  # x+w > 1
+        event_json("evt-8", data={"box": [-0.5, 0.1, 0.5, 0.5]}),
+        event_json("evt-9", data={"box": [0.1, 0.1, 0.5, 1.5]}),
+        event_json("evt-10", data={"box": [0.1, 0.1, "x", 0.5]}),
+        event_json("evt-11", data={"box": [0.4, 0.3, 0.2, 0.4], "extra": 1}),
+        event_json("evt-12", data={"box": [0.5, 0.5, -0.1, 0.2]}),  # w < 0
+        event_json("evt-13", data={"box": [0.2, 0.3, 0.3, 0.2]}),
+        event_json("evt-14", data=[0.4, 0.3, 0.2, 0.4]),
     ]
     frigate = client(lambda _: httpx.Response(200, json=payload))
     events = run(frigate.get_events(after=0.0, cameras=["living_room"], labels=["person"]))
     by_id = {event.id: event for event in events}
     assert by_id["evt-1"].zones == ("yard", "porch")
-    assert by_id["evt-1"].box == (0.4, 0.3, 0.6, 0.7)
+    assert by_id["evt-1"].box == pytest.approx((0.4, 0.3, 0.6, 0.7))
     assert by_id["evt-2"].zones == ()
     assert by_id["evt-2"].box is None
     assert by_id["evt-3"].box is None
@@ -93,19 +99,54 @@ def test_get_events_parses_zones_and_normalized_box() -> None:
     assert by_id["evt-7"].box is None
     assert by_id["evt-8"].box is None
     assert by_id["evt-9"].box is None
-    assert by_id["evt-10"].box == (0.4, 0.3, 0.6, 0.7)
+    assert by_id["evt-10"].box is None
+    assert by_id["evt-11"].box == pytest.approx((0.4, 0.3, 0.6, 0.7))
+    assert by_id["evt-12"].box is None
+    assert by_id["evt-13"].box == pytest.approx((0.2, 0.3, 0.5, 0.5))
+    assert by_id["evt-14"].box is None
+
+
+def test_parse_event_box_live_frigate_relative_xywh_regression() -> None:
+    # Живой пример из /api/events Frigate 0.18.4: [x, y, w, h] =
+    # [0.1469, 0.3886, 0.1516, 0.6033] → (x1, y1, x+w, y+h).
+    payload = [
+        event_json(
+            "1735219025.123456-live",
+            data={"box": [0.1469, 0.3886, 0.1516, 0.6033]},
+        )
+    ]
+    frigate = client(lambda _: httpx.Response(200, json=payload))
+    events = run(frigate.get_events(after=0.0, cameras=["living_room"], labels=["person"]))
+    assert len(events) == 1
+    assert events[0].box == pytest.approx((0.1469, 0.3886, 0.2985, 0.9919))
 
 
 def test_get_events_box_clamps_small_epsilon_and_none_data() -> None:
     payload = [
         event_json("clamped", data={"box": [-0.0005, 0.0, 1.0005, 1.0]}),
+        event_json("edge", data={"box": [0.8, 0.5, 0.2, 0.5]}),
+        event_json("over-edge", data={"box": [0.1, 0.1, 0.9015, 0.5]}),
         event_json("no-data", data=None),
     ]
     frigate = client(lambda _: httpx.Response(200, json=payload))
     events = run(frigate.get_events(after=0.0, cameras=["living_room"], labels=["person"]))
     by_id = {event.id: event for event in events}
     assert by_id["clamped"].box == (0.0, 0.0, 1.0, 1.0)
+    assert by_id["edge"].box == pytest.approx((0.8, 0.5, 1.0, 1.0))
+    assert by_id["over-edge"].box is None
     assert by_id["no-data"].box is None
+
+
+def test_get_events_nonfinite_box_returns_none() -> None:
+    raw = (
+        '[{"id": "nan-box", "camera": "living_room", "label": "person",'
+        ' "start_time": 100.0, "data": {"box": [NaN, 0.1, 0.2, 0.3]}},'
+        ' {"id": "inf-box", "camera": "living_room", "label": "person",'
+        ' "start_time": 101.0, "data": {"box": [0.1, 0.1, Infinity, 0.2]}}]'
+    )
+    frigate = client(lambda _: httpx.Response(200, text=raw))
+    events = run(frigate.get_events(after=0.0, cameras=["living_room"], labels=["person"]))
+    assert [event.box for event in events] == [None, None]
 
 
 # --- get_events: запрос и разбор ---

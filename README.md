@@ -41,7 +41,7 @@
 1. Прочитайте [AGENTS.md](AGENTS.md) — основные правила и ограничения.
 2. Прочитайте [docs/current-state.md](docs/current-state.md) — фактическое состояние: что где лежит, что работает, открытые пункты, очередь шагов. Готовый шаблон стартового промпта — там же (раздел 11).
 3. Профильные docs — по задаче (архитектура, деплой, безопасность и т.д.).
-4. Команды сборки/тестов backend — в [backend/README.md](backend/README.md) (`python -m pytest` — 680 passed, 5 skipped, `ruff check .`).
+4. Команды сборки/тестов backend — в [backend/README.md](backend/README.md) (`python -m pytest` — 683 passed, 5 skipped, `ruff check .`).
 
 ## Открытые вопросы
 
