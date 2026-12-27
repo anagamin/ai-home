@@ -327,6 +327,14 @@ class Env:
         return list(self.store._deliveries.values())
 
 
+def find_delivery(env: Env, incident_id, *, chat_id: int = CHAT_A, channel: str = "telegram"):
+    return next(
+        d
+        for d in env.deliveries()
+        if d.incident_id == incident_id and d.channel == channel and d.chat_id == chat_id
+    )
+
+
 # --- Строгий разбор vision и кроп ---
 
 
@@ -1095,6 +1103,45 @@ def confirm_notify(env: Env, **scenario_overrides: object) -> CameraScenario:
     return scenario
 
 
+def test_worker_delivers_only_telegram_and_does_not_take_voice() -> None:
+    class RecordingStore(InMemoryScenarioStore):
+        def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
+            self.due_channels: list[str | None] = []
+
+        async def due_deliveries(self, now, channel=None, limit=50):
+            self.due_channels.append(channel)
+            return await super().due_deliveries(now, channel=channel, limit=limit)
+
+    clock = FakeClock()
+    store = RecordingStore(clock=clock.dt)
+    env = Env(events=[scenario_event()], store=store)
+    env.clock = clock
+    env.worker = VisionScenarioWorker(
+        settings=env.settings,
+        frigate=env.frigate,
+        telegram=env.telegram,
+        store=store,
+        ai=None,
+        clock=clock,
+    )
+    scenario = add_scenario(store, dwell_seconds=1.0, actions=("telegram", "voice"))
+    env.run_cycle()
+    clock.advance(1)
+    env.run_cycle()
+    assert env.incident(scenario.id).status == "confirmed"
+    incident_id = env.incident(scenario.id).id
+    assert len(env.telegram.sent_photos) == 2
+    assert store.due_channels
+    assert set(store.due_channels) == {"telegram"}
+    deliveries = [d for d in env.deliveries() if d.incident_id == incident_id]
+    assert sorted((d.channel, d.chat_id, d.status, d.attempts) for d in deliveries) == [
+        ("telegram", CHAT_A, "sent", 0),
+        ("telegram", CHAT_B, "sent", 0),
+        ("voice", None, "pending", 0),
+    ]
+
+
 def test_worker_delivery_caption_truncated_to_telegram_limit() -> None:
     env = Env(events=[scenario_event()])
     env.scenario(
@@ -1117,7 +1164,7 @@ def test_worker_delivery_one_recipient_failure_does_not_block_other_and_retries(
 
     assert [chat for chat, _, _ in telegram.sent_photos] == [CHAT_B]
     incident_id = env.incident(scenario.id).id
-    delivery_a = env.store._deliveries[(incident_id, "telegram", CHAT_A)]
+    delivery_a = find_delivery(env, incident_id, chat_id=CHAT_A)
     assert delivery_a.status == "pending"
     assert delivery_a.attempts == 1
     assert delivery_a.next_attempt_at == env.clock.dt() + timedelta(seconds=5)
@@ -1129,7 +1176,7 @@ def test_worker_delivery_one_recipient_failure_does_not_block_other_and_retries(
     env.clock.advance(3)
     env.run_cycle()
     assert [chat for chat, _, _ in telegram.sent_photos] == [CHAT_B, CHAT_A]
-    final_a = env.store._deliveries[(incident_id, "telegram", CHAT_A)]
+    final_a = find_delivery(env, incident_id, chat_id=CHAT_A)
     assert final_a.status == "sent"
 
 
@@ -1181,7 +1228,7 @@ def test_worker_delivery_permanent_and_max_attempts_failures() -> None:
     assert second.status == "failed" and second.attempts == 2
     env2.clock.advance(100)
     env2.run_cycle()
-    assert env2.store._deliveries[(second.incident_id, "telegram", CHAT_A)].attempts == 2
+    assert find_delivery(env2, second.incident_id, chat_id=CHAT_A).attempts == 2
 
 
 def test_worker_delivery_snapshot_error_retries_then_succeeds() -> None:
@@ -1835,10 +1882,17 @@ def test_worker_debug_logs_full_chain_candidate_dwell_vision_terminal_delivery()
     assert all(entry.details["recipients_count"] == 2 for entry in sent)
     assert all(entry.details["attempts"] == 1 for entry in sent)
 
+    def contains_chat_id(value: object, chat_id: int) -> bool:
+        if isinstance(value, dict):
+            return any(contains_chat_id(item, chat_id) for item in value.values())
+        if isinstance(value, list):
+            return any(contains_chat_id(item, chat_id) for item in value)
+        return value in (chat_id, str(chat_id))
+
     for entry in env.debug_entries():
         assert "chat_id" not in entry.details
-        assert "111" not in json.dumps(entry.details, ensure_ascii=False)
-        assert "222" not in json.dumps(entry.details, ensure_ascii=False)
+        assert not contains_chat_id(entry.details, CHAT_A)
+        assert not contains_chat_id(entry.details, CHAT_B)
 
 
 def test_worker_debug_logs_vision_invalid_json_and_llm_error() -> None:
@@ -2090,3 +2144,274 @@ def test_worker_debug_logs_fallbacks_expired_suppressed_cancelled() -> None:
     expired = _debug_by_message(env_exp, "Кандидат сценария истёк")
     assert expired and expired[0].details["reason"] == "event_not_found"
     assert expired[0].details["event_id"] == "evt-1"
+
+
+# --- Развязка от обязательного Telegram ---
+
+
+def _rebuild_worker(
+    env: Env,
+    *,
+    telegram: FakeTelegram | None = None,
+    settings: Settings | None = None,
+) -> VisionScenarioWorker:
+    return VisionScenarioWorker(
+        settings=settings or env.settings,
+        frigate=env.frigate,
+        telegram=telegram,
+        store=env.store,
+        ai=env.ai,
+        clock=env.clock,
+        debug_log=env.debug_log,
+    )
+
+
+def test_worker_telegram_not_configured_marks_deliveries_failed() -> None:
+    env = Env(events=[scenario_event()])
+    env.worker = _rebuild_worker(env, telegram=None)
+    scenario = env.scenario(dwell_seconds=1.0, actions=("telegram", "voice"))
+    env.run_cycle()
+    env.clock.advance(1)
+    env.run_cycle()
+    incident = env.incident(scenario.id)
+    assert incident.status == "confirmed"
+    deliveries = [d for d in env.deliveries() if d.incident_id == incident.id]
+    telegram_deliveries = [d for d in deliveries if d.channel == "telegram"]
+    assert len(telegram_deliveries) == 2
+    assert all(
+        d.status == "failed" and d.last_error == "telegram_not_configured" and d.attempts == 1
+        for d in telegram_deliveries
+    )
+    voice = [d for d in deliveries if d.channel == "voice"]
+    assert len(voice) == 1 and voice[0].status == "pending"
+    assert env.telegram.sent_photos == []
+    failed = _debug_by_message(env, "Доставка сценария не удалась")
+    assert len(failed) == 2
+    assert all(entry.level == "error" for entry in failed)
+    assert all(entry.details["reason"] == "telegram_not_configured" for entry in failed)
+    assert all("chat_id" not in entry.details for entry in failed)
+
+
+def test_worker_voice_only_without_telegram_works() -> None:
+    settings = scenario_settings(telegram_allowed_user_ids=frozenset())
+    env = Env(settings=settings, events=[scenario_event()])
+    env.worker = _rebuild_worker(env, telegram=None, settings=settings)
+    scenario = env.scenario(dwell_seconds=1.0, actions=("voice",))
+    env.run_cycle()
+    env.clock.advance(1)
+    env.run_cycle()
+    incident = env.incident(scenario.id)
+    assert incident.status == "confirmed"
+    deliveries = [d for d in env.deliveries() if d.incident_id == incident.id]
+    assert [(d.channel, d.status) for d in deliveries] == [("voice", "pending")]
+    assert env.telegram.sent_photos == []
+    assert not _debug_by_message(
+        env, "Telegram не настроен — доставка сценария в Telegram пропущена"
+    )
+
+
+def test_worker_telegram_without_recipients_logs_skip() -> None:
+    settings = scenario_settings(telegram_allowed_user_ids=frozenset())
+    env = Env(settings=settings, events=[scenario_event()])
+    env.worker = _rebuild_worker(env, telegram=None, settings=settings)
+    scenario = env.scenario(dwell_seconds=1.0, actions=("telegram",))
+    env.run_cycle()
+    env.clock.advance(1)
+    env.run_cycle()
+    incident = env.incident(scenario.id)
+    assert incident.status == "confirmed"
+    assert [d for d in env.deliveries() if d.incident_id == incident.id] == []
+    skipped = _debug_by_message(
+        env, "Telegram не настроен — доставка сценария в Telegram пропущена"
+    )
+    assert len(skipped) == 1
+    assert skipped[0].level == "warning"
+    assert skipped[0].details["reason"] == "telegram_not_configured"
+    assert skipped[0].details["status"] == "failed"
+
+
+class _FakeRunDatabase:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeRunFrigate:
+    instances: list[_FakeRunFrigate] = []
+
+    def __init__(self, url: str, timeout: float) -> None:
+        self.url = url
+        self.timeout = timeout
+        self.closed = False
+        _FakeRunFrigate.instances.append(self)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _FakeRunWorker:
+    instances: list[_FakeRunWorker] = []
+
+    def __init__(self, **kwargs: object) -> None:
+        self.kwargs = kwargs
+        self.started = 0
+        self.closed = 0
+        _FakeRunWorker.instances.append(self)
+
+    async def run_forever(self) -> None:
+        self.started += 1
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+
+def _patch_run_deps(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Settings,
+    *,
+    telegram_cls: type | None = None,
+) -> None:
+    import ai_house.vision_scenarios as vision_module
+
+    monkeypatch.setattr(
+        vision_module.Settings,
+        "from_env",
+        classmethod(lambda cls, env=None: settings),
+    )
+    monkeypatch.setattr(vision_module, "Database", _FakeRunDatabase)
+    monkeypatch.setattr(vision_module, "FrigateClient", _FakeRunFrigate)
+    monkeypatch.setattr(
+        vision_module, "PostgresDebugLogStore", lambda database: InMemoryDebugLogStore()
+    )
+    monkeypatch.setattr(vision_module, "VisionScenarioWorker", _FakeRunWorker)
+    if telegram_cls is not None:
+        monkeypatch.setattr(vision_module, "TelegramAPI", telegram_cls)
+
+
+def test_run_without_telegram_starts_worker_and_does_not_call_get_me(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ai_house.vision_scenarios as vision_module
+
+    settings = scenario_settings(
+        postgres_password="pg-secret",
+        telegram_bot_token="",
+        telegram_allowed_user_ids=frozenset({CHAT_A}),
+    )
+    _patch_run_deps(monkeypatch, settings)
+
+    def forbidden_api(*args: object, **kwargs: object) -> None:
+        raise AssertionError("TelegramAPI не должен создаваться без токена")
+
+    monkeypatch.setattr(vision_module, "TelegramAPI", forbidden_api)
+    assert vision_module.TelegramAPI is forbidden_api
+
+    code = asyncio.run(vision_module.run())
+    assert code == 0
+    worker = _FakeRunWorker.instances[-1]
+    assert worker.kwargs["telegram"] is None
+    assert worker.kwargs["settings"] is settings
+    assert worker.started == 1
+    assert worker.closed == 1
+    assert _FakeRunFrigate.instances[-1].closed is True
+
+
+def test_run_with_telegram_calls_get_me_and_passes_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ai_house.vision_scenarios as vision_module
+
+    created: list[object] = []
+
+    class FakeTelegramAPI:
+        def __init__(self, token: str, *, base_url: str, proxy_url: str | None) -> None:
+            self.token = token
+            self.base_url = base_url
+            self.proxy_url = proxy_url
+            self.get_me_calls = 0
+            self.closed = False
+            created.append(self)
+
+        async def get_me(self) -> dict[str, object]:
+            self.get_me_calls += 1
+            return {"username": "testbot"}
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    settings = scenario_settings(
+        postgres_password="pg-secret",
+        telegram_bot_token="123:token",
+        telegram_allowed_user_ids=frozenset({CHAT_A}),
+    )
+    _patch_run_deps(monkeypatch, settings, telegram_cls=FakeTelegramAPI)
+    code = asyncio.run(vision_module.run())
+    assert code == 0
+    api = created[-1]
+    assert api.token == "123:token"
+    assert api.get_me_calls == 1
+    assert api.closed is True
+    worker = _FakeRunWorker.instances[-1]
+    assert worker.kwargs["telegram"] is api
+    assert worker.started == 1
+
+
+def test_run_with_telegram_get_me_error_returns_1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ai_house.vision_scenarios as vision_module
+
+    class FailingTelegramAPI:
+        def __init__(self, token: str, *, base_url: str, proxy_url: str | None) -> None:
+            self.closed = False
+
+        async def get_me(self) -> dict[str, object]:
+            raise TelegramUnavailableError("нет связи")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    settings = scenario_settings(
+        postgres_password="pg-secret",
+        telegram_bot_token="123:token",
+        telegram_allowed_user_ids=frozenset({CHAT_A}),
+    )
+    _patch_run_deps(monkeypatch, settings, telegram_cls=FailingTelegramAPI)
+    code = asyncio.run(vision_module.run())
+    assert code == 1
+    worker = _FakeRunWorker.instances[-1]
+    assert worker.started == 0
+    assert worker.closed == 1
+
+
+def test_run_disabled_and_without_postgres_exit_early(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ai_house.vision_scenarios as vision_module
+
+    disabled = scenario_settings(
+        vision_scenarios_enabled=False,
+        postgres_password="pg-secret",
+    )
+    monkeypatch.setattr(
+        vision_module.Settings,
+        "from_env",
+        classmethod(lambda cls, env=None: disabled),
+    )
+    assert asyncio.run(vision_module.run()) == 0
+
+    no_pg = scenario_settings(
+        vision_scenarios_enabled=True,
+        postgres_password="",
+        telegram_bot_token="123:token",
+        telegram_allowed_user_ids=frozenset({CHAT_A}),
+    )
+    monkeypatch.setattr(
+        vision_module.Settings,
+        "from_env",
+        classmethod(lambda cls, env=None: no_pg),
+    )
+    assert asyncio.run(vision_module.run()) == 1

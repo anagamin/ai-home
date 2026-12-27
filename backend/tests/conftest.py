@@ -16,12 +16,17 @@ from ai_house.llm import AssistantTurn, ToolCall
 from ai_house.scenarios import InMemoryScenarioStore
 from ai_house.security import COOKIE_NAME
 from ai_house.states import InMemoryStateStore
+from ai_house.voice_client import (
+    VoiceAgentConnectionResult,
+    VoiceAgentPlayResult,
+    VoiceAgentStatus,
+)
 
 TEST_PASSWORD = "test-password-123"
 TEST_SECRET = "test-session-secret-0123456789abcdef0123"  # 39 символов, >= 32
 
-# Начальное состояние watch_home в тестах (совпадает с сид-строкой миграции 0001).
-DEFAULT_TEST_STATES: Mapping[str, bool] = {"watch_home": False}
+# Начальные состояния в тестах (совпадают с сид-строками миграций 0001 и 0009).
+DEFAULT_TEST_STATES: Mapping[str, bool] = {"watch_home": False, "alice_connected": False}
 
 
 def make_settings(**overrides: object) -> Settings:
@@ -142,6 +147,76 @@ class FakeAIProvider:
         return self.image_reply
 
 
+class FakeVoiceAgentGateway:
+    """Подменяет VoiceAgentClient: запись вызовов, ошибки и результат подключения."""
+
+    def __init__(
+        self,
+        connected: bool = False,
+        *,
+        sink_available: bool = True,
+        busy: bool = False,
+        status_error: Exception | None = None,
+        set_connected_error: Exception | None = None,
+        set_connected_errors: list[Exception | None] | None = None,
+        result_connected: bool | None = None,
+        result_changed: bool | None = None,
+        play_error: Exception | None = None,
+    ) -> None:
+        self.connected = connected
+        self.sink_available = sink_available
+        self.busy = busy
+        self.status_error = status_error
+        self.set_connected_error = set_connected_error
+        self.set_connected_errors = (
+            list(set_connected_errors) if set_connected_errors is not None else None
+        )
+        self.result_connected = result_connected
+        self.result_changed = result_changed
+        self.play_error = play_error
+        self.status_calls = 0
+        self.set_connected_calls: list[bool] = []
+        self.play_calls: list[tuple[bytes, str]] = []
+
+    async def status(self) -> VoiceAgentStatus:
+        self.status_calls += 1
+        if self.status_error is not None:
+            raise self.status_error
+        return VoiceAgentStatus(
+            protocol_version=1,
+            connected=self.connected,
+            sink_available=self.sink_available,
+            busy=self.busy,
+        )
+
+    async def set_connected(self, connected: bool) -> VoiceAgentConnectionResult:
+        self.set_connected_calls.append(connected)
+        error: Exception | None = None
+        if self.set_connected_errors is not None:
+            if self.set_connected_errors:
+                error = self.set_connected_errors.pop(0)
+        else:
+            error = self.set_connected_error
+        if error is not None:
+            raise error
+        changed = self.connected != connected
+        actual = connected if self.result_connected is None else self.result_connected
+        self.connected = actual
+        if self.result_changed is not None:
+            changed = self.result_changed
+        return VoiceAgentConnectionResult(
+            connected=actual,
+            sink_available=self.sink_available,
+            changed=changed,
+        )
+
+    async def play_wav(self, wav: bytes, idempotency_key: str) -> VoiceAgentPlayResult:
+        self.play_calls.append((wav, idempotency_key))
+        if self.play_error is not None:
+            raise self.play_error
+        return VoiceAgentPlayResult(played=True, duplicate=False, duration_seconds=0.5)
+
+
 def text_turn(content: str) -> AssistantTurn:
     """Ответ модели обычным текстом."""
     return AssistantTurn(content=content, tool_calls=())
@@ -164,6 +239,7 @@ def make_client(
     states: InMemoryStateStore | None = None,
     scenarios: InMemoryScenarioStore | None = None,
     debug_logs: DebugLogStore | None = None,
+    voice_agent: FakeVoiceAgentGateway | None = None,
 ) -> TestClient:
     return TestClient(
         create_app(
@@ -175,6 +251,7 @@ def make_client(
             states=states or InMemoryStateStore(dict(DEFAULT_TEST_STATES)),
             scenarios=scenarios or InMemoryScenarioStore(),
             debug_logs=debug_logs or InMemoryDebugLogStore(),
+            voice_agent=voice_agent or FakeVoiceAgentGateway(),
         )
     )
 

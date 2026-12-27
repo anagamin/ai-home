@@ -1,7 +1,9 @@
 # Compose-проект ai-house — production-версия, синхронизированная с сервером
 # (/srv/ai-house/app, мини-ПК Intel N150, Debian 13.8) + изменения текущего этапа:
 # добавлены сервисы postgres, frigate-notifier и vision-scenarios (задеплоены
-# на сервер 27.12.2026 — см. docs/current-state.md).
+# на сервер 27.12.2026 — см. docs/current-state.md); в текущей ветке добавлен
+# голосовой контур: voice-notifier (Dockerfile.voice) и сокет хост-агента
+# /srv/ai-house/data/voice-agent (infra/voice-agent/, НЕ задеплоено).
 #
 # Секреты передаются через переменные окружения (файл .env в каталоге проекта
 # при запуске `docker compose up`); в этот файл их не писать.
@@ -98,6 +100,12 @@ services:
       - .env
     ports:
       - "8080:8080"
+    # Сокет голосового хост-агента (Linux-хост, infra/voice-agent/).
+    # GID 10002 = группа voice-agent на хосте (см. infra/voice-agent/README.md).
+    volumes:
+      - /srv/ai-house/data/voice-agent:/run/voice-agent
+    group_add:
+      - "10002"
     mem_limit: 256m
     logging:
       driver: json-file
@@ -175,6 +183,40 @@ services:
     # Стартовое значение 192m (по аналогии с frigate-notifier); замерить
     # фактическое потребление на сервере после деплоя (Pillow-кроп кадра).
     mem_limit: 192m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  voice-notifier:
+    # Голосовые уведомления сценариев: due voice-доставки → Silero TTS (torch
+    # CPU, модель монтируется /models:ro) → WAV локальному хост-агенту через
+    # Unix-сокет (infra/voice-agent/). Требуется миграция 0008/0009 и
+    # VOICE_NOTIFY_ENABLED=true (env-переменные VOICE_* — backend/.env.example).
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.voice
+    container_name: ai-house-voice-notifier
+    restart: unless-stopped
+    command: ["python", "-m", "ai_house.voice_notifier"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    volumes:
+      - /srv/ai-house/models:/models:ro
+      # Сокет хост-агента; GID 10002 = группа voice-agent на хосте.
+      - /srv/ai-house/data/voice-agent:/run/voice-agent
+    group_add:
+      - "10002"
+    tmpfs:
+      - "/tmp:size=128m"
+    # Пик Silero/torch по замерам — ~743 МиБ; 1536m с запасом на загрузку
+    # модели и фрагментацию (при необходимости можно снизить до 1g).
+    mem_limit: 1536m
+    cpus: 1.0
     logging:
       driver: json-file
       options:

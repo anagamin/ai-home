@@ -40,7 +40,9 @@ IncidentStatus = Literal[
     "cancelled",
 ]
 DeliveryStatus = Literal["pending", "sent", "failed", "cancelled"]
-DeliveryChannel = Literal["telegram"]
+DeliveryChannel = Literal["telegram", "voice"]
+DELIVERY_CHANNELS: tuple[DeliveryChannel, ...] = ("telegram", "voice")
+DEFAULT_DELIVERY_CHANNELS: tuple[DeliveryChannel, ...] = ("telegram",)
 Box = tuple[float, float, float, float]
 
 ACTIVE_INCIDENT_STATUSES: frozenset[str] = frozenset({"dwelling", "vision_pending"})
@@ -80,6 +82,7 @@ class ScenarioDraft(BaseModel):
     dwell_seconds: float
     cooldown_seconds: float
     action: ScenarioAction = "notify"
+    actions: tuple[DeliveryChannel, ...] = DEFAULT_DELIVERY_CHANNELS
     vision_prompt: str | None = None
     notification_template: str | None = None
 
@@ -98,6 +101,7 @@ class CameraScenario(BaseModel):
     dwell_seconds: float
     cooldown_seconds: float
     action: ScenarioAction
+    actions: tuple[DeliveryChannel, ...] = DEFAULT_DELIVERY_CHANNELS
     vision_prompt: str | None = None
     notification_template: str | None = None
     config_version: int
@@ -139,9 +143,10 @@ class ScenarioDelivery(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
+    id: uuid.UUID
     incident_id: uuid.UUID
     channel: DeliveryChannel
-    chat_id: int
+    chat_id: int | None
     status: DeliveryStatus
     attempts: int
     next_attempt_at: datetime
@@ -222,17 +227,20 @@ class ScenarioStore(Protocol):
     async def cancel_incident(
         self, incident_id: uuid.UUID, now: datetime, error: str | None = None
     ) -> ScenarioIncident | None: ...
-    async def due_deliveries(self, now: datetime, limit: int = 50) -> list[ScenarioDelivery]: ...
-    async def mark_delivery_sent(
-        self, incident_id: uuid.UUID, chat_id: int, now: datetime
-    ) -> bool: ...
+    async def due_deliveries(
+        self,
+        now: datetime,
+        channel: DeliveryChannel | None = None,
+        limit: int = 50,
+    ) -> list[ScenarioDelivery]: ...
+    async def mark_delivery_sent(self, delivery_id: uuid.UUID, now: datetime) -> bool: ...
     async def mark_delivery_failed(
-        self, incident_id: uuid.UUID, chat_id: int, error: str, attempts: int
+        self, delivery_id: uuid.UUID, error: str, attempts: int
     ) -> bool: ...
+    async def mark_delivery_cancelled(self, delivery_id: uuid.UUID, error: str) -> bool: ...
     async def mark_delivery_retry(
         self,
-        incident_id: uuid.UUID,
-        chat_id: int,
+        delivery_id: uuid.UUID,
         attempts: int,
         next_attempt_at: datetime,
         error: str,
@@ -242,8 +250,8 @@ class ScenarioStore(Protocol):
 
 _SCENARIO_COLUMNS = (
     "id, name, enabled, camera, zone, labels, dwell_seconds, cooldown_seconds, action, "
-    "vision_prompt, notification_template, config_version, last_triggered_at, created_at, "
-    "updated_at"
+    "delivery_channels, vision_prompt, notification_template, config_version, "
+    "last_triggered_at, created_at, updated_at"
 )
 _INCIDENT_COLUMNS = (
     "id, scenario_id, scenario_version, event_id, camera, zone, label, first_seen_at, "
@@ -261,15 +269,15 @@ _SELECT_SCENARIO_SQL = f"SELECT {_SCENARIO_COLUMNS} FROM camera_scenarios WHERE 
 _INSERT_SCENARIO_SQL = f"""
 INSERT INTO camera_scenarios
     (id, name, enabled, camera, zone, labels, dwell_seconds, cooldown_seconds, action,
-     vision_prompt, notification_template)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+     delivery_channels, vision_prompt, notification_template)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 RETURNING {_SCENARIO_COLUMNS}
 """
 _UPDATE_SCENARIO_SQL = f"""
 UPDATE camera_scenarios
 SET name = $2, enabled = $3, camera = $4, zone = $5, labels = $6, dwell_seconds = $7,
-    cooldown_seconds = $8, action = $9, vision_prompt = $10, notification_template = $11,
-    config_version = config_version + 1, updated_at = now()
+    cooldown_seconds = $8, action = $9, delivery_channels = $10, vision_prompt = $11,
+    notification_template = $12, config_version = config_version + 1, updated_at = now()
 WHERE id = $1
 RETURNING {_SCENARIO_COLUMNS}
 """
@@ -295,7 +303,8 @@ ORDER BY created_at, id
 LIMIT {_ACTIVE_INCIDENTS_LIMIT}
 """
 _SELECT_SCENARIO_FOR_INCIDENT_FOR_UPDATE_SQL = """
-SELECT s.id, s.config_version, s.enabled, s.cooldown_seconds, s.last_triggered_at
+SELECT s.id, s.config_version, s.enabled, s.cooldown_seconds, s.last_triggered_at,
+       s.delivery_channels
 FROM camera_scenario_incidents i
 JOIN camera_scenarios s ON s.id = i.scenario_id
 WHERE i.id = $1
@@ -367,8 +376,8 @@ RETURNING {_INCIDENT_COLUMNS}
 """
 _INSERT_DELIVERY_SQL = """
 INSERT INTO camera_scenario_deliveries (incident_id, channel, chat_id, next_attempt_at)
-VALUES ($1, 'telegram', $2, $3)
-ON CONFLICT (incident_id, channel, chat_id) DO NOTHING
+VALUES ($1, $2, $3, $4)
+ON CONFLICT DO NOTHING
 """
 _FINISH_INCIDENT_SQL = f"""
 UPDATE camera_scenario_incidents
@@ -381,30 +390,36 @@ WHERE id = $1 AND status IN ('dwelling','vision_pending')
 RETURNING {_INCIDENT_COLUMNS}
 """
 _DUE_DELIVERIES_SQL = """
-SELECT d.incident_id, d.channel, d.chat_id, d.status, d.attempts, d.next_attempt_at,
+SELECT d.id, d.incident_id, d.channel, d.chat_id, d.status, d.attempts, d.next_attempt_at,
        d.last_error, d.created_at, d.sent_at,
        i.event_id, i.camera, i.zone, i.label, i.message_text, i.snapshot_box,
        i.scenario_id, i.scenario_version
 FROM camera_scenario_deliveries d
 JOIN camera_scenario_incidents i ON i.id = d.incident_id
 WHERE d.status = 'pending' AND d.next_attempt_at <= $1
-ORDER BY d.next_attempt_at, d.created_at, d.incident_id, d.chat_id
+  AND ($3::text IS NULL OR d.channel = $3::text)
+ORDER BY d.next_attempt_at, d.created_at, d.incident_id, d.channel, d.chat_id, d.id
 LIMIT $2
 """
 _MARK_DELIVERY_SENT_SQL = """
 UPDATE camera_scenario_deliveries
-SET status = 'sent', sent_at = $3, last_error = NULL
-WHERE incident_id = $1 AND channel = 'telegram' AND chat_id = $2 AND status = 'pending'
+SET status = 'sent', sent_at = $2, last_error = NULL
+WHERE id = $1 AND status = 'pending'
 """
 _MARK_DELIVERY_FAILED_SQL = """
 UPDATE camera_scenario_deliveries
-SET status = 'failed', last_error = $3, attempts = $4
-WHERE incident_id = $1 AND channel = 'telegram' AND chat_id = $2 AND status = 'pending'
+SET status = 'failed', last_error = $2, attempts = $3
+WHERE id = $1 AND status = 'pending'
+"""
+_MARK_DELIVERY_CANCELLED_SQL = """
+UPDATE camera_scenario_deliveries
+SET status = 'cancelled', last_error = $2
+WHERE id = $1 AND status = 'pending'
 """
 _MARK_DELIVERY_RETRY_SQL = """
 UPDATE camera_scenario_deliveries
-SET attempts = $3, next_attempt_at = $4, last_error = $5
-WHERE incident_id = $1 AND channel = 'telegram' AND chat_id = $2 AND status = 'pending'
+SET attempts = $2, next_attempt_at = $3, last_error = $4
+WHERE id = $1 AND status = 'pending'
 """
 _CLEANUP_INCIDENTS_SQL = (
     "DELETE FROM camera_scenario_incidents "
@@ -458,6 +473,7 @@ def _row_to_scenario(row: asyncpg.Record) -> CameraScenario:
         dwell_seconds=float(row["dwell_seconds"]),
         cooldown_seconds=float(row["cooldown_seconds"]),
         action=row["action"],
+        actions=tuple(row["delivery_channels"]),
         vision_prompt=row["vision_prompt"],
         notification_template=row["notification_template"],
         config_version=row["config_version"],
@@ -495,6 +511,7 @@ def _row_to_incident(row: asyncpg.Record) -> ScenarioIncident:
 
 def _row_to_delivery(row: asyncpg.Record) -> ScenarioDelivery:
     return ScenarioDelivery(
+        id=row["id"],
         incident_id=row["incident_id"],
         channel=row["channel"],
         chat_id=row["chat_id"],
@@ -554,6 +571,7 @@ class PostgresScenarioStore:
                 draft.dwell_seconds,
                 draft.cooldown_seconds,
                 draft.action,
+                list(draft.actions),
                 draft.vision_prompt,
                 draft.notification_template,
             )
@@ -577,6 +595,7 @@ class PostgresScenarioStore:
                 draft.dwell_seconds,
                 draft.cooldown_seconds,
                 draft.action,
+                list(draft.actions),
                 draft.vision_prompt,
                 draft.notification_template,
             )
@@ -836,8 +855,16 @@ class PostgresScenarioStore:
                     await connection.execute(
                         _RESERVE_SCENARIO_TRIGGER_SQL, incident.scenario_id, now
                     )
-                    for chat_id in chat_ids:
-                        await connection.execute(_INSERT_DELIVERY_SQL, incident_id, chat_id, now)
+                    delivery_channels = tuple(scenario_row["delivery_channels"])
+                    if "telegram" in delivery_channels:
+                        for chat_id in chat_ids:
+                            await connection.execute(
+                                _INSERT_DELIVERY_SQL, incident_id, "telegram", chat_id, now
+                            )
+                    if "voice" in delivery_channels:
+                        await connection.execute(
+                            _INSERT_DELIVERY_SQL, incident_id, "voice", None, now
+                        )
                     return _row_to_incident(row)
 
     async def finish_incident(
@@ -873,32 +900,38 @@ class PostgresScenarioStore:
             row = await pool.fetchrow(_CANCEL_INCIDENT_SQL, incident_id, now, error)
         return None if row is None else _row_to_incident(row)
 
-    async def due_deliveries(self, now: datetime, limit: int = 50) -> list[ScenarioDelivery]:
+    async def due_deliveries(
+        self,
+        now: datetime,
+        channel: DeliveryChannel | None = None,
+        limit: int = 50,
+    ) -> list[ScenarioDelivery]:
         async with db_operation("выборка доставок сценариев"):
             pool = await self._database.get_pool()
-            rows = await pool.fetch(_DUE_DELIVERIES_SQL, now, limit)
+            rows = await pool.fetch(_DUE_DELIVERIES_SQL, now, limit, channel)
         return [_row_to_delivery(row) for row in rows]
 
-    async def mark_delivery_sent(self, incident_id: uuid.UUID, chat_id: int, now: datetime) -> bool:
+    async def mark_delivery_sent(self, delivery_id: uuid.UUID, now: datetime) -> bool:
         async with db_operation("отметка доставки сценария sent"):
             pool = await self._database.get_pool()
-            status = await pool.execute(_MARK_DELIVERY_SENT_SQL, incident_id, chat_id, now)
+            status = await pool.execute(_MARK_DELIVERY_SENT_SQL, delivery_id, now)
         return _rowcount(status) > 0
 
-    async def mark_delivery_failed(
-        self, incident_id: uuid.UUID, chat_id: int, error: str, attempts: int
-    ) -> bool:
+    async def mark_delivery_failed(self, delivery_id: uuid.UUID, error: str, attempts: int) -> bool:
         async with db_operation("отметка доставки сценария failed"):
             pool = await self._database.get_pool()
-            status = await pool.execute(
-                _MARK_DELIVERY_FAILED_SQL, incident_id, chat_id, error, attempts
-            )
+            status = await pool.execute(_MARK_DELIVERY_FAILED_SQL, delivery_id, error, attempts)
+        return _rowcount(status) > 0
+
+    async def mark_delivery_cancelled(self, delivery_id: uuid.UUID, error: str) -> bool:
+        async with db_operation("отмена доставки сценария"):
+            pool = await self._database.get_pool()
+            status = await pool.execute(_MARK_DELIVERY_CANCELLED_SQL, delivery_id, error)
         return _rowcount(status) > 0
 
     async def mark_delivery_retry(
         self,
-        incident_id: uuid.UUID,
-        chat_id: int,
+        delivery_id: uuid.UUID,
         attempts: int,
         next_attempt_at: datetime,
         error: str,
@@ -907,8 +940,7 @@ class PostgresScenarioStore:
             pool = await self._database.get_pool()
             status = await pool.execute(
                 _MARK_DELIVERY_RETRY_SQL,
-                incident_id,
-                chat_id,
+                delivery_id,
                 attempts,
                 next_attempt_at,
                 error,
@@ -928,9 +960,10 @@ class InMemoryScenarioStore:
     Семантика повторяет PostgreSQL: CRUD сценариев с config_version+1,
     уникальность инцидента по (scenario_id, event_id), терминальные статусы
     не переоткрываются, dwell/cooldown атомарны, vision-попытка резервируется
-    с учётом почасового бюджета, confirmed и доставки создаются вместе,
-    доставки уникальны по (incident_id, channel, chat_id) и меняются только из
-    pending. `failure` имитирует сбой БД (DatabaseError) во всех операциях;
+    с учётом почасового бюджета, confirmed и доставки создаются вместе по
+    каналам сценария (telegram/voice), доставки имеют id и уникальны по
+    (incident_id, channel, chat_id), меняются только из pending по id.
+    `failure` имитирует сбой БД (DatabaseError) во всех операциях;
     `clock` задаёт «сейчас» для дат.
     """
 
@@ -942,7 +975,7 @@ class InMemoryScenarioStore:
     ) -> None:
         self._scenarios: dict[uuid.UUID, CameraScenario] = {}
         self._incidents: dict[uuid.UUID, ScenarioIncident] = {}
-        self._deliveries: dict[tuple[uuid.UUID, str, int], ScenarioDelivery] = {}
+        self._deliveries: dict[uuid.UUID, ScenarioDelivery] = {}
         self._failure = failure
         self._clock = clock or (lambda: datetime.now(tz=UTC))
 
@@ -975,6 +1008,7 @@ class InMemoryScenarioStore:
             dwell_seconds=draft.dwell_seconds,
             cooldown_seconds=draft.cooldown_seconds,
             action=draft.action,
+            actions=tuple(draft.actions),
             vision_prompt=draft.vision_prompt,
             notification_template=draft.notification_template,
             config_version=1,
@@ -1002,6 +1036,7 @@ class InMemoryScenarioStore:
                 "dwell_seconds": draft.dwell_seconds,
                 "cooldown_seconds": draft.cooldown_seconds,
                 "action": draft.action,
+                "actions": tuple(draft.actions),
                 "vision_prompt": draft.vision_prompt,
                 "notification_template": draft.notification_template,
                 "config_version": scenario.config_version + 1,
@@ -1023,8 +1058,12 @@ class InMemoryScenarioStore:
         ]
         for incident_id in incident_ids:
             del self._incidents[incident_id]
-            for key in [key for key in self._deliveries if key[0] == incident_id]:
-                del self._deliveries[key]
+            for delivery_id in [
+                delivery_id
+                for delivery_id, delivery in self._deliveries.items()
+                if delivery.incident_id == incident_id
+            ]:
+                del self._deliveries[delivery_id]
         return True
 
     def _get_incident_locked(self, incident_id: uuid.UUID) -> ScenarioIncident | None:
@@ -1254,13 +1293,20 @@ class InMemoryScenarioStore:
             update={"last_triggered_at": now, "updated_at": now}
         )
         created_at = self._clock()
-        for chat_id in chat_ids:
-            key = (incident_id, "telegram", chat_id)
-            if key in self._deliveries:
-                continue
-            self._deliveries[key] = ScenarioDelivery(
+
+        def add_delivery(channel: DeliveryChannel, chat_id: int | None) -> None:
+            if any(
+                delivery.incident_id == incident_id
+                and delivery.channel == channel
+                and delivery.chat_id == chat_id
+                for delivery in self._deliveries.values()
+            ):
+                return
+            delivery_id = uuid.uuid4()
+            self._deliveries[delivery_id] = ScenarioDelivery(
+                id=delivery_id,
                 incident_id=incident_id,
-                channel="telegram",
+                channel=channel,
                 chat_id=chat_id,
                 status="pending",
                 attempts=0,
@@ -1277,6 +1323,12 @@ class InMemoryScenarioStore:
                 scenario_id=confirmed.scenario_id,
                 scenario_version=confirmed.scenario_version,
             )
+
+        if "telegram" in scenario.actions:
+            for chat_id in chat_ids:
+                add_delivery("telegram", chat_id)
+        if "voice" in scenario.actions:
+            add_delivery("voice", None)
         return confirmed
 
     async def finish_incident(
@@ -1312,61 +1364,75 @@ class InMemoryScenarioStore:
     ) -> ScenarioIncident | None:
         return await self.finish_incident(incident_id, "cancelled", now, error=error)
 
-    async def due_deliveries(self, now: datetime, limit: int = 50) -> list[ScenarioDelivery]:
+    async def due_deliveries(
+        self,
+        now: datetime,
+        channel: DeliveryChannel | None = None,
+        limit: int = 50,
+    ) -> list[ScenarioDelivery]:
         self._raise_failure()
         due = [
             delivery
             for delivery in self._deliveries.values()
-            if delivery.status == "pending" and delivery.next_attempt_at <= now
+            if delivery.status == "pending"
+            and delivery.next_attempt_at <= now
+            and (channel is None or delivery.channel == channel)
         ]
         due.sort(
             key=lambda d: (
                 d.next_attempt_at,
                 d.created_at,
                 str(d.incident_id),
-                d.chat_id,
+                d.channel,
+                d.chat_id is None,
+                d.chat_id if d.chat_id is not None else 0,
+                str(d.id),
             )
         )
         return due[:limit]
 
-    async def mark_delivery_sent(self, incident_id: uuid.UUID, chat_id: int, now: datetime) -> bool:
+    async def mark_delivery_sent(self, delivery_id: uuid.UUID, now: datetime) -> bool:
         self._raise_failure()
-        key = (incident_id, "telegram", chat_id)
-        delivery = self._deliveries.get(key)
+        delivery = self._deliveries.get(delivery_id)
         if delivery is None or delivery.status != "pending":
             return False
-        self._deliveries[key] = delivery.model_copy(
+        self._deliveries[delivery_id] = delivery.model_copy(
             update={"status": "sent", "sent_at": now, "last_error": None}
         )
         return True
 
-    async def mark_delivery_failed(
-        self, incident_id: uuid.UUID, chat_id: int, error: str, attempts: int
-    ) -> bool:
+    async def mark_delivery_failed(self, delivery_id: uuid.UUID, error: str, attempts: int) -> bool:
         self._raise_failure()
-        key = (incident_id, "telegram", chat_id)
-        delivery = self._deliveries.get(key)
+        delivery = self._deliveries.get(delivery_id)
         if delivery is None or delivery.status != "pending":
             return False
-        self._deliveries[key] = delivery.model_copy(
+        self._deliveries[delivery_id] = delivery.model_copy(
             update={"status": "failed", "last_error": error, "attempts": attempts}
+        )
+        return True
+
+    async def mark_delivery_cancelled(self, delivery_id: uuid.UUID, error: str) -> bool:
+        self._raise_failure()
+        delivery = self._deliveries.get(delivery_id)
+        if delivery is None or delivery.status != "pending":
+            return False
+        self._deliveries[delivery_id] = delivery.model_copy(
+            update={"status": "cancelled", "last_error": error}
         )
         return True
 
     async def mark_delivery_retry(
         self,
-        incident_id: uuid.UUID,
-        chat_id: int,
+        delivery_id: uuid.UUID,
         attempts: int,
         next_attempt_at: datetime,
         error: str,
     ) -> bool:
         self._raise_failure()
-        key = (incident_id, "telegram", chat_id)
-        delivery = self._deliveries.get(key)
+        delivery = self._deliveries.get(delivery_id)
         if delivery is None or delivery.status != "pending":
             return False
-        self._deliveries[key] = delivery.model_copy(
+        self._deliveries[delivery_id] = delivery.model_copy(
             update={
                 "attempts": attempts,
                 "next_attempt_at": next_attempt_at,
@@ -1385,6 +1451,10 @@ class InMemoryScenarioStore:
         ]
         for incident_id in stale_ids:
             del self._incidents[incident_id]
-            for key in [key for key in self._deliveries if key[0] == incident_id]:
-                del self._deliveries[key]
+            for delivery_id in [
+                delivery_id
+                for delivery_id, delivery in self._deliveries.items()
+                if delivery.incident_id == incident_id
+            ]:
+                del self._deliveries[delivery_id]
         return len(stale_ids)

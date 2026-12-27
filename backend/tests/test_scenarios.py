@@ -112,6 +112,55 @@ def test_delete_scenario_cascades_incidents_and_deliveries() -> None:
     run(scenario())
 
 
+def test_scenario_actions_and_voice_deliveries_in_memory() -> None:
+    s, _ = store()
+
+    async def scenario() -> None:
+        created = await s.create_scenario(draft(actions=("telegram", "voice")))
+        assert created.actions == ("telegram", "voice")
+        inc = await s.observe_candidate(
+            created.id, 1, "evt-1", "living_room", "indoor", "person", None, T0, 10.0
+        )
+        assert inc is not None
+        confirmed = await s.mark_confirmed_with_deliveries(inc.id, "Текст", [111, 222], T0)
+        assert confirmed is not None and confirmed.status == "confirmed"
+        deliveries = list(s._deliveries.values())
+        assert sorted((d.channel, d.chat_id) for d in deliveries) == [
+            ("telegram", 111),
+            ("telegram", 222),
+            ("voice", None),
+        ]
+        voice = next(d for d in deliveries if d.channel == "voice")
+        assert voice.id in s._deliveries
+        assert await s.due_deliveries(T0, channel="voice") == [voice]
+        assert len(await s.due_deliveries(T0, channel="telegram")) == 2
+        assert await s.mark_delivery_sent(voice.id, T0) is True
+        assert await s.mark_delivery_sent(voice.id, T0) is False
+        assert await s.due_deliveries(T0, channel="voice") == []
+
+        # Голос без Telegram: telegram-строки не создаются.
+        voice_only = await s.create_scenario(draft(name="Голос", actions=("voice",)))
+        inc2 = await s.observe_candidate(
+            voice_only.id, 1, "evt-2", "living_room", "indoor", "person", None, T0, 10.0
+        )
+        assert inc2 is not None
+        await s.mark_confirmed_with_deliveries(inc2.id, "Голос", [111], T0)
+        second = [d for d in await s.due_deliveries(T0) if d.incident_id == inc2.id]
+        assert [(d.channel, d.chat_id) for d in second] == [("voice", None)]
+
+        # Отмена voice-доставки (alice_connected=false): только из pending.
+        second_voice = second[0]
+        assert await s.mark_delivery_cancelled(second_voice.id, "voice_disabled") is True
+        assert s._deliveries[second_voice.id].status == "cancelled"
+        assert s._deliveries[second_voice.id].last_error == "voice_disabled"
+        assert await s.mark_delivery_cancelled(second_voice.id, "again") is False
+        assert await s.mark_delivery_sent(second_voice.id, T0) is False
+        assert await s.mark_delivery_failed(second_voice.id, "x", 1) is False
+        assert await s.due_deliveries(T0, channel="voice") == []
+
+    run(scenario())
+
+
 def test_observe_candidate_gap_reset_and_terminal_not_reopened() -> None:
     s, clk = store()
 
@@ -346,26 +395,29 @@ def test_confirmed_deliveries_and_retry_lifecycle() -> None:
         # повторное подтверждение терминального инцидента не меняет и не дублирует
         assert await s.mark_confirmed_with_deliveries(inc.id, "Другой", [111], T0) is None
 
-        due = await s.due_deliveries(T0)
+        due = await s.due_deliveries(T0, channel="telegram")
         assert [(d.chat_id, d.status, d.attempts) for d in due] == [
             (111, "pending", 0),
             (222, "pending", 0),
         ]
         assert due[0].message_text == "Текст"
         assert due[0].event_id == "evt-1"
+        assert all(d.channel == "telegram" and d.id is not None for d in due)
+        assert await s.due_deliveries(T0, channel="voice") == []
+        first, second = due
 
-        assert await s.mark_delivery_sent(inc.id, 111, T0) is True
-        assert await s.mark_delivery_sent(inc.id, 111, T0) is False
-        assert await s.mark_delivery_failed(inc.id, 111, "ошибка", 1) is False
-        assert await s.mark_delivery_retry(inc.id, 111, 1, T0, "ошибка") is False
+        assert await s.mark_delivery_sent(first.id, T0) is True
+        assert await s.mark_delivery_sent(first.id, T0) is False
+        assert await s.mark_delivery_failed(first.id, "ошибка", 1) is False
+        assert await s.mark_delivery_retry(first.id, 1, T0, "ошибка") is False
 
-        assert await s.mark_delivery_retry(inc.id, 222, 1, T0 + timedelta(seconds=5), "сбой")
+        assert await s.mark_delivery_retry(second.id, 1, T0 + timedelta(seconds=5), "сбой")
         assert await s.due_deliveries(T0) == []
         due_later = await s.due_deliveries(T0 + timedelta(seconds=5))
         assert len(due_later) == 1 and due_later[0].attempts == 1
-        assert await s.mark_delivery_failed(inc.id, 222, "сбой", 2) is True
+        assert await s.mark_delivery_failed(second.id, "сбой", 2) is True
         assert await s.due_deliveries(T0 + timedelta(seconds=100)) == []
-        detail = s._deliveries[(inc.id, "telegram", 222)]
+        detail = s._deliveries[second.id]
         assert detail.status == "failed" and detail.last_error == "сбой"
 
     run(scenario())

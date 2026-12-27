@@ -571,12 +571,19 @@
           <input id="scenario-cooldown" type="number" min="0" max="86400" step="any" value="60" required>
         </label>
       </div>
-      <label class="form-field" for="scenario-action">Действие
-        <select id="scenario-action">
-          <option value="notify">notify — уведомление</option>
-          <option value="counter" disabled>counter — пока не поддерживается</option>
-        </select>
-      </label>
+      <fieldset class="form-field">
+        <legend>Действие</legend>
+        <div class="labels-list">
+          <label class="label-option" for="scenario-action-telegram">
+            <input id="scenario-action-telegram" type="checkbox" checked>
+            <span>Telegram</span>
+          </label>
+          <label class="label-option" for="scenario-action-voice">
+            <input id="scenario-action-voice" type="checkbox">
+            <span>Голосом</span>
+          </label>
+        </div>
+      </fieldset>
       <label class="form-field" for="scenario-vision-prompt">Vision-промпт (опционально)
         <textarea id="scenario-vision-prompt" rows="3" maxlength="4000"></textarea>
         <span class="form-hint">Если задан, после dwell кадр события проверяется облачной vision-моделью (только для камер из CLOUD_VISION_CAMERAS).</span>
@@ -655,6 +662,87 @@ var AIHouseDebugLogic = (function () {
 })();
 </script>
 <script>
+var AIHouseScenarioActionsLogic = (function () {
+  "use strict";
+
+  // Чистая логика действий (каналов доставки) сценария без DOM.
+  // Канонический порядок каналов совпадает с backend: telegram, voice.
+  var CHANNELS = ["telegram", "voice"];
+  var CHANNEL_LABELS = { telegram: "Telegram", voice: "голосом" };
+  var EMPTY_SELECTION_ERROR = "Выберите хотя бы одно действие: Telegram или Голосом";
+
+  function normalizeActions(actions) {
+    if (!Array.isArray(actions)) { return []; }
+    var result = [];
+    CHANNELS.forEach(function (channel) {
+      if (actions.indexOf(channel) !== -1) { result.push(channel); }
+    });
+    return result;
+  }
+
+  function selectedActions(telegramChecked, voiceChecked) {
+    var result = [];
+    if (telegramChecked) { result.push("telegram"); }
+    if (voiceChecked) { result.push("voice"); }
+    return result;
+  }
+
+  // Значения для формы редактирования: actions сценария, а для старого
+  // сценария без actions с action="notify" — Telegram по умолчанию.
+  // Для нового сценария (null) — тоже только Telegram.
+  function resolveScenarioActions(scenario) {
+    if (!scenario || typeof scenario !== "object") { return ["telegram"]; }
+    var normalized = normalizeActions(scenario.actions);
+    if (normalized.length) { return normalized; }
+    if (scenario.action === "notify" || !scenario.action) { return ["telegram"]; }
+    return [];
+  }
+
+  // Значения для карточки: пустые/отсутствующие actions — пусто (formatChannels → «—»).
+  function resolveDisplayActions(scenario) {
+    if (!scenario || typeof scenario !== "object") { return []; }
+    return normalizeActions(scenario.actions);
+  }
+
+  function formatChannels(actions) {
+    var normalized = normalizeActions(actions);
+    if (!normalized.length) { return "—"; }
+    return normalized.map(function (channel) {
+      return CHANNEL_LABELS[channel];
+    }).join(", ");
+  }
+
+  function validateActions(actions) {
+    if (!Array.isArray(actions) || !actions.length) {
+      return EMPTY_SELECTION_ERROR;
+    }
+    var seen = {};
+    for (var i = 0; i < actions.length; i += 1) {
+      var channel = actions[i];
+      if (CHANNELS.indexOf(channel) === -1) {
+        return "Недопустимое действие: " + String(channel);
+      }
+      if (seen[channel]) {
+        return "Действия не должны повторяться";
+      }
+      seen[channel] = true;
+    }
+    return "";
+  }
+
+  return {
+    CHANNELS: CHANNELS,
+    EMPTY_SELECTION_ERROR: EMPTY_SELECTION_ERROR,
+    normalizeActions: normalizeActions,
+    selectedActions: selectedActions,
+    resolveScenarioActions: resolveScenarioActions,
+    resolveDisplayActions: resolveDisplayActions,
+    formatChannels: formatChannels,
+    validateActions: validateActions
+  };
+})();
+</script>
+<script>
 (function () {
   "use strict";
 
@@ -693,7 +781,8 @@ var AIHouseDebugLogic = (function () {
   var scenarioLabelsBox = document.getElementById("scenario-labels");
   var scenarioDwellInput = document.getElementById("scenario-dwell");
   var scenarioCooldownInput = document.getElementById("scenario-cooldown");
-  var scenarioActionSelect = document.getElementById("scenario-action");
+  var scenarioActionTelegramInput = document.getElementById("scenario-action-telegram");
+  var scenarioActionVoiceInput = document.getElementById("scenario-action-voice");
   var scenarioVisionPromptInput = document.getElementById("scenario-vision-prompt");
   var scenarioTemplateInput = document.getElementById("scenario-template");
   var scenarioFormError = document.getElementById("scenario-form-error");
@@ -1400,7 +1489,8 @@ var AIHouseDebugLogic = (function () {
     scenarioEnabledInput.disabled = saving;
     scenarioDwellInput.disabled = saving;
     scenarioCooldownInput.disabled = saving;
-    scenarioActionSelect.disabled = saving;
+    scenarioActionTelegramInput.disabled = saving;
+    scenarioActionVoiceInput.disabled = saving;
     scenarioVisionPromptInput.disabled = saving;
     scenarioTemplateInput.disabled = saving;
     var targetsDisabled = saving || !scenarioOptions;
@@ -1492,6 +1582,13 @@ var AIHouseDebugLogic = (function () {
     timing.textContent = "Dwell: " + formatSeconds(scenario.dwell_seconds)
       + " с · Cooldown: " + formatSeconds(scenario.cooldown_seconds) + " с";
     card.appendChild(timing);
+
+    var channels = document.createElement("div");
+    channels.className = "scenario-meta";
+    channels.textContent = "Уведомления: " + AIHouseScenarioActionsLogic.formatChannels(
+      AIHouseScenarioActionsLogic.resolveDisplayActions(scenario)
+    );
+    card.appendChild(channels);
 
     var vision = document.createElement("div");
     vision.className = "scenario-meta";
@@ -1780,7 +1877,7 @@ var AIHouseDebugLogic = (function () {
     scenarioEnabledInput.checked = scenario ? scenario.enabled !== false : true;
     scenarioDwellInput.value = scenario ? String(scenario.dwell_seconds) : "5";
     scenarioCooldownInput.value = scenario ? String(scenario.cooldown_seconds) : "60";
-    scenarioActionSelect.value = scenario && scenario.action ? scenario.action : "notify";
+    setScenarioActions(AIHouseScenarioActionsLogic.resolveScenarioActions(scenario));
     scenarioVisionPromptInput.value = scenario && typeof scenario.vision_prompt === "string"
       ? scenario.vision_prompt
       : "";
@@ -1807,6 +1904,19 @@ var AIHouseDebugLogic = (function () {
       if (checkbox.checked) { labels.push(checkbox.value); }
     });
     return labels;
+  }
+
+  function selectedScenarioActions() {
+    return AIHouseScenarioActionsLogic.selectedActions(
+      scenarioActionTelegramInput.checked,
+      scenarioActionVoiceInput.checked
+    );
+  }
+
+  function setScenarioActions(actions) {
+    var normalized = AIHouseScenarioActionsLogic.normalizeActions(actions);
+    scenarioActionTelegramInput.checked = normalized.indexOf("telegram") !== -1;
+    scenarioActionVoiceInput.checked = normalized.indexOf("voice") !== -1;
   }
 
   function parseScenarioNumber(input) {
@@ -1844,6 +1954,10 @@ var AIHouseDebugLogic = (function () {
     if (payload.cooldown_seconds < 0 || payload.cooldown_seconds > 86400) {
       return "Cooldown должен быть в диапазоне от 0 до 86400 секунд";
     }
+    var actionsError = AIHouseScenarioActionsLogic.validateActions(payload.actions);
+    if (actionsError) {
+      return actionsError;
+    }
     if (payload.action !== "notify") {
       return "Поддерживается только действие notify";
     }
@@ -1873,7 +1987,8 @@ var AIHouseDebugLogic = (function () {
       labels: selectedScenarioLabels(),
       dwell_seconds: parseScenarioNumber(scenarioDwellInput),
       cooldown_seconds: parseScenarioNumber(scenarioCooldownInput),
-      action: scenarioActionSelect.value,
+      action: "notify",
+      actions: selectedScenarioActions(),
       vision_prompt: visionPrompt ? visionPrompt : null,
       notification_template: template
     };

@@ -1,8 +1,10 @@
 # infra — конфигурация инфраструктуры (production, сервер)
 
 Синхронизированные (очищенные от секретов) конфигурации compose-проекта `ai-house`,
-который работает на домашнем сервере (мини-ПК Intel N150, Debian 13.8, Docker Engine +
-Compose) в каталоге `/srv/ai-house/app`. Общие правила — [AGENTS.md](AGENTS.md);
+который работает на домашнем сервере (мини-ПК Intel Core i3-7100U, 2 ядра/4 потока,
+2.4 ГГц, 8 ГБ RAM (в системе 7,7 GiB, доступно ~5,3 GiB), диск 1,9 ТБ; уточнено
+владельцем 28.12.2026; Debian 13.8, Docker Engine + Compose) в каталоге `/srv/ai-house/app`.
+Общие правила — [AGENTS.md](AGENTS.md);
 фактическое состояние сервера — [../docs/current-state.md](../docs/current-state.md);
 процедура обновления — [../docs/deployment.md](../docs/deployment.md).
 
@@ -10,10 +12,12 @@ Compose) в каталоге `/srv/ai-house/app`. Общие правила — 
 
 | Файл | Назначение |
 |---|---|
-| `compose.yaml` | Production-версия compose-проекта `ai-house`: 7 сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier и vision-scenarios); синхронизирована с серверной версией, задеплоена 27.12.2026 |
+| `compose.yaml` | Production-версия compose-проекта `ai-house`: 7 задеплоенных сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier и vision-scenarios; синхронизирована с серверной версией, задеплоена 27.12.2026) + подготовленный в репозитории `voice-notifier` (ADR-0011, не задеплоен) |
 | `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input); с 27.12.2026 синхронизирован с сервером: `living_room` — main-поток `subtype=0` и явный detect 1280×720 (зоны/переопределение `objects.track` на сервере в пример не дублируются) |
 | `mosquitto/config/mosquitto.conf` | Точная копия серверного конфига Mosquitto 2.0.23 |
 | `mosquitto/config/acl` | ACL: пользователь `frigate`, `topic readwrite frigate/#` |
+| `voice-agent/ai-house-voice-agent.service` | systemd --user юнит хост-агента (`python3 -m ai_house.voice_agent`, пользователь `house`, Unix-сокет) |
+| `voice-agent/README.md` | Установка хост-агента: общий GID 10002, каталог сокета `2770`, `voice-agent.env`, проверка `curl --unix-socket` |
 
 ## Соотношение с сервером
 
@@ -99,6 +103,56 @@ vision-модель (только для камер из `CLOUD_VISION_CAMERAS`,
 `living_room` (`subtype=0`, detect 1280×720) в примере синхронизирован (см.
 `docs/current-state.md`, раздел 7).
 
+## Голосовой контур: хост-агент и voice-notifier (в репозитории, НЕ задеплоено)
+
+- **Хост-агент** `infra/voice-agent/ai-house-voice-agent.service` — systemd --user
+  юнит пользователя `house`: `python3 -m ai_house.voice_agent` (stdlib-only) слушает
+  Unix-сокет `/srv/ai-house/data/voice-agent/agent.sock` (`0660`, каталог `2770`,
+  группа `voice-agent` GID `10002`), управляет Bluetooth-колонкой (`bluetoothctl
+  connect/disconnect/info <MAC>`) и воспроизведением WAV
+  (`pw-play --target=<sink> <tmpfile>` через PipeWire; sink — явно заданный
+  `VOICE_AUDIO_SINK` или `bluez_output` нужного MAC; default sink не используется).
+  Токен — `VOICE_AGENT_TOKEN` в `/srv/ai-house/app/backend/voice-agent.env`
+  (владелец `house`, права `600`; не в git); TCP-порта, D-Bus, `/dev/snd`,
+  `network_mode: host` и docker.sock нет.
+  Установка и проверка — [voice-agent/README.md](voice-agent/README.md).
+- **Сервис `voice-notifier`** (раздел в `compose.yaml`): сборка `./backend` с
+  `Dockerfile.voice` (backend + `torch==2.16.0+cpu` с CPU-индекса PyTorch, без CUDA,
+  `numpy==2.5.5`; модель Silero v5 пишет WAV через stdlib `wave`, дополнительные
+  аудио-библиотеки не нужны), `command: python -m ai_house.voice_notifier`,
+  `depends_on: postgres (healthy)`, `env_file: .env`, тома
+  `/srv/ai-house/models:/models:ro` (модель Silero TTS в образ не входит) и
+  `/srv/ai-house/data/voice-agent:/run/voice-agent` (сокет агента), `group_add: 10002`,
+  `tmpfs: /tmp:128m`, `mem_limit: 1536m` (пик Silero/torch ~743 МиБ по замерам),
+  `cpus: 1.0`, `restart: unless-stopped`, логи json-file 10m×3. `webchat` получил
+  такое же монтирование сокета и `group_add: 10002` (API `alice_connected`).
+  **Порядок включения:**
+  1. Создать на хосте системную группу `voice-agent` (GID `10002`) и каталог сокета
+     с владельцем и правами: `getent group voice-agent || sudo groupadd --system
+     --gid 10002 voice-agent; sudo install -d -m 2770 -o house -g voice-agent
+     /srv/ai-house/data/voice-agent`.
+  2. Создать `/srv/ai-house/app/backend/voice-agent.env` с владельцем `house` и
+     правами `600` (`sudo install -m 600 -o house -g house /dev/null ...`, затем
+     `sudo -u house head -c 0 ...` — см. [voice-agent/README.md](voice-agent/README.md)).
+  3. Установить и запустить user-юнит агента на хосте (`systemctl --user enable --now
+     ai-house-voice-agent`), проверить `GET /v1/status` через Unix-сокет.
+  4. Добавить `VOICE_*` в `.env` (см. `backend/.env.example`; `VOICE_NOTIFY_ENABLED`
+     по умолчанию `false` и в коде, и в примере — включить осознанно после
+     заполнения `VOICE_AGENT_TOKEN`/`VOICE_BLUETOOTH_MAC`) и положить модель
+     `v5_6_ru.pt` в `/srv/ai-house/models/silero/` (права на чтение для контейнера).
+  5. **Сначала собрать новый образ `webchat`**: `docker compose build webchat`.
+     В текущем (старом) образе `webchat` нет миграций 0008/0009, поэтому запускать
+     миграцию из старого образа нельзя — она выполняется только из свежесобранного.
+  6. Применить миграции 0008/0009 из свежесобранного образа:
+     `docker compose run --rm webchat python -m ai_house.migrate`.
+  7. Собрать `voice-notifier` и пересоздать `webchat`:
+     `docker compose up -d --build voice-notifier webchat` (остальные сервисы с
+     общим backend-кодом — `telegram-bot`/`frigate-notifier`/`vision-scenarios` —
+     пересобрать/пересоздать при необходимости, если менялся их код;
+     образы у сервисов отдельные `ai-house-*`).
+  **Локально Docker-сборка не проверялась** (в окружении разработки нет docker/torch) —
+  проверьте `docker compose config -q` и сборку на сервере.
+
 ## Новые переменные окружения (в `.env` на сервере)
 
 PostgreSQL (см. [../backend/.env.example](../backend/.env.example), там же значения по умолчанию):
@@ -136,6 +190,36 @@ Frigate-notifier (имена по постановке этапа; актуал�
 
 Для vision-проверки дополнительно используются `CLOUD_VISION_CAMERAS` (allowlist камер)
 и `LLM_API_KEY`/`LLM_*`; для доставки — `TELEGRAM_BOT_TOKEN` и `TELEGRAM_ALLOWED_USER_IDS`.
+Telegram теперь не обязателен для запуска `vision-scenarios`: без токена/allowlist
+воркер продолжает работать, voice-only сценарии доставляются, а telegram-доставки
+помечаются `failed/telegram_not_configured` (или пропускаются с записью в debug_log,
+если получателей нет).
+
+Голосовые уведомления (`voice-notifier` и хост-агент; актуальные значения по умолчанию
+и описания — в [../backend/.env.example](../backend/.env.example)):
+
+- `VOICE_NOTIFY_ENABLED` (`false` по умолчанию и в коде, и в `.env.example`),
+  `VOICE_NOTIFY_POLL_SECONDS` (`2.0`, 0.5..60)
+- `VOICE_AGENT_SOCKET` (`/run/voice-agent/agent.sock` в контейнере),
+  `VOICE_AGENT_TOKEN` (секрет, обязателен при `VOICE_NOTIFY_ENABLED=true`),
+  `VOICE_AGENT_TIMEOUT_SECONDS` (`45.0` — больше суммы connect 15 с + ожидания
+  sink 15 с агента), `VOICE_AGENT_PLAY_TIMEOUT_SECONDS` (`120.0`)
+- `VOICE_BLUETOOTH_MAC` (обязателен при включении), `VOICE_AUDIO_SINK` (опционально;
+  пусто — поиск `bluez_output` по MAC, default sink не используется)
+- `VOICE_TTS_MODEL_ID` (`v5_6_ru`), `VOICE_TTS_MODEL_PATH`
+  (`/models/silero/v5_6_ru.pt`), `VOICE_TTS_SPEAKER` (`baya`),
+  `VOICE_TTS_SAMPLE_RATE` (`48000`), `VOICE_TTS_THREADS` (`1`),
+  `VOICE_TTS_MAX_TEXT_LENGTH` (`500`)
+- `VOICE_DELIVERY_MAX_ATTEMPTS` (`5`), `VOICE_DELIVERY_MAX_AGE_SECONDS` (`300`)
+- `VOICE_MAX_WAV_BYTES` (`10485760`), `VOICE_MAX_WAV_DURATION_SECONDS` (`60.0`) —
+  лимиты WAV воркера
+- на хосте в `voice-agent.env` дополнительно: `VOICE_AGENT_SOCKET=/srv/ai-house/data/voice-agent/agent.sock`,
+  те же `VOICE_AGENT_TOKEN`/`VOICE_BLUETOOTH_MAC`/`VOICE_AUDIO_SINK`, опциональные
+  таймауты/лимиты агента (`VOICE_AGENT_CONNECT_TIMEOUT_SECONDS` — 15 с на
+  `bluetoothctl connect/disconnect` и до 15 с на ожидание sink; его сумма должна
+  быть меньше клиентского `VOICE_AGENT_TIMEOUT_SECONDS`; `VOICE_AGENT_MAX_WAV_BYTES`/
+  `VOICE_AGENT_MAX_DURATION_SECONDS` должны быть >= лимитов воркера; см.
+  [voice-agent/README.md](voice-agent/README.md)).
 
 ## Порядок внедрения этапа на сервере (выполнен 26.12.2026; оставлен как справка для подобных изменений)
 

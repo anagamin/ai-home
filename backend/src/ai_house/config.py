@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ai_house.intents import LIVING_ROOM, OUTDOOR
+from ai_house.voice_tts import (
+    VOICE_TTS_MODEL_ID_PATTERN,
+    VOICE_TTS_SAMPLE_RATES,
+    VOICE_TTS_SPEAKER_PATTERN,
+)
 
 _MIN_PASSWORD_LENGTH = 12
 _MIN_SECRET_LENGTH = 32
@@ -94,6 +100,45 @@ _DEFAULT_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS = 300.0
 _MIN_DEBUG_LOG_RETENTION_DAYS = 1
 _MAX_DEBUG_LOG_RETENTION_DAYS = 365
 _DEFAULT_DEBUG_LOG_RETENTION_DAYS = 30
+_DEFAULT_VOICE_AGENT_SOCKET = "/run/voice-agent/agent.sock"
+# Клиентский таймаут должен покрывать connect (15 с) + ожидание sink (15 с) агента.
+_DEFAULT_VOICE_AGENT_TIMEOUT_SECONDS = 45.0
+_DEFAULT_VOICE_AGENT_PLAY_TIMEOUT_SECONDS = 120.0
+_MIN_VOICE_AGENT_TIMEOUT_SECONDS = 0.1
+_MAX_VOICE_AGENT_TIMEOUT_SECONDS = 300.0
+_MIN_VOICE_AGENT_PLAY_TIMEOUT_SECONDS = 0.1
+_MAX_VOICE_AGENT_PLAY_TIMEOUT_SECONDS = 600.0
+_DEFAULT_VOICE_MAX_WAV_BYTES = 10 * 1024 * 1024
+_MIN_VOICE_MAX_WAV_BYTES = 1024
+_MAX_VOICE_MAX_WAV_BYTES = 100 * 1024 * 1024
+_DEFAULT_VOICE_MAX_WAV_DURATION_SECONDS = 60.0
+_MIN_VOICE_MAX_WAV_DURATION_SECONDS = 0.5
+_MAX_VOICE_MAX_WAV_DURATION_SECONDS = 600.0
+_DEFAULT_VOICE_NOTIFY_ENABLED = False
+_MIN_VOICE_NOTIFY_POLL_SECONDS = 0.5
+_MAX_VOICE_NOTIFY_POLL_SECONDS = 60.0
+_DEFAULT_VOICE_NOTIFY_POLL_SECONDS = 2.0
+_MAC_PATTERN = r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$"
+_MAC_RE = re.compile(_MAC_PATTERN)
+_SINK_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_SPEAKER_RE = re.compile(VOICE_TTS_SPEAKER_PATTERN)
+_MODEL_ID_RE = re.compile(VOICE_TTS_MODEL_ID_PATTERN)
+_DEFAULT_VOICE_TTS_MODEL_ID = "v5_6_ru"
+_DEFAULT_VOICE_TTS_MODEL_PATH = "/models/silero/v5_6_ru.pt"
+_DEFAULT_VOICE_TTS_SPEAKER = "baya"
+_DEFAULT_VOICE_TTS_SAMPLE_RATE = 48000
+_MIN_VOICE_TTS_THREADS = 1
+_MAX_VOICE_TTS_THREADS = 16
+_DEFAULT_VOICE_TTS_THREADS = 1
+_MIN_VOICE_TTS_MAX_TEXT_LENGTH = 1
+_MAX_VOICE_TTS_MAX_TEXT_LENGTH = 5000
+_DEFAULT_VOICE_TTS_MAX_TEXT_LENGTH = 500
+_MIN_VOICE_DELIVERY_MAX_ATTEMPTS = 1
+_MAX_VOICE_DELIVERY_MAX_ATTEMPTS = 20
+_DEFAULT_VOICE_DELIVERY_MAX_ATTEMPTS = 5
+_MIN_VOICE_DELIVERY_MAX_AGE_SECONDS = 10.0
+_MAX_VOICE_DELIVERY_MAX_AGE_SECONDS = 86400.0
+_DEFAULT_VOICE_DELIVERY_MAX_AGE_SECONDS = 300.0
 
 
 class SettingsError(ValueError):
@@ -172,6 +217,24 @@ class Settings:
     vision_scenarios_dwell_gap_seconds: float = _DEFAULT_VISION_SCENARIOS_DWELL_GAP_SECONDS
     vision_scenarios_snapshot_wait_seconds: float = _DEFAULT_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS
     debug_log_retention_days: int = _DEFAULT_DEBUG_LOG_RETENTION_DAYS
+    voice_agent_socket: str = _DEFAULT_VOICE_AGENT_SOCKET
+    voice_agent_token: str = ""  # секрет: не логируется, пусто — без заголовка
+    voice_agent_timeout_seconds: float = _DEFAULT_VOICE_AGENT_TIMEOUT_SECONDS
+    voice_agent_play_timeout_seconds: float = _DEFAULT_VOICE_AGENT_PLAY_TIMEOUT_SECONDS
+    voice_notify_enabled: bool = _DEFAULT_VOICE_NOTIFY_ENABLED
+    voice_notify_poll_seconds: float = _DEFAULT_VOICE_NOTIFY_POLL_SECONDS
+    voice_bluetooth_mac: str = ""  # MAC колонки (нужен хост-агенту и проверке конфига)
+    voice_audio_sink: str = ""  # опционально: имя sink PipeWire (пусто — найти bluez)
+    voice_tts_model_id: str = _DEFAULT_VOICE_TTS_MODEL_ID
+    voice_tts_model_path: str = _DEFAULT_VOICE_TTS_MODEL_PATH
+    voice_tts_speaker: str = _DEFAULT_VOICE_TTS_SPEAKER
+    voice_tts_sample_rate: int = _DEFAULT_VOICE_TTS_SAMPLE_RATE
+    voice_tts_threads: int = _DEFAULT_VOICE_TTS_THREADS
+    voice_tts_max_text_length: int = _DEFAULT_VOICE_TTS_MAX_TEXT_LENGTH
+    voice_delivery_max_attempts: int = _DEFAULT_VOICE_DELIVERY_MAX_ATTEMPTS
+    voice_delivery_max_age_seconds: float = _DEFAULT_VOICE_DELIVERY_MAX_AGE_SECONDS
+    voice_max_wav_bytes: int = _DEFAULT_VOICE_MAX_WAV_BYTES
+    voice_max_wav_duration_seconds: float = _DEFAULT_VOICE_MAX_WAV_DURATION_SECONDS
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -418,6 +481,125 @@ class Settings:
             _MAX_DEBUG_LOG_RETENTION_DAYS,
         )
 
+        voice_agent_socket = (
+            source.get("VOICE_AGENT_SOCKET", "").strip() or _DEFAULT_VOICE_AGENT_SOCKET
+        )
+        if not voice_agent_socket.startswith("/") or any(
+            ch.isspace() or not ch.isprintable() for ch in voice_agent_socket
+        ):
+            raise SettingsError(
+                "VOICE_AGENT_SOCKET должен быть абсолютным путём к Unix-сокету без пробелов"
+            )
+        voice_agent_token = source.get("VOICE_AGENT_TOKEN", "").strip()
+        if voice_agent_token:
+            _validate_ascii_secret(voice_agent_token, "VOICE_AGENT_TOKEN")
+        voice_agent_timeout = _parse_float_range(
+            source.get("VOICE_AGENT_TIMEOUT_SECONDS", ""),
+            _DEFAULT_VOICE_AGENT_TIMEOUT_SECONDS,
+            "VOICE_AGENT_TIMEOUT_SECONDS",
+            _MIN_VOICE_AGENT_TIMEOUT_SECONDS,
+            _MAX_VOICE_AGENT_TIMEOUT_SECONDS,
+        )
+        voice_agent_play_timeout = _parse_float_range(
+            source.get("VOICE_AGENT_PLAY_TIMEOUT_SECONDS", ""),
+            _DEFAULT_VOICE_AGENT_PLAY_TIMEOUT_SECONDS,
+            "VOICE_AGENT_PLAY_TIMEOUT_SECONDS",
+            _MIN_VOICE_AGENT_PLAY_TIMEOUT_SECONDS,
+            _MAX_VOICE_AGENT_PLAY_TIMEOUT_SECONDS,
+        )
+
+        voice_notify_enabled = _parse_bool(
+            source.get("VOICE_NOTIFY_ENABLED", ""), "VOICE_NOTIFY_ENABLED"
+        )
+        voice_notify_poll = _parse_float_range(
+            source.get("VOICE_NOTIFY_POLL_SECONDS", ""),
+            _DEFAULT_VOICE_NOTIFY_POLL_SECONDS,
+            "VOICE_NOTIFY_POLL_SECONDS",
+            _MIN_VOICE_NOTIFY_POLL_SECONDS,
+            _MAX_VOICE_NOTIFY_POLL_SECONDS,
+        )
+        voice_bluetooth_mac = source.get("VOICE_BLUETOOTH_MAC", "").strip()
+        if voice_bluetooth_mac:
+            if _MAC_RE.fullmatch(voice_bluetooth_mac) is None:
+                raise SettingsError("VOICE_BLUETOOTH_MAC должен быть в формате AA:BB:CC:DD:EE:FF")
+            voice_bluetooth_mac = voice_bluetooth_mac.upper()
+        voice_audio_sink = source.get("VOICE_AUDIO_SINK", "").strip()
+        if voice_audio_sink and _SINK_RE.fullmatch(voice_audio_sink) is None:
+            raise SettingsError("VOICE_AUDIO_SINK: недопустимое имя sink")
+        voice_tts_model_id = (
+            source.get("VOICE_TTS_MODEL_ID", "").strip() or _DEFAULT_VOICE_TTS_MODEL_ID
+        )
+        if _MODEL_ID_RE.fullmatch(voice_tts_model_id) is None:
+            raise SettingsError("VOICE_TTS_MODEL_ID: недопустимый идентификатор модели")
+        voice_tts_model_path = (
+            source.get("VOICE_TTS_MODEL_PATH", "").strip() or _DEFAULT_VOICE_TTS_MODEL_PATH
+        )
+        if not voice_tts_model_path.startswith("/") or any(
+            ch.isspace() or not ch.isprintable() for ch in voice_tts_model_path
+        ):
+            raise SettingsError("VOICE_TTS_MODEL_PATH должен быть абсолютным путём без пробелов")
+        voice_tts_speaker = (
+            source.get("VOICE_TTS_SPEAKER", "").strip() or _DEFAULT_VOICE_TTS_SPEAKER
+        )
+        if _SPEAKER_RE.fullmatch(voice_tts_speaker) is None:
+            raise SettingsError("VOICE_TTS_SPEAKER: недопустимый идентификатор голоса")
+        voice_tts_sample_rate = _parse_int_range(
+            source.get("VOICE_TTS_SAMPLE_RATE", ""),
+            _DEFAULT_VOICE_TTS_SAMPLE_RATE,
+            "VOICE_TTS_SAMPLE_RATE",
+            min(VOICE_TTS_SAMPLE_RATES),
+            max(VOICE_TTS_SAMPLE_RATES),
+        )
+        if voice_tts_sample_rate not in VOICE_TTS_SAMPLE_RATES:
+            raise SettingsError("VOICE_TTS_SAMPLE_RATE должен быть одним из: 8000, 24000, 48000")
+        voice_tts_threads = _parse_int_range(
+            source.get("VOICE_TTS_THREADS", ""),
+            _DEFAULT_VOICE_TTS_THREADS,
+            "VOICE_TTS_THREADS",
+            _MIN_VOICE_TTS_THREADS,
+            _MAX_VOICE_TTS_THREADS,
+        )
+        voice_tts_max_text_length = _parse_int_range(
+            source.get("VOICE_TTS_MAX_TEXT_LENGTH", ""),
+            _DEFAULT_VOICE_TTS_MAX_TEXT_LENGTH,
+            "VOICE_TTS_MAX_TEXT_LENGTH",
+            _MIN_VOICE_TTS_MAX_TEXT_LENGTH,
+            _MAX_VOICE_TTS_MAX_TEXT_LENGTH,
+        )
+        voice_delivery_max_attempts = _parse_int_range(
+            source.get("VOICE_DELIVERY_MAX_ATTEMPTS", ""),
+            _DEFAULT_VOICE_DELIVERY_MAX_ATTEMPTS,
+            "VOICE_DELIVERY_MAX_ATTEMPTS",
+            _MIN_VOICE_DELIVERY_MAX_ATTEMPTS,
+            _MAX_VOICE_DELIVERY_MAX_ATTEMPTS,
+        )
+        voice_delivery_max_age = _parse_float_range(
+            source.get("VOICE_DELIVERY_MAX_AGE_SECONDS", ""),
+            _DEFAULT_VOICE_DELIVERY_MAX_AGE_SECONDS,
+            "VOICE_DELIVERY_MAX_AGE_SECONDS",
+            _MIN_VOICE_DELIVERY_MAX_AGE_SECONDS,
+            _MAX_VOICE_DELIVERY_MAX_AGE_SECONDS,
+        )
+        voice_max_wav_bytes = _parse_int_range(
+            source.get("VOICE_MAX_WAV_BYTES", ""),
+            _DEFAULT_VOICE_MAX_WAV_BYTES,
+            "VOICE_MAX_WAV_BYTES",
+            _MIN_VOICE_MAX_WAV_BYTES,
+            _MAX_VOICE_MAX_WAV_BYTES,
+        )
+        voice_max_wav_duration = _parse_float_range(
+            source.get("VOICE_MAX_WAV_DURATION_SECONDS", ""),
+            _DEFAULT_VOICE_MAX_WAV_DURATION_SECONDS,
+            "VOICE_MAX_WAV_DURATION_SECONDS",
+            _MIN_VOICE_MAX_WAV_DURATION_SECONDS,
+            _MAX_VOICE_MAX_WAV_DURATION_SECONDS,
+        )
+        if voice_notify_enabled:
+            if not voice_agent_token:
+                raise SettingsError("VOICE_AGENT_TOKEN обязателен при VOICE_NOTIFY_ENABLED=true")
+            if not voice_bluetooth_mac:
+                raise SettingsError("VOICE_BLUETOOTH_MAC обязателен при VOICE_NOTIFY_ENABLED=true")
+
         return cls(
             webchat_password=password,
             webchat_session_secret=secret,
@@ -465,6 +647,24 @@ class Settings:
             vision_scenarios_dwell_gap_seconds=vision_scenarios_dwell_gap,
             vision_scenarios_snapshot_wait_seconds=vision_scenarios_snapshot_wait,
             debug_log_retention_days=debug_log_retention_days,
+            voice_agent_socket=voice_agent_socket,
+            voice_agent_token=voice_agent_token,
+            voice_agent_timeout_seconds=voice_agent_timeout,
+            voice_agent_play_timeout_seconds=voice_agent_play_timeout,
+            voice_notify_enabled=voice_notify_enabled,
+            voice_notify_poll_seconds=voice_notify_poll,
+            voice_bluetooth_mac=voice_bluetooth_mac,
+            voice_audio_sink=voice_audio_sink,
+            voice_tts_model_id=voice_tts_model_id,
+            voice_tts_model_path=voice_tts_model_path,
+            voice_tts_speaker=voice_tts_speaker,
+            voice_tts_sample_rate=voice_tts_sample_rate,
+            voice_tts_threads=voice_tts_threads,
+            voice_tts_max_text_length=voice_tts_max_text_length,
+            voice_delivery_max_attempts=voice_delivery_max_attempts,
+            voice_delivery_max_age_seconds=voice_delivery_max_age,
+            voice_max_wav_bytes=voice_max_wav_bytes,
+            voice_max_wav_duration_seconds=voice_max_wav_duration,
         )
 
 

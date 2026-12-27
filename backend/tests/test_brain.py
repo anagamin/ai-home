@@ -333,7 +333,7 @@ def test_llm_set_watch_home_disables() -> None:
 
 
 def test_llm_get_home_states_answers_question() -> None:
-    states = InMemoryStateStore({"watch_home": True})
+    states = InMemoryStateStore({"watch_home": True, "alice_connected": False})
     ai = FakeAIProvider(
         [
             call_turn(tool_call("get_home_states", "{}")),

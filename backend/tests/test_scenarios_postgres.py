@@ -7,15 +7,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import uuid
 from urllib.parse import unquote, urlparse
 
+import asyncpg
 import pytest
 from conftest import make_settings
 from scenario_store_contract import CONTRACT_CHECKS, ContractClock
 
 from ai_house.db import Database
-from ai_house.migrate import apply_migrations
+from ai_house.migrate import apply_migrations, load_migrations
 from ai_house.scenarios import PostgresScenarioStore
 
 pytestmark = pytest.mark.postgres
@@ -76,6 +79,8 @@ async def _run_contract(dsn: str) -> None:
         await _drop_tables(database)
         applied = await apply_migrations(database)
         assert "0006_camera_scenarios" in applied
+        assert "0008_voice_delivery_channels" in applied
+        assert "0009_alice_connection_state" in applied
         store = PostgresScenarioStore(database)
         for name, check in CONTRACT_CHECKS:
             await _truncate_scenario_tables(database)
@@ -94,3 +99,137 @@ async def _run_contract(dsn: str) -> None:
 def test_postgres_scenario_store_contract() -> None:
     dsn = _dsn_or_skip()
     asyncio.run(_run_contract(dsn))
+
+
+async def _apply_only(database: Database, versions: list[str]) -> None:
+    migrations = load_migrations()
+    pool = await database.get_pool()
+    async with pool.acquire() as connection:
+        for version in versions:
+            await connection.execute(migrations[version])
+
+
+async def _run_migration_0008_on_existing(dsn: str) -> None:
+    database = Database(_settings_from_dsn(dsn))
+    try:
+        await _drop_tables(database)
+        await _apply_only(
+            database,
+            [
+                "0001_app_states",
+                "0002_frigate_notifications",
+                "0003_delivery_status_default",
+                "0004_notification_episodes",
+                "0005_episode_safety",
+                "0006_camera_scenarios",
+                "0007_debug_logs",
+            ],
+        )
+        pool = await database.get_pool()
+        notify_id = uuid.uuid4()
+        counter_id = uuid.uuid4()
+        incident_id = uuid.uuid4()
+        async with pool.acquire() as connection:
+            await connection.execute(
+                "INSERT INTO camera_scenarios "
+                "(id, name, camera, zone, labels, dwell_seconds, cooldown_seconds, action) "
+                "VALUES ($1, 'notify', 'living_room', 'indoor', ARRAY['person'], 10, 0, 'notify')",
+                notify_id,
+            )
+            await connection.execute(
+                "INSERT INTO camera_scenarios "
+                "(id, name, camera, zone, labels, dwell_seconds, cooldown_seconds, action) "
+                "VALUES ($1, 'counter', 'living_room', 'indoor', ARRAY['person'], 10, 0, $2)",
+                counter_id,
+                "counter",
+            )
+            await connection.execute(
+                "INSERT INTO camera_scenario_incidents "
+                "(id, scenario_id, scenario_version, event_id, camera, zone, label, "
+                "first_seen_at, last_seen_at, status) "
+                "VALUES ($1, $2, 1, 'evt-old', 'living_room', 'indoor', 'person', "
+                "now(), now(), 'confirmed')",
+                incident_id,
+                notify_id,
+            )
+            await connection.execute(
+                "INSERT INTO camera_scenario_deliveries (incident_id, channel, chat_id) "
+                "VALUES ($1, 'telegram', 111)",
+                incident_id,
+            )
+
+        await _apply_only(
+            database,
+            ["0008_voice_delivery_channels", "0009_alice_connection_state"],
+        )
+        async with pool.acquire() as connection:
+            channels_notify = await connection.fetchval(
+                "SELECT delivery_channels FROM camera_scenarios WHERE id = $1", notify_id
+            )
+            channels_counter = await connection.fetchval(
+                "SELECT delivery_channels FROM camera_scenarios WHERE id = $1", counter_id
+            )
+            assert channels_notify == ["telegram"]
+            assert channels_counter == []
+
+            existing = await connection.fetchrow(
+                "SELECT id, channel, chat_id, status FROM camera_scenario_deliveries "
+                "WHERE incident_id = $1",
+                incident_id,
+            )
+            assert existing is not None
+            assert isinstance(existing["id"], uuid.UUID)
+            assert existing["channel"] == "telegram"
+            assert existing["chat_id"] == 111
+            assert existing["status"] == "pending"
+
+            await connection.execute(
+                "INSERT INTO camera_scenario_deliveries (id, incident_id, channel, chat_id) "
+                "VALUES ($1, $2, 'voice', NULL)",
+                uuid.uuid4(),
+                incident_id,
+            )
+            with pytest.raises(asyncpg.UniqueViolationError):
+                await connection.execute(
+                    "INSERT INTO camera_scenario_deliveries (incident_id, channel, chat_id) "
+                    "VALUES ($1, 'voice', NULL)",
+                    incident_id,
+                )
+            with pytest.raises(asyncpg.CheckViolationError):
+                await connection.execute(
+                    "INSERT INTO camera_scenario_deliveries (incident_id, channel, chat_id) "
+                    "VALUES ($1, 'voice', 111)",
+                    incident_id,
+                )
+            with pytest.raises(asyncpg.CheckViolationError):
+                await connection.execute(
+                    "INSERT INTO camera_scenario_deliveries (incident_id, channel, chat_id) "
+                    "VALUES ($1, 'telegram', NULL)",
+                    incident_id,
+                )
+            with pytest.raises(asyncpg.CheckViolationError):
+                await connection.execute(
+                    "UPDATE camera_scenarios SET delivery_channels = ARRAY['sms'] WHERE id = $1",
+                    notify_id,
+                )
+            with pytest.raises(asyncpg.CheckViolationError):
+                await connection.execute(
+                    "UPDATE camera_scenarios SET delivery_channels = '{}'::text[] WHERE id = $1",
+                    notify_id,
+                )
+            alice_value = await connection.fetchval(
+                "SELECT value FROM app_states WHERE key = 'alice_connected'"
+            )
+            assert alice_value is not None
+            parsed_alice = json.loads(alice_value) if isinstance(alice_value, str) else alice_value
+            assert parsed_alice is False
+    finally:
+        try:
+            await _drop_tables(database)
+        finally:
+            await database.close()
+
+
+def test_postgres_migration_0008_upgrades_existing_data() -> None:
+    dsn = _dsn_or_skip()
+    asyncio.run(_run_migration_0008_on_existing(dsn))

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 
+import pytest
 from conftest import (
     DEFAULT_TEST_STATES,
     TEST_PASSWORD,
     FakeAIProvider,
     FakeCameraGateway,
+    FakeVoiceAgentGateway,
     call_turn,
     login,
     make_client,
@@ -18,6 +21,7 @@ from conftest import (
 )
 
 from ai_house.conversations import ConversationStore
+from ai_house.debug_log import InMemoryDebugLogStore
 from ai_house.frigate import (
     CameraFrame,
     CameraUnavailableError,
@@ -26,6 +30,11 @@ from ai_house.frigate import (
 )
 from ai_house.security import COOKIE_NAME
 from ai_house.states import InMemoryStateStore, StatesUnavailableError
+from ai_house.voice_client import (
+    VoiceAgentConnectionError,
+    VoiceAgentProtocolError,
+    VoiceAgentUnavailableError,
+)
 
 
 def test_health() -> None:
@@ -249,17 +258,21 @@ def test_states_without_cookie_401() -> None:
     assert make_client().get("/api/states").status_code == 401
     response = make_client().patch("/api/states/watch_home", json={"value": True})
     assert response.status_code == 401
+    alice = make_client().patch("/api/states/alice_connected", json={"value": True})
+    assert alice.status_code == 401
 
 
 def test_get_states_ok() -> None:
-    client = make_client()
+    gateway = FakeVoiceAgentGateway()
+    client = make_client(voice_agent=gateway)
     login(client)
     response = client.get("/api/states")
     assert response.status_code == 200
     body = response.json()
-    assert len(body["states"]) == 1
-    item = body["states"][0]
-    assert item["key"] == "watch_home"
+    assert len(body["states"]) == 2
+    assert [item["key"] for item in body["states"]] == ["watch_home", "alice_connected"]
+    items = {item["key"]: item for item in body["states"]}
+    item = items["watch_home"]
     assert item["value_type"] == "boolean"
     assert item["value"] is False
     assert item["title"] == "Слежение за домом"
@@ -267,6 +280,15 @@ def test_get_states_ok() -> None:
     # updated_at — ISO 8601 с UTC-смещением
     assert datetime.fromisoformat(item["updated_at"]).utcoffset() is not None
     assert item["updated_at"].endswith("+00:00")
+
+    alice = items["alice_connected"]
+    assert alice["value_type"] == "boolean"
+    assert alice["value"] is False
+    assert alice["title"] == "Подключение к Алисе"
+    assert "Bluetooth" in alice["description"]
+    # GET /api/states не обращается к голосовому агенту.
+    assert gateway.status_calls == 0
+    assert gateway.set_connected_calls == []
 
 
 def test_patch_state_true_and_false() -> None:
@@ -371,6 +393,207 @@ def test_health_independent_of_store() -> None:
     client = make_client(states=store)
     assert client.get("/api/health").status_code == 200
     assert client.get("/api/health").json() == {"status": "ok"}
+
+
+# --- Состояние alice_connected: голосовой хост-агент ---
+
+
+def test_patch_alice_connected_success_and_debug_log() -> None:
+    gateway = FakeVoiceAgentGateway(connected=False)
+    store = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    debug_logs = InMemoryDebugLogStore()
+    client = make_client(states=store, voice_agent=gateway, debug_logs=debug_logs)
+    login(client)
+    response = client.patch("/api/states/alice_connected", json={"value": True})
+    assert response.status_code == 200
+    item = response.json()["state"]
+    assert item["key"] == "alice_connected"
+    assert item["value"] is True
+    assert gateway.set_connected_calls == [True]
+    assert gateway.connected is True
+    assert asyncio.run(store.get_state("alice_connected")).value is True
+
+    entries = asyncio.run(debug_logs.list(limit=50))
+    changed = [entry for entry in entries if entry.message == "alice_connected_changed"]
+    assert len(changed) == 1
+    assert changed[0].level == "info"
+    assert changed[0].details == {"key": "alice_connected", "alice_connected": True}
+
+
+def test_patch_alice_connected_idempotent_true_false() -> None:
+    gateway = FakeVoiceAgentGateway(connected=False)
+    store = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    client = make_client(states=store, voice_agent=gateway)
+    login(client)
+    for desired in (True, True, False, False):
+        response = client.patch("/api/states/alice_connected", json={"value": desired})
+        assert response.status_code == 200
+        assert response.json()["state"]["value"] is desired
+    assert gateway.set_connected_calls == [True, True, False, False]
+    assert asyncio.run(store.get_state("alice_connected")).value is False
+
+
+def test_patch_alice_connected_agent_unavailable_503_db_unchanged() -> None:
+    gateway = FakeVoiceAgentGateway(
+        set_connected_error=VoiceAgentUnavailableError("секретный путь сокета")
+    )
+    store = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    client = make_client(states=store, voice_agent=gateway)
+    login(client)
+    response = client.patch("/api/states/alice_connected", json={"value": True})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Голосовой агент недоступен"}
+    assert "секретный путь сокета" not in response.text
+    assert gateway.set_connected_calls == [True]
+    assert asyncio.run(store.get_state("alice_connected")).value is False
+
+
+def test_patch_alice_connected_protocol_error_502_db_unchanged() -> None:
+    gateway = FakeVoiceAgentGateway(
+        set_connected_error=VoiceAgentProtocolError("несовместимый протокол")
+    )
+    store = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    client = make_client(states=store, voice_agent=gateway)
+    login(client)
+    response = client.patch("/api/states/alice_connected", json={"value": True})
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Голосовой агент вернул некорректный ответ"}
+    assert "протокол" not in response.text
+    assert asyncio.run(store.get_state("alice_connected")).value is False
+
+
+@pytest.mark.parametrize(
+    ("desired", "message"),
+    [
+        (True, "Не удалось подключить колонку «Алиса»"),
+        (False, "Не удалось отключить колонку «Алиса»"),
+    ],
+)
+def test_patch_alice_connected_agent_rejected_409_db_unchanged(desired: bool, message: str) -> None:
+    initial = not desired
+    gateway = FakeVoiceAgentGateway(
+        connected=initial,
+        set_connected_error=VoiceAgentConnectionError("агент вернул 409"),
+    )
+    store = InMemoryStateStore({**DEFAULT_TEST_STATES, "alice_connected": initial})
+    client = make_client(states=store, voice_agent=gateway)
+    login(client)
+    response = client.patch("/api/states/alice_connected", json={"value": desired})
+    assert response.status_code == 409
+    assert response.json() == {"detail": message}
+    assert gateway.set_connected_calls == [desired]
+    assert asyncio.run(store.get_state("alice_connected")).value is initial
+
+
+@pytest.mark.parametrize(
+    ("desired", "message"),
+    [
+        (True, "Не удалось подключить колонку «Алиса»"),
+        (False, "Не удалось отключить колонку «Алиса»"),
+    ],
+)
+def test_patch_alice_connected_connected_mismatch_409_db_unchanged(
+    desired: bool, message: str
+) -> None:
+    initial = not desired
+    gateway = FakeVoiceAgentGateway(connected=initial, result_connected=initial)
+    store = InMemoryStateStore({**DEFAULT_TEST_STATES, "alice_connected": initial})
+    client = make_client(states=store, voice_agent=gateway)
+    login(client)
+    response = client.patch("/api/states/alice_connected", json={"value": desired})
+    assert response.status_code == 409
+    assert response.json() == {"detail": message}
+    assert gateway.set_connected_calls == [desired]
+    assert asyncio.run(store.get_state("alice_connected")).value is initial
+
+
+def test_patch_alice_connected_store_read_error_503_agent_not_called() -> None:
+    store = InMemoryStateStore(
+        dict(DEFAULT_TEST_STATES), failure=StatesUnavailableError("БД недоступна")
+    )
+    gateway = FakeVoiceAgentGateway()
+    client = make_client(states=store, voice_agent=gateway)
+    login(client)
+    response = client.patch("/api/states/alice_connected", json={"value": True})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Хранилище состояний недоступно"}
+    assert gateway.set_connected_calls == []
+
+
+class FailSetStateStore(InMemoryStateStore):
+    """get_state работает, set_boolean для выбранного ключа падает."""
+
+    def __init__(self, values, fail_key: str) -> None:
+        super().__init__(values)
+        self._fail_key = fail_key
+
+    async def set_boolean(self, key: str, value: bool):
+        if key == self._fail_key:
+            raise StatesUnavailableError("запись не удалась")
+        return await super().set_boolean(key, value)
+
+
+def test_patch_alice_connected_store_write_error_compensates_503() -> None:
+    gateway = FakeVoiceAgentGateway(connected=False)
+    store = FailSetStateStore(dict(DEFAULT_TEST_STATES), "alice_connected")
+    debug_logs = InMemoryDebugLogStore()
+    client = make_client(states=store, voice_agent=gateway, debug_logs=debug_logs)
+    login(client)
+    response = client.patch("/api/states/alice_connected", json={"value": True})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Хранилище состояний недоступно"}
+    # Агент сначала включил, затем компенсирующе вернул предыдущее false.
+    assert gateway.set_connected_calls == [True, False]
+    assert gateway.connected is False
+    assert store._values["alice_connected"] is False
+    entries = asyncio.run(debug_logs.list(limit=50))
+    messages = [entry.message for entry in entries]
+    assert "alice_connected_store_failed" in messages
+    assert "alice_connected_compensated" in messages
+    assert "запись не удалась" not in str([entry.details for entry in entries])
+
+
+def test_patch_alice_connected_compensation_failure_still_503() -> None:
+    gateway = FakeVoiceAgentGateway(
+        connected=False,
+        set_connected_errors=[None, VoiceAgentUnavailableError("компенсация не удалась")],
+    )
+    store = FailSetStateStore(dict(DEFAULT_TEST_STATES), "alice_connected")
+    debug_logs = InMemoryDebugLogStore()
+    client = make_client(states=store, voice_agent=gateway, debug_logs=debug_logs)
+    login(client)
+    response = client.patch("/api/states/alice_connected", json={"value": True})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Хранилище состояний недоступно"}
+    assert gateway.set_connected_calls == [True, False]
+    entries = asyncio.run(debug_logs.list(limit=50))
+    failed = [e for e in entries if e.message == "alice_connected_compensation_failed"]
+    assert len(failed) == 1
+    assert failed[0].details["error_type"] == "VoiceAgentUnavailableError"
+
+
+def test_patch_alice_connected_store_write_error_no_compensation_if_same() -> None:
+    gateway = FakeVoiceAgentGateway(connected=False)
+    store = FailSetStateStore(dict(DEFAULT_TEST_STATES), "alice_connected")
+    client = make_client(states=store, voice_agent=gateway)
+    login(client)
+    response = client.patch("/api/states/alice_connected", json={"value": False})
+    assert response.status_code == 503
+    # Предыдущее значение совпадало с запрошенным — компенсация не нужна.
+    assert gateway.set_connected_calls == [False]
+
+
+def test_patch_watch_home_does_not_call_voice_agent() -> None:
+    gateway = FakeVoiceAgentGateway()
+    store = InMemoryStateStore(dict(DEFAULT_TEST_STATES))
+    client = make_client(states=store, voice_agent=gateway)
+    login(client)
+    response = client.patch("/api/states/watch_home", json={"value": True})
+    assert response.status_code == 200
+    assert response.json()["state"]["value"] is True
+    assert gateway.set_connected_calls == []
+    assert gateway.status_calls == 0
+    assert asyncio.run(store.get_state("alice_connected")).value is False
 
 
 # --- Камеры: GET /api/cameras и кадр камеры ---

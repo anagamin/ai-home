@@ -147,6 +147,27 @@ def test_normalize_details_filters_allowlist_and_json() -> None:
     assert normalize_details([("camera", "x")]) == {}  # type: ignore[arg-type]
 
 
+def test_normalize_details_allows_voice_and_actions_fields() -> None:
+    details = normalize_details(
+        {
+            "actions": ["telegram", "voice"],
+            "action": "notify",
+            "alice_connected": True,
+            "channel": "voice",
+            "token": "secret",
+            "chat_id": 111,
+        }
+    )
+    assert details == {
+        "actions": ["telegram", "voice"],
+        "action": "notify",
+        "alice_connected": True,
+        "channel": "voice",
+    }
+    assert "secret" not in json.dumps(details)
+    assert "111" not in json.dumps(details)
+
+
 def test_normalize_details_truncates_bytes_and_marks_truncated() -> None:
     details = normalize_details(
         {

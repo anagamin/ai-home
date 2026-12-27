@@ -51,11 +51,14 @@ _SHRUNK_STRING_LIMIT = 1024
 ALLOWED_DETAIL_KEYS: frozenset[str] = frozenset(
     {
         "action",
+        "actions",
+        "alice_connected",
         "attempt",
         "attempts",
         "box",
         "camera",
         "cancelled_deliveries",
+        "channel",
         "closed_episodes",
         "confidence",
         "count",

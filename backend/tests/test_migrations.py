@@ -163,6 +163,41 @@ def test_load_migrations_includes_debug_logs() -> None:
     assert "ON debug_logs (level, id DESC)" in sql
 
 
+def test_load_migrations_includes_voice_delivery_channels() -> None:
+    migrations = load_migrations()
+    assert "0008_voice_delivery_channels" in migrations
+    sql = migrations["0008_voice_delivery_channels"]
+    # Новые каналы сценария: telegram/voice, backfill notify/counter.
+    assert "ADD COLUMN IF NOT EXISTS delivery_channels text[] NOT NULL DEFAULT '{telegram}'" in sql
+    assert "WHEN action = 'counter' THEN '{}'::text[]" in sql
+    assert "ELSE '{telegram}'::text[]" in sql
+    assert "delivery_channels <@ ARRAY['telegram','voice']::text[]" in sql
+    assert "cardinality(delivery_channels) BETWEEN 1 AND 2" in sql
+    assert "cardinality(delivery_channels) = 0" in sql
+    # delivery_channels не должен менять существующий CHECK action.
+    assert "DROP CONSTRAINT IF EXISTS camera_scenarios_action_check" not in sql
+    # Доставки: новый id-PK, nullable chat_id, voice-канал, unique с NULLS NOT DISTINCT.
+    assert "ADD COLUMN IF NOT EXISTS id uuid NOT NULL DEFAULT gen_random_uuid()" in sql
+    assert "DROP CONSTRAINT IF EXISTS camera_scenario_deliveries_pkey" in sql
+    assert "PRIMARY KEY (id)" in sql
+    assert "ALTER COLUMN chat_id DROP NOT NULL" in sql
+    assert "DROP CONSTRAINT IF EXISTS camera_scenario_deliveries_channel_check" in sql
+    assert "CHECK (channel IN ('telegram','voice'))" in sql
+    assert "UNIQUE NULLS NOT DISTINCT (incident_id, channel, chat_id)" in sql
+    assert "channel = 'telegram' AND chat_id IS NOT NULL AND chat_id > 0" in sql
+    assert "channel = 'voice' AND chat_id IS NULL" in sql
+    assert "ON camera_scenario_deliveries (channel, status, next_attempt_at)" in sql
+
+
+def test_load_migrations_includes_alice_connection_state() -> None:
+    migrations = load_migrations()
+    assert "0009_alice_connection_state" in migrations
+    sql = migrations["0009_alice_connection_state"]
+    assert "INSERT INTO app_states (key, value_type, value)" in sql
+    assert "'alice_connected', 'boolean', 'false'::jsonb" in sql
+    assert "ON CONFLICT (key) DO NOTHING" in sql
+
+
 def test_plan_applies_package_migrations_in_order() -> None:
     migrations = load_migrations()
     plan = plan_migrations(migrations, {})
@@ -174,6 +209,8 @@ def test_plan_applies_package_migrations_in_order() -> None:
         "0005_episode_safety",
         "0006_camera_scenarios",
         "0007_debug_logs",
+        "0008_voice_delivery_channels",
+        "0009_alice_connection_state",
     ]
     assert all(migration.checksum == migration_checksum(migration.sql) for migration in plan)
 

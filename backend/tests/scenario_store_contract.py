@@ -195,8 +195,9 @@ async def check_cooldown_confirm_suppressed(store: ScenarioStore, clock: Contrac
     assert suppressed.dwell_reached_at == BASE + timedelta(seconds=10)
     stored = await store.get_scenario(created.id)
     assert stored is not None and stored.last_triggered_at == BASE + timedelta(seconds=10)
-    due = await store.due_deliveries(BASE + timedelta(seconds=20))
+    due = await store.due_deliveries(BASE + timedelta(seconds=20), channel="telegram")
     assert [(d.incident_id, d.chat_id) for d in due] == [(inc1.id, 111), (inc1.id, 222)]
+    assert await store.due_deliveries(BASE + timedelta(seconds=20), channel="voice") == []
 
     # rejected/unknown не занимают cooldown: второй сценарий
     other = await store.create_scenario(draft(name="Другой", cooldown_seconds=100.0))
@@ -233,24 +234,116 @@ async def check_deliveries_lifecycle(store: ScenarioStore, clock: ContractClock)
     confirmed = await store.mark_confirmed_with_deliveries(inc.id, "Текст", [222, 111, 222], BASE)
     assert confirmed is not None and confirmed.status == "confirmed"
     assert await store.mark_confirmed_with_deliveries(inc.id, "Повтор", [111], BASE) is None
-    due = await store.due_deliveries(BASE)
+    due = await store.due_deliveries(BASE, channel="telegram")
     assert [(d.chat_id, d.status, d.attempts) for d in due] == [
         (111, "pending", 0),
         (222, "pending", 0),
     ]
+    assert all(d.channel == "telegram" and d.chat_id is not None for d in due)
+    assert len({d.id for d in due}) == 2
     assert due[0].message_text == "Текст"
+    assert await store.due_deliveries(BASE, channel="voice") == []
+    first, second = due
 
-    assert await store.mark_delivery_sent(inc.id, 111, BASE) is True
-    assert await store.mark_delivery_sent(inc.id, 111, BASE) is False
-    assert await store.mark_delivery_failed(inc.id, 111, "ошибка", 1) is False
-    assert await store.mark_delivery_retry(inc.id, 111, 1, BASE, "ошибка") is False
+    assert await store.mark_delivery_sent(first.id, BASE) is True
+    assert await store.mark_delivery_sent(first.id, BASE) is False
+    assert await store.mark_delivery_failed(first.id, "ошибка", 1) is False
+    assert await store.mark_delivery_retry(first.id, 1, BASE, "ошибка") is False
 
-    assert await store.mark_delivery_retry(inc.id, 222, 1, BASE + timedelta(seconds=5), "сбой")
+    assert await store.mark_delivery_retry(second.id, 1, BASE + timedelta(seconds=5), "сбой")
     assert await store.due_deliveries(BASE) == []
     due_later = await store.due_deliveries(BASE + timedelta(seconds=5))
-    assert len(due_later) == 1 and due_later[0].attempts == 1
-    assert await store.mark_delivery_failed(inc.id, 222, "сбой", 2) is True
+    assert len(due_later) == 1 and due_later[0].id == second.id
+    assert due_later[0].attempts == 1
+    assert await store.mark_delivery_failed(second.id, "сбой", 2) is True
+    assert await store.mark_delivery_sent(second.id, BASE) is False
     assert await store.due_deliveries(BASE + timedelta(seconds=100)) == []
+
+
+async def check_actions_and_voice_deliveries(store: ScenarioStore, clock: ContractClock) -> None:
+    # actions по умолчанию — только telegram; для обоих каналов создаются
+    # telegram-строки по chat_id и одна voice-строка с chat_id=NULL.
+    created = await store.create_scenario(
+        draft(name="Оба канала", actions=("telegram", "voice"), cooldown_seconds=0.0)
+    )
+    assert created.actions == ("telegram", "voice")
+    inc = await store.observe_candidate(
+        created.id, 1, "evt-voice-1", "living_room", "indoor", "person", None, BASE, 10.0
+    )
+    assert inc is not None
+    await store.reach_dwell(inc.id, BASE)
+    confirmed = await store.mark_confirmed_with_deliveries(inc.id, "Текст", [111, 222, 222], BASE)
+    assert confirmed is not None and confirmed.status == "confirmed"
+    all_due = [d for d in await store.due_deliveries(BASE) if d.incident_id == inc.id]
+    assert sorted((d.channel, d.chat_id) for d in all_due) == [
+        ("telegram", 111),
+        ("telegram", 222),
+        ("voice", None),
+    ]
+    assert len({d.id for d in all_due}) == 3
+    voice = next(d for d in all_due if d.channel == "voice")
+    assert voice.chat_id is None
+    assert voice.message_text == "Текст"
+    assert voice.event_id == "evt-voice-1"
+    assert all(
+        d.channel == "telegram" for d in await store.due_deliveries(BASE, channel="telegram")
+    )
+    voice_due = await store.due_deliveries(BASE, channel="voice")
+    assert [d.id for d in voice_due if d.incident_id == inc.id] == [voice.id]
+
+    # Статусы voice-доставки меняются по id; терминальные не перезаписываются.
+    retry_at = BASE + timedelta(seconds=5)
+    assert await store.mark_delivery_retry(voice.id, 1, retry_at, "сбой") is True
+    assert await store.due_deliveries(BASE, channel="voice") == []
+    later_voice = await store.due_deliveries(retry_at, channel="voice")
+    assert len(later_voice) == 1 and later_voice[0].id == voice.id
+    assert later_voice[0].attempts == 1 and later_voice[0].last_error == "сбой"
+    assert await store.mark_delivery_sent(voice.id, retry_at) is True
+    assert await store.mark_delivery_sent(voice.id, retry_at) is False
+    assert await store.mark_delivery_failed(voice.id, "поздно", 2) is False
+    assert await store.mark_delivery_retry(voice.id, 2, retry_at, "поздно") is False
+
+    # Только voice: telegram-строки не создаются даже при переданных chat_ids.
+    voice_only = await store.create_scenario(
+        draft(name="Только голос", actions=("voice",), cooldown_seconds=0.0)
+    )
+    assert voice_only.actions == ("voice",)
+    inc_v = await store.observe_candidate(
+        voice_only.id, 1, "evt-voice-2", "living_room", "indoor", "person", None, BASE, 10.0
+    )
+    assert inc_v is not None
+    await store.reach_dwell(inc_v.id, BASE)
+    confirmed_v = await store.mark_confirmed_with_deliveries(inc_v.id, "Голос", [111], BASE)
+    assert confirmed_v is not None and confirmed_v.status == "confirmed"
+    due_v = [d for d in await store.due_deliveries(BASE) if d.incident_id == inc_v.id]
+    assert [(d.channel, d.chat_id) for d in due_v] == [("voice", None)]
+
+    # Отмена voice-доставки (alice_connected=false): только из pending.
+    voice_v = due_v[0]
+    assert await store.mark_delivery_cancelled(voice_v.id, "voice_disabled") is True
+    assert await store.mark_delivery_cancelled(voice_v.id, "again") is False
+    assert await store.mark_delivery_sent(voice_v.id, BASE) is False
+    assert await store.mark_delivery_failed(voice_v.id, "x", 1) is False
+    assert await store.mark_delivery_retry(voice_v.id, 1, BASE, "x") is False
+    assert await store.due_deliveries(BASE, channel="voice") == []
+
+    # Обновление сценария меняет сохранённые каналы для следующих инцидентов.
+    updated = await store.update_scenario(
+        voice_only.id,
+        draft(name="Только голос", actions=("telegram",), cooldown_seconds=0.0),
+    )
+    assert updated is not None
+    assert updated.actions == ("telegram",)
+    assert updated.config_version == 2
+    inc_v2 = await store.observe_candidate(
+        voice_only.id, 2, "evt-voice-3", "living_room", "indoor", "person", None, BASE, 10.0
+    )
+    assert inc_v2 is not None
+    await store.reach_dwell(inc_v2.id, BASE)
+    confirmed_v2 = await store.mark_confirmed_with_deliveries(inc_v2.id, "Телеграм", [111], BASE)
+    assert confirmed_v2 is not None and confirmed_v2.status == "confirmed"
+    due_v2 = [d for d in await store.due_deliveries(BASE) if d.incident_id == inc_v2.id]
+    assert [(d.channel, d.chat_id) for d in due_v2] == [("telegram", 111)]
 
 
 async def check_vision_budget(store: ScenarioStore, clock: ContractClock) -> None:
@@ -324,7 +417,7 @@ async def check_concurrent_confirmation(store: ScenarioStore, clock: ContractClo
     statuses = sorted(item.status for item in results if item is not None)  # type: ignore[union-attr]
     assert statuses == ["confirmed", "suppressed"]
     confirmed = next(item for item in results if item is not None and item.status == "confirmed")  # type: ignore[union-attr]
-    due = await store.due_deliveries(BASE)
+    due = await store.due_deliveries(BASE, channel="telegram")
     assert len(due) == 1
     assert due[0].incident_id == confirmed.id
     stored = await store.get_scenario(created.id)
@@ -364,6 +457,7 @@ CONTRACT_CHECKS = (
     ("observe_dwell_freeze", check_observe_dwell_and_freeze),
     ("cooldown_confirm_suppressed", check_cooldown_confirm_suppressed),
     ("deliveries_lifecycle", check_deliveries_lifecycle),
+    ("actions_and_voice_deliveries", check_actions_and_voice_deliveries),
     ("vision_budget", check_vision_budget),
     ("cleanup", check_cleanup),
     ("concurrent_confirmation", check_concurrent_confirmation),

@@ -60,6 +60,7 @@ async def _drop_tables(database: Database) -> None:
         await connection.execute("DROP TABLE IF EXISTS frigate_notification_deliveries")
         await connection.execute("DROP TABLE IF EXISTS frigate_notification_cursor")
         await connection.execute("DROP TABLE IF EXISTS frigate_event_receipts")
+        await connection.execute("DROP TABLE IF EXISTS debug_logs")
         await connection.execute("DROP TABLE IF EXISTS schema_migrations")
         await connection.execute("DROP TABLE IF EXISTS app_states")
 
@@ -84,6 +85,9 @@ async def _scenario(dsn: str) -> None:
             "0004_notification_episodes",
             "0005_episode_safety",
             "0006_camera_scenarios",
+            "0007_debug_logs",
+            "0008_voice_delivery_channels",
+            "0009_alice_connection_state",
         ]
 
         store = PostgresStateStore(database)
@@ -107,10 +111,15 @@ async def _scenario(dsn: str) -> None:
         set_false = await store.set_boolean("watch_home", False)
         assert set_false.value is False
 
+        # Сид-строка alice_connected из миграции 0009
+        alice = await store.get_state("alice_connected")
+        assert alice.value is False
+
         # list_states перечисляет состояния реестра
         listed = await store.list_states()
-        assert [item.key for item in listed] == ["watch_home"]
+        assert [item.key for item in listed] == ["watch_home", "alice_connected"]
         assert listed[0].value is False
+        assert listed[1].value is False
 
         # Неизвестный ключ — по реестру, без запроса к БД
         with pytest.raises(UnknownStateError):

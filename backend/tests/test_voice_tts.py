@@ -1,0 +1,330 @@
+"""Тесты TTS и разбора WAV: без torch и реальной модели Silero."""
+
+from __future__ import annotations
+
+import struct
+from pathlib import Path
+
+import pytest
+from voice_test_utils import make_wav
+
+from ai_house.voice_tts import (
+    InvalidWavError,
+    SileroSynthesizer,
+    TTSConfigurationError,
+    TTSError,
+    TTSTextError,
+    WavTooLargeError,
+    inspect_wav,
+)
+
+
+def make_model_file(tmp_path: Path) -> Path:
+    model_path = tmp_path / "v5_6_ru.pt"
+    model_path.write_bytes(b"fake-model-package")
+    return model_path
+
+
+class FakeSileroModel:
+    speakers = ("baya", "aidar")
+
+    def __init__(
+        self,
+        *,
+        fail_with: Exception | None = None,
+        output: bytes | None = None,
+        speaker_check: bool = False,
+    ) -> None:
+        self.fail_with = fail_with
+        self.output = output
+        self.speaker_check = speaker_check
+        self.calls: list[dict[str, object]] = []
+
+    def save_wav(
+        self,
+        *,
+        text: str,
+        speaker: str,
+        sample_rate: int,
+        audio_path: str,
+    ) -> None:
+        self.calls.append(
+            {
+                "text": text,
+                "speaker": speaker,
+                "sample_rate": sample_rate,
+                "audio_path": audio_path,
+            }
+        )
+        if self.speaker_check and speaker not in self.speakers:
+            raise ValueError("Unknown speaker")
+        if self.fail_with is not None:
+            raise self.fail_with
+        payload = self.output if self.output is not None else make_wav(0.1, sample_rate=sample_rate)
+        Path(audio_path).write_bytes(payload)
+
+
+# --- inspect_wav ---
+
+
+def test_inspect_wav_valid_and_duration() -> None:
+    wav = make_wav(0.5, sample_rate=48000, channels=1, bits_per_sample=16)
+    info = inspect_wav(wav, max_bytes=10_000_000, max_duration_seconds=60.0)
+    assert info.duration_seconds == pytest.approx(0.5, abs=0.001)
+    assert info.sample_rate == 48000
+    assert info.channels == 1
+    assert info.bits_per_sample == 16
+    assert info.data_bytes > 0
+
+
+def test_inspect_wav_stereo_24bit() -> None:
+    wav = make_wav(0.25, sample_rate=24000, channels=2, bits_per_sample=24)
+    info = inspect_wav(wav, max_bytes=10_000_000, max_duration_seconds=60.0)
+    assert info.duration_seconds == pytest.approx(0.25, abs=0.001)
+    assert info.channels == 2
+    assert info.bits_per_sample == 24
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"",
+        b"not a wav",
+        b"RIFF\x00\x00\x00\x00AVI ",
+        b"RIFF\x10\x00\x00\x00WAVE",
+    ],
+)
+def test_inspect_wav_invalid_headers(data: bytes) -> None:
+    with pytest.raises(InvalidWavError):
+        inspect_wav(data, max_bytes=10_000_000, max_duration_seconds=60.0)
+
+
+def test_inspect_wav_size_and_duration_limits() -> None:
+    wav = make_wav(1.0, sample_rate=48000)
+    with pytest.raises(WavTooLargeError):
+        inspect_wav(wav, max_bytes=len(wav) - 1, max_duration_seconds=60.0)
+    with pytest.raises(InvalidWavError):
+        inspect_wav(wav, max_bytes=len(wav), max_duration_seconds=0.5)
+
+
+def test_inspect_wav_truncated_and_extra_chunks() -> None:
+    wav = make_wav(0.1)
+    with pytest.raises(InvalidWavError):
+        inspect_wav(wav[:-4], max_bytes=10_000_000, max_duration_seconds=60.0)
+
+    # Посторонний чанк перед data (с выравниванием до чётного размера) допустим.
+    fmt_chunk = wav[12 : 12 + 24]
+    data_offset = 36
+    data_chunk = wav[data_offset:]
+    extra = b"LIST" + struct.pack("<I", 3) + b"abc\x00"  # нечётный размер + pad
+    chunked = b"RIFF" + struct.pack("<I", 0) + b"WAVE" + fmt_chunk + extra + data_chunk
+    info = inspect_wav(chunked, max_bytes=10_000_000, max_duration_seconds=60.0)
+    assert info.duration_seconds == pytest.approx(0.1, abs=0.001)
+
+
+def test_inspect_wav_bad_format_fields() -> None:
+    wav = bytearray(make_wav(0.1))
+    # audio_format в fmt-чанке (offset 20) → 99 (неизвестный)
+    struct.pack_into("<H", wav, 20, 99)
+    with pytest.raises(InvalidWavError):
+        inspect_wav(bytes(wav), max_bytes=10_000_000, max_duration_seconds=60.0)
+
+    wav2 = bytearray(make_wav(0.1))
+    # block_align (offset 32) → 0
+    struct.pack_into("<H", wav2, 32, 0)
+    with pytest.raises(InvalidWavError):
+        inspect_wav(bytes(wav2), max_bytes=10_000_000, max_duration_seconds=60.0)
+
+
+# --- SileroSynthesizer: конфигурация ---
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"model_path": ""},
+        {"model_path": "/models/bad\x00.pt"},
+        {"model_path": "/models/a.pt", "model_id": "bad id"},
+        {"model_path": "/models/a.pt", "speaker": "Baya"},
+        {"model_path": "/models/a.pt", "speaker": "baya!"},
+        {"model_path": "/models/a.pt", "speaker": "a" * 33},
+        {"model_path": "/models/a.pt", "sample_rate": 44100},
+        {"model_path": "/models/a.pt", "sample_rate": 16000},
+        {"model_path": "/models/a.pt", "threads": 0},
+        {"model_path": "/models/a.pt", "threads": 17},
+        {"model_path": "/models/a.pt", "threads": True},
+        {"model_path": "/models/a.pt", "max_text_length": 0},
+        {"model_path": "/models/a.pt", "max_text_length": 5001},
+    ],
+)
+def test_synthesizer_invalid_config_raises_configuration_error(kwargs: dict[str, object]) -> None:
+    with pytest.raises(TTSConfigurationError):
+        SileroSynthesizer(**kwargs)  # type: ignore[arg-type]
+
+
+def test_synthesizer_valid_config_defaults() -> None:
+    synth = SileroSynthesizer(model_path="/models/silero/v5_6_ru.pt")
+    assert synth.model_id == "v5_6_ru"
+
+
+def test_synthesizer_check_available_missing_and_present(tmp_path: Path) -> None:
+    synth = SileroSynthesizer(model_path=str(tmp_path / "missing.pt"))
+    with pytest.raises(TTSConfigurationError, match="VOICE_TTS_MODEL_PATH"):
+        synth.check_available()
+
+    model_path = make_model_file(tmp_path)
+    SileroSynthesizer(model_path=str(model_path)).check_available()
+
+
+def test_synthesizer_missing_model_fails_without_calling_loader(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def loader(path: str) -> object:
+        calls.append(path)
+        return FakeSileroModel()
+
+    synth = SileroSynthesizer(
+        model_path=str(tmp_path / "missing.pt"),
+        loader=loader,
+        temp_dir=str(tmp_path),
+    )
+    with pytest.raises(TTSConfigurationError):
+        synth.synthesize("Привет")
+    assert calls == []
+
+
+def test_synthesizer_loader_error_is_configuration_error(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+
+    def loader(path: str) -> object:
+        raise RuntimeError("битый пакет")
+
+    synth = SileroSynthesizer(model_path=str(model_path), loader=loader, temp_dir=str(tmp_path))
+    with pytest.raises(TTSConfigurationError, match="RuntimeError") as exc_info:
+        synth.synthesize("Привет")
+    assert str(tmp_path) not in str(exc_info.value)
+
+
+# --- SileroSynthesizer: синтез ---
+
+
+def test_synthesize_lazy_loads_once_and_removes_temp_file(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    loads: list[str] = []
+    model = FakeSileroModel()
+
+    def loader(path: str) -> object:
+        loads.append(path)
+        return model
+
+    temp_dir = tmp_path / "tmp"
+    temp_dir.mkdir()
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        speaker="baya",
+        sample_rate=48000,
+        threads=2,
+        loader=loader,
+        temp_dir=str(temp_dir),
+    )
+    assert loads == []  # ленивая загрузка
+    first = synth.synthesize("Первый текст")
+    second = synth.synthesize("Второй текст")
+    assert loads == [str(model_path)]  # одна модель на процесс
+    assert first[:4] == b"RIFF" and first[8:12] == b"WAVE"
+    assert second[:4] == b"RIFF"
+    assert [call["text"] for call in model.calls] == ["Первый текст", "Второй текст"]
+    assert all(call["speaker"] == "baya" for call in model.calls)
+    assert all(call["sample_rate"] == 48000 for call in model.calls)
+    assert list(temp_dir.iterdir()) == []  # временные WAV удалены
+
+
+def test_synthesize_unknown_speaker_from_model_speakers(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    model = FakeSileroModel()
+    model.speakers = ("aidar",)  # type: ignore[assignment]
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        speaker="baya",
+        loader=lambda path: model,
+        temp_dir=str(tmp_path),
+    )
+    with pytest.raises(TTSConfigurationError, match="голос"):
+        synth.synthesize("Привет")
+    assert model.calls == []
+
+
+def test_synthesize_save_wav_value_error_maps_to_tts_error(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    model = FakeSileroModel(fail_with=ValueError("Unknown speaker"))
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        speaker="baya",
+        loader=lambda path: model,
+        temp_dir=str(tmp_path),
+    )
+    with pytest.raises(TTSError, match="ValueError"):
+        synth.synthesize("Привет")
+    assert list(p for p in tmp_path.iterdir() if p.name.startswith("aihouse-tts-")) == []
+
+
+def test_synthesize_empty_and_too_long_text(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    model = FakeSileroModel()
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        max_text_length=5,
+        loader=lambda path: model,
+        temp_dir=str(tmp_path),
+    )
+    for text in ("", "   \n", "123456"):
+        with pytest.raises(TTSTextError):
+            synth.synthesize(text)
+    assert model.calls == []
+    wav = synth.synthesize("12345")
+    assert wav[:4] == b"RIFF"
+
+
+def test_synthesize_failure_cleans_temp_and_wraps_error(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    secret_path_hint = str(tmp_path)
+
+    class FailingModel:
+        def save_wav(self, *, text: str, speaker: str, sample_rate: int, audio_path: str) -> None:
+            raise OSError(f"disk error {audio_path}")
+
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=lambda path: FailingModel(),
+        temp_dir=str(tmp_path),
+    )
+    with pytest.raises(TTSError) as exc_info:
+        synth.synthesize("Привет")
+    message = str(exc_info.value)
+    assert "OSError" in message
+    assert secret_path_hint not in message
+    assert "tmp" not in message
+    assert list(p for p in tmp_path.iterdir() if p.name.startswith("aihouse-tts-")) == []
+
+
+def test_synthesize_invalid_output_raises_tts_error(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    model = FakeSileroModel(output=b"not a wav")
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=lambda path: model,
+        temp_dir=str(tmp_path),
+    )
+    with pytest.raises(TTSError, match="WAV"):
+        synth.synthesize("Привет")
+
+
+def test_synthesize_model_without_save_wav(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=lambda path: object(),
+        temp_dir=str(tmp_path),
+    )
+    with pytest.raises(TTSConfigurationError):
+        synth.synthesize("Привет")

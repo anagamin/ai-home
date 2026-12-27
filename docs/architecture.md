@@ -4,7 +4,7 @@
 
 ## 0. Текущее состояние реализации
 
-Фактические детали (адреса, порты, env, очередь шагов) — [`docs/current-state.md`](current-state.md). Кратко: развёрнуты Mosquitto, Frigate (2 камеры), **PostgreSQL 18.6** (состояния дома + уведомления + сценарии камер + диагностический журнал `debug_logs`), webchat (FastAPI), telegram-bot, **frigate-notifier** (уведомления о детекциях в Telegram) и **vision-scenarios** (сценарии камер: API `/api/scenarios*`, вкладка «Сценарии», ADR-0010; задеплоены на сервер 27.12.2026, дефект формата `data.box` исправлен и передеплоен 27.12.2026, реальный сценарий/уведомление ещё не проверялись — см. `docs/current-state.md`); 27.12.2026 добавлена **вкладка «Отладка»** (журнал значимых событий/ошибок сервисов `debug_logs`, API `GET /api/debug/logs`, retention 30 дней, миграция 0007); остальное из целевой архитектуры (HA, Z2M, локальная LLM, голос, React, Workflow Engine) — не реализовано.
+Фактические детали (адреса, порты, env, очередь шагов) — [`docs/current-state.md`](current-state.md). Кратко: развёрнуты Mosquitto, Frigate (2 камеры), **PostgreSQL 18.6** (состояния дома + уведомления + сценарии камер + диагностический журнал `debug_logs`), webchat (FastAPI), telegram-bot, **frigate-notifier** (уведомления о детекциях в Telegram) и **vision-scenarios** (сценарии камер: API `/api/scenarios*`, вкладка «Сценарии», ADR-0010; задеплоены на сервер 27.12.2026, дефект формата `data.box` исправлен и передеплоен 27.12.2026, реальный сценарий/уведомление ещё не проверялись — см. `docs/current-state.md`); 27.12.2026 добавлена **вкладка «Отладка»** (журнал значимых событий/ошибок сервисов `debug_logs`, API `GET /api/debug/logs`, retention 30 дней, миграция 0007). В репозитории подготовлен (на сервер **не задеплоен**) **голосовой контур сценариев** (ADR-0011): контейнер `voice-notifier` (Silero TTS v5 `v5_6_ru`, голос `baya`, 48 кГц, 1 поток CPU, модель вне образа), хост-агент `voice_agent` на `house` (systemd --user, Unix-socket HTTP, `bluetoothctl`/`pw-play --target=<sink>`, connect/disconnect, идемпотентность), каналы доставки `camera_scenarios.delivery_channels`/API `actions`, состояние `alice_connected` и развязка `vision-scenarios` от обязательного Telegram; остальное из целевой архитектуры (HA, Z2M, локальная LLM, полный голосовой стек STT/спутники, React, Workflow Engine) — не реализовано.
 
 Осознанные отклонения среза от целевой архитектуры:
 
@@ -17,7 +17,9 @@
 7. **Tool Registry в полном виде (риски/права/аудит в БД) нет** — есть четыре типизированных инструмента: `count_people`, `describe_camera` (READ, над камерами Frigate), `get_home_states` (READ), `set_watch_home` (LOW; **установка значения, не toggle**) — над `app_states` в PostgreSQL; повторная проверка allowlist при выполнении; generic-доступа нет. Полный Tool Registry с аудитом — запланирован.
 8. Backend пока **не использует MQTT** (счётчики Frigate в Mosquitto публикует сам Frigate; webchat/telegram-bot читают REST API Frigate). **Уведомления о детекциях — тоже через REST**: отдельный процесс `frigate-notifier` опрашивает `GET /api/events` Frigate (poll 2 с, без MQTT), при `watch_home=true` отправляет уведомления в Telegram всем user id из `TELEGRAM_ALLOWED_USER_IDS`. Длинное событие разбивается на **эпизоды** по 60 с (`FRIGATE_NOTIFY_EVENT_MAX_SECONDS`): фото — сразу в начале каждого эпизода (снимок события для первого, свежий кадр камеры — для остальных), видео за период эпизода — после его закрытия (клип записи `GET /api/{cam}/start/.../end/.../clip.mp4`, эпизоды ≥ 5 с; запись detect-потока, `record.enabled: true`). Дедупликация, эпизоды и retries — в PostgreSQL (`frigate_event_receipts`, `frigate_event_episodes`, `frigate_media_deliveries`, `frigate_notification_cursor`); доставка at-least-once (ADR-0009). Модель эпизодов задеплоена и проверена вживую 26.12.2026 (фото + видео доставлены, владелец подтвердил).
 9. **Fallback и промпт для состояний**: детерминированный разбор «следи за домом»/«перестань следить»/вопроса о слежении работает без LLM и при её сбое; при недоступной БД — честное «состояние неизвестно» (не выдумывается); после записи LLM обязана сообщать фактическое состояние.
-10. **Сценарии камер (задеплоены на сервер 27.12.2026, миграция 0006 применена; реальный сценарий/уведомление ещё не проверялись; формат `data.box` исправлен и передеплоен 27.12.2026 — Frigate 0.18.4 отдаёт относительный `[x,y,w,h]`, парсер переводит его в `(x1,y1,x2,y2)`)**: правила/сценарии хранятся в PostgreSQL (`camera_scenarios`, `camera_scenario_incidents`, `camera_scenario_deliveries`), CRUD — `GET/POST /api/scenarios`, `PUT/DELETE /api/scenarios/{id}`, `GET /api/scenarios/options`; зоны берутся из конфигурации Frigate (координаты в приложении не хранятся; зоны `cat_await`/`cat_plant` созданы владельцем на сервере для `living_room`, в `config.example.yml` не синхронизированы); dwell считается по накопленным зонам активного события Frigate и продвигается только по свежим успешным опросам (выход из зоны внутри события не виден — строгое присутствие позже через MQTT); cooldown проверяется атомарно при подтверждении; vision — опциональный шаг после dwell в фоновой задаче (bbox Frigate 0.18.4 `[x,y,w,h]` → внутренний нормализованный `(x1,y1,x2,y2)` → пиксели по размерам JPEG, запас 25%, фиксация кадра; только камеры из `CLOUD_VISION_CAMERAS`, общий почасовой бюджет, порог уверенности, строгий JSON-ответ, таймаут снимка); доставка фото с fallback на полный снимок/свежий кадр; отдельный воркер `vision-scenarios` (`python -m ai_house.vision_scenarios`), независимый от `watch_home` и `frigate-notifier`; доставка фото — Telegram (колонка `channel` в БД — задел на будущие каналы) (ADR-0010).
+10. **Сценарии камер (задеплоены на сервер 27.12.2026, миграция 0006 применена; реальный сценарий/уведомление ещё не проверялись; формат `data.box` исправлен и передеплоен 27.12.2026 — Frigate 0.18.4 отдаёт относительный `[x,y,w,h]`, парсер переводит его в `(x1,y1,x2,y2)`)**: правила/сценарии хранятся в PostgreSQL (`camera_scenarios`, `camera_scenario_incidents`, `camera_scenario_deliveries`), CRUD — `GET/POST /api/scenarios`, `PUT/DELETE /api/scenarios/{id}`, `GET /api/scenarios/options`; зоны берутся из конфигурации Frigate (координаты в приложении не хранятся; зоны `cat_await`/`cat_plant` созданы владельцем на сервере для `living_room`, в `config.example.yml` не синхронизированы); dwell считается по накопленным зонам активного события Frigate и продвигается только по свежим успешным опросам (выход из зоны внутри события не виден — строгое присутствие позже через MQTT); cooldown проверяется атомарно при подтверждении; vision — опциональный шаг после dwell в фоновой задаче (bbox Frigate 0.18.4 `[x,y,w,h]` → внутренний нормализованный `(x1,y1,x2,y2)` → пиксели по размерам JPEG, запас 25%, фиксация кадра; только камеры из `CLOUD_VISION_CAMERAS`, общий почасовой бюджет, порог уверенности, строгий JSON-ответ, таймаут снимка); доставка фото с fallback на полный снимок/свежий кадр; отдельный воркер `vision-scenarios` (`python -m ai_house.vision_scenarios`), независимый от `watch_home` и `frigate-notifier`. Каналы доставки — `telegram` (по умолчанию) и `voice` (ADR-0011; `camera_scenarios.delivery_channels`, API `actions`; старые сценарии после миграции 0008 — `{telegram}`); `vision-scenarios` развязан от обязательного Telegram (без токена/allowlist работает доставка voice-only сценариев, telegram-доставки — `failed/telegram_not_configured` или пропуск с записью в debug_log) (ADR-0010, ADR-0011).
+11. **Журнал отладки (вкладка «Отладка», задеплоен 27.12.2026, миграция 0007)**: значимые события/ошибки сервисов (`webchat`, `vision-scenarios`, `frigate-notifier`, `telegram-bot`) пишутся в PostgreSQL-таблицу `debug_logs` (`level info/warning/error`, `source`, `message` ≤1000, `details jsonb` ≤16 КиБ с allowlist полей и маркером `truncated`). Запись — через fail-safe `DebugLogger` (таймаут ~0.5 с, ошибки не ломают основной цикл, дедупликация по `(source, dedup_key)` с TTL и LRU, `suppressed_count`; ключ дедупликации фиксируется только после успешной записи — сбой первой записи не подавляет повторы, накопленные suppressed пишутся со следующей успешной записью после TTL, при LRU-вытеснении сбрасываются; `PostgresDebugLogStore` нормализует naive `created_at`/`now` в UTC). Логируются также временные ошибки long polling Telegram (первая ошибка/смена типа или кода, `warning` с `error_type`/`error_code` без `str(exc)`) и восстановление (`info`), ошибки загрузки конфигурации Frigate в API сценариев (`endpoint`/`error_type`); dedup-ключи стадийных ошибок включают тип ошибки. Чтение — `GET /api/debug/logs` (cookie-auth, фильтры `level`/`source`, курсор `before_id`, `limit` 1..200, `Cache-Control: no-store`), вкладка «Отладка» в `static/index.html` (автообновление ~10 с без параллельных запросов запрашивает первую страницу и вставляет только новые записи сверху с дедупликацией по id, не теряя загруженные кнопкой «Ранее» страницы и курсор хвоста; полная перезагрузка с первой страницей — при смене фильтров/ручном «Обновить»/открытии вкладки; раскрытые `<details>` сохраняются по ID, позиция скролла компенсируется). Очистка — фоновая задача `webchat` при старте и раз в час по `DEBUG_LOG_RETENTION_DAYS` (по умолчанию 30 дней). Секреты/изображения/`chat_id` не логируются (см. `docs/security.md`, `docs/data-retention.md`).
+12. **Голосовой контур сценариев (ADR-0011; код и тесты в репозитории, не задеплоен)**: отдельный контейнер `voice-notifier` (`Dockerfile.voice`, `python -m ai_house.voice_notifier`, `mem_limit: 1536m`, `cpus: 1.0`, `tmpfs /tmp:128m`, модель Silero TTS v5 `v5_6_ru` монтируется `/models:ro`, голос `baya`, 48 кГц, 1 поток; модель в образ не входит, пик RSS ~743 МиБ, синтез ~0,2–0,6 с на i3-7100U) забирает due voice-доставки, синтезирует WAV локально (без облака) и отправляет хост-агенту через Unix-socket HTTP (`/run/voice-agent/agent.sock`, `Authorization: Bearer`, `Idempotency-Key = delivery.id`). Хост-агент `python3 -m ai_house.voice_agent` (stdlib-only, `systemd --user` на `house`, вне compose; группа `voice-agent` GID `10002`, сокет `0660`, каталог `2770`) управляет Bluetooth-колонкой: `bluetoothctl connect|disconnect|info`, `pw-play --target=<sink>` (только bluez-sink/`bluez_output` заданного MAC, без default sink), connect-before-play; disconnect и SIGTERM/SIGINT прерывают активное воспроизведение. `camera_scenario_deliveries` получила `id` PK, nullable `chat_id`, `UNIQUE NULLS NOT DISTINCT (incident_id, channel, chat_id)`, канал `voice` (миграция 0008); `app_states.alice_connected` — желаемое состояние (миграция 0009, `false` по умолчанию, `llm_writable=false`), PATCH идёт через агента (503/502/409), при `false` voice-доставки `cancelled/voice_disabled` без авто-подключения. `sent` для voice = WAV синтезирован и агент подтвердил завершение воспроизведения; retry — для сбоев BT/транспорта и временных сбоев синтеза, постоянные ошибки TTS/протокола — сразу `failed`; max age 300 с. Миграции 0008/0009 на сервере не применены.
 11. **Журнал отладки (вкладка «Отладка», задеплоен 27.12.2026, миграция 0007)**: значимые события/ошибки сервисов (`webchat`, `vision-scenarios`, `frigate-notifier`, `telegram-bot`) пишутся в PostgreSQL-таблицу `debug_logs` (`level info/warning/error`, `source`, `message` ≤1000, `details jsonb` ≤16 КиБ с allowlist полей и маркером `truncated`). Запись — через fail-safe `DebugLogger` (таймаут ~0.5 с, ошибки не ломают основной цикл, дедупликация по `(source, dedup_key)` с TTL и LRU, `suppressed_count`; ключ дедупликации фиксируется только после успешной записи — сбой первой записи не подавляет повторы, накопленные suppressed пишутся со следующей успешной записью после TTL, при LRU-вытеснении сбрасываются; `PostgresDebugLogStore` нормализует naive `created_at`/`now` в UTC). Логируются также временные ошибки long polling Telegram (первая ошибка/смена типа или кода, `warning` с `error_type`/`error_code` без `str(exc)`) и восстановление (`info`), ошибки загрузки конфигурации Frigate в API сценариев (`endpoint`/`error_type`); dedup-ключи стадийных ошибок включают тип ошибки. Чтение — `GET /api/debug/logs` (cookie-auth, фильтры `level`/`source`, курсор `before_id`, `limit` 1..200, `Cache-Control: no-store`), вкладка «Отладка» в `static/index.html` (автообновление ~10 с без параллельных запросов запрашивает первую страницу и вставляет только новые записи сверху с дедупликацией по id, не теряя загруженные кнопкой «Ранее» страницы и курсор хвоста; полная перезагрузка с первой страницей — при смене фильтров/ручном «Обновить»/открытии вкладки; раскрытые `<details>` сохраняются по ID, позиция скролла компенсируется). Очистка — фоновая задача `webchat` при старте и раз в час по `DEBUG_LOG_RETENTION_DAYS` (по умолчанию 30 дней). Секреты/изображения/`chat_id` не логируются (см. `docs/security.md`, `docs/data-retention.md`).
 
 ## 1. Назначение и принципы
@@ -92,7 +94,7 @@ flowchart LR
 
 ## 3. Аппаратная платформа и бюджет RAM
 
-Мини-ПК Intel N150, встроенная Intel Graphics (без дискретной видеокарты). ОС — Debian Minimal, Docker Engine + Docker Compose, доступ по SSH. **Фактические ресурсы (26.12.2026, `free -h`/`df -h`): ~7,7 GiB RAM (+ swap 7,9 GiB) и 1,9 ТБ диска — расходятся с ранее заявленными 16 ГБ/512 ГБ; причина не выяснена** (подробности и фактические измерения — `docs/hardware.md`).
+Мини-ПК **Intel Core i3-7100U (2 ядра/4 потока, 2.4 ГГц)**, встроенная графика Intel (без дискретной видеокарты); ранее ошибочно указывался Intel N150 — уточнено владельцем 28.12.2026. ОС — Debian 13.8, Docker Engine + Docker Compose, доступ по SSH. **Фактические ресурсы (уточнено 28.12.2026): 8 ГБ RAM (в системе 7,7 GiB, доступно ~5,3 GiB, + swap 7,9 GiB) и 1,9 ТБ диска** (ранее ошибочно указывались N150/16 ГБ/512 ГБ; подробности и фактические измерения — `docs/hardware.md`).
 
 Ориентировочный бюджет RAM (оценки, требуют нагрузочных тестов):
 
@@ -105,12 +107,12 @@ flowchart LR
 | AI House Core + Web API + воркеры (webchat/telegram-bot/frigate-notifier) | ~0,7 |
 | Frigate (сейчас `mem_limit: 3g`) | ~2–3 |
 | faster-whisper (STT) | ~0,8–1,5 |
-| Piper + wake word | ~0,5 |
+| Silero TTS v5 (`v5_6_ru`) + wake word | ~0,5–0,75 (пик `voice-notifier` ~743 МиБ) |
 | Локальная LLM (llama.cpp) | ~2,5–4 |
 | Мониторинг | ~0,5 |
 | **Итого** | **~10–13,2** |
 
-Выводы: целевой стек **не помещается** в фактические ~7,7 GiB — одновременная работа Frigate + Whisper + локальной LLM маловероятна без ограничений и, возможно, выноса тяжёлых задач (раздел 18); локальная LLM — под вопросом до нагрузочных тестов (не проводились). Фактические измерения работающего среза (~1,9 GiB на все текущие сервисы) — в `docs/hardware.md`. При нехватке ресурсов — приоритеты из раздела «Производительность» и план масштабирования (раздел 18).
+Выводы: целевой стек **не помещается** в фактические 8 ГБ (7,7 GiB, доступно ~5,3 GiB) — одновременная работа Frigate + Whisper + локальной LLM маловероятна без ограничений и, возможно, выноса тяжёлых задач (раздел 18); локальная LLM — под вопросом до нагрузочных тестов (не проводились). Фактические измерения работающего среза (~1,9 GiB на все текущие сервисы) — в `docs/hardware.md`. При нехватке ресурсов — приоритеты из раздела «Производительность» и план масштабирования (раздел 18).
 
 ## 4. Умный дом: HA, Zigbee, MQTT
 
@@ -241,18 +243,21 @@ area:
 
 ## 9. Голос
 
+Целевая схема (спутники/Wyoming/STT ещё не реализованы):
+
 ```mermaid
 flowchart LR
     SAT["Спутник (микрофон + кнопка)"] --> WW["Wake word"]
     WW --> VAD["VAD"]
     VAD --> STT["faster-whisper (STT, Wyoming)"]
     STT --> CORE["AI House Core (Conversation Service)"]
-    CORE --> TTS["Piper (TTS, Wyoming)"]
-    TTS --> SPK["Колонка спутника"]
+    CORE --> TTS["Silero TTS v5 (локальный TTS)"]
+    TTS --> SPK["Колонка"]
 ```
 
 - Голосовая инфраструктура — Home Assistant Assist + **Wyoming Protocol**; несколько голосовых спутников с привязкой к помещению (`area_id`), языку и устройству вывода хранятся в Capability Registry.
-- Сигнальная цепочка: wake word → VAD → faster-whisper → AI House Core → Piper → колонка.
+- Сигнальная цепочка: wake word → VAD → faster-whisper → AI House Core → TTS → колонка.
+- **TTS для текущего среза — Silero TTS v5 (`v5_6_ru`, голос `baya`), а не Piper** (ADR-0011): локальный синтез в контейнере `voice-notifier` (torch CPU, модель вне образа, 48 кГц, 1 поток). Уже подготовленный канал — голосовые уведомления сценариев камер на Bluetooth-колонку через хост-агент `voice_agent` (Bluetooth `bluetoothctl` + PipeWire `pw-play --target=<sink>`, connect-before-play, Unix-socket HTTP с Bearer-токеном; `alice_connected` — желаемое состояние; в репозитории, не задеплоен). Целевой Wyoming-стек и голосовые спутники — позже; Piper остаётся историческим кандидатом целевой схемы, для этого среза заменён Silero.
 - Ответ для голоса — краткий (`speech` в конверте ответа), полный текст — для чата/Web.
 
 ## 10. Камеры и компьютерное зрение
@@ -376,6 +381,8 @@ PostgreSQL. Время — UTC; пользовательские запросы 
 
 **Сценарии камер (миграция `0006_camera_scenarios`, применена на сервере 27.12.2026):** `camera_scenarios` (правила сценариев: камера/зона/метки, dwell/cooldown, `action`, `vision_prompt`, `notification_template`, `config_version`, `last_triggered_at`), `camera_scenario_incidents` (кандидаты событий: dwell/vision-статусы, bbox, результат vision, уникальность `(scenario_id, event_id)`), `camera_scenario_deliveries` (доставки в каналы: `channel`, `chat_id`, статус, попытки, backoff; каскадно удаляются с инцидентом).
 
+**Голосовой контур (миграции `0008_voice_delivery_channels`, `0009_alice_connection_state`; в репозитории, на сервере не применены):** `camera_scenarios.delivery_channels text[]` (`telegram`/`voice`, backfill `notify → {telegram}`, `counter → {}`), `camera_scenario_deliveries` с `id uuid` PK, nullable `chat_id`, `UNIQUE NULLS NOT DISTINCT (incident_id, channel, chat_id)` и каналом `voice`; `app_states` — ключ `alice_connected` (boolean, `false` по умолчанию, `llm_writable=false`).
+
 Агрегация:
 
 | Уровень | Срок хранения |
@@ -478,12 +485,12 @@ TypeScript + React, тонкий клиент: только представле
 
 | Этап | Что |
 |---|---|
-| 1 | Всё на N150 (текущий план) |
+| 1 | Всё на текущем сервере i3-7100U (текущий план) |
 | 2 | NAS/HDD для видео и бэкапов |
 | 3 | Отдельный GPU-сервер для LLM/VLM/vision |
 | 4 | Распределённые vision workers / дополнительные узлы |
 
-HA, Zigbee и базовая логика остаются на N150 на всех этапах.
+HA, Zigbee и базовая логика остаются на текущем сервере (i3-7100U) на всех этапах.
 
 ## 19. Открытые вопросы
 

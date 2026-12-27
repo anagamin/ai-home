@@ -10,6 +10,7 @@ import pytest
 from ai_house.config import Settings
 from ai_house.db import Database
 from ai_house.states import (
+    ALICE_CONNECTED,
     STATE_DEFINITIONS,
     WATCH_HOME,
     HomeState,
@@ -30,7 +31,7 @@ def store(
     clock: datetime = UTC_NOW,
 ) -> InMemoryStateStore:
     return InMemoryStateStore(
-        values if values is not None else {"watch_home": False},
+        values if values is not None else {WATCH_HOME: False, ALICE_CONNECTED: False},
         failure=failure,  # type: ignore[arg-type]
         clock=lambda: clock,
     )
@@ -43,8 +44,8 @@ def run(coro):
 # --- Реестр ---
 
 
-def test_registry_contains_only_watch_home() -> None:
-    assert set(STATE_DEFINITIONS) == {WATCH_HOME}
+def test_registry_contains_watch_home_and_alice_connected() -> None:
+    assert set(STATE_DEFINITIONS) == {WATCH_HOME, ALICE_CONNECTED}
     definition = STATE_DEFINITIONS[WATCH_HOME]
     assert isinstance(definition, StateDefinition)
     assert definition.value_type == "boolean"
@@ -52,6 +53,15 @@ def test_registry_contains_only_watch_home() -> None:
     assert "Frigate" in definition.description
     assert definition.llm_writable is True
     assert definition.key == WATCH_HOME
+
+    alice = STATE_DEFINITIONS[ALICE_CONNECTED]
+    assert isinstance(alice, StateDefinition)
+    assert alice.key == ALICE_CONNECTED
+    assert alice.value_type == "boolean"
+    assert alice.title == "Подключение к Алисе"
+    assert "Bluetooth" in alice.description
+    assert "голос" in alice.description
+    assert alice.llm_writable is False
 
 
 def test_home_state_fields() -> None:
@@ -70,9 +80,19 @@ def test_get_state_returns_injected_value_and_utc_timestamp() -> None:
 
 
 def test_list_states_returns_all_registry_keys() -> None:
-    result = run(store({"watch_home": False}).list_states())
-    assert [item.key for item in result] == [WATCH_HOME]
+    result = run(store({WATCH_HOME: False, ALICE_CONNECTED: False}).list_states())
+    assert [item.key for item in result] == [WATCH_HOME, ALICE_CONNECTED]
     assert result[0].value is False
+    assert result[1].value is False
+
+
+def test_alice_connected_set_get_idempotent() -> None:
+    state_store = store({WATCH_HOME: False, ALICE_CONNECTED: False})
+    assert run(state_store.get_state(ALICE_CONNECTED)).value is False
+    assert run(state_store.set_boolean(ALICE_CONNECTED, True)).value is True
+    assert run(state_store.get_state(ALICE_CONNECTED)).value is True
+    assert run(state_store.set_boolean(ALICE_CONNECTED, True)).value is True
+    assert run(state_store.set_boolean(ALICE_CONNECTED, False)).value is False
 
 
 def test_get_state_unknown_key() -> None:
@@ -131,7 +151,7 @@ def test_failure_injection_simulates_db_error() -> None:
 def test_injected_failure_not_silenced_by_set() -> None:
     # Подмена значения при сбое БД запрещена: set_boolean не «протекает».
     failing = store(failure=StatesUnavailableError("БД недоступна"))
-    assert failing._values == {"watch_home": False}
+    assert failing._values == {WATCH_HOME: False, ALICE_CONNECTED: False}
 
 
 # --- PostgresStateStore без реальной БД: путь «БД не настроена» ---

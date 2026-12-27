@@ -211,15 +211,16 @@ def test_get_home_states_ok() -> None:
     result = run_tool("get_home_states", "{}")
     body = json.loads(result)
     assert body["ok"] is True
-    assert set(body["states"]) == {"watch_home"}
+    assert set(body["states"]) == {"watch_home", "alice_connected"}
     item = body["states"]["watch_home"]
     assert item["value"] is False
+    assert body["states"]["alice_connected"]["value"] is False
     assert "T" in item["updated_at"]  # ISO 8601
     assert "error" not in body
 
 
 def test_get_home_states_reflects_store_changes() -> None:
-    states = InMemoryStateStore({"watch_home": True})
+    states = InMemoryStateStore({"watch_home": True, "alice_connected": False})
     result = run_tool("get_home_states", "{}", states=states)
     assert json.loads(result)["states"]["watch_home"]["value"] is True
 

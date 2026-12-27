@@ -441,9 +441,11 @@ def test_scenario_crud_logged_without_request_content() -> None:
         "camera": "living_room",
         "zone": "indoor",
         "action": "notify",
+        "actions": ["telegram"],
     }
     assert entries[1].details["scenario_id"] == scenario_id
     assert entries[1].details["enabled"] is False
+    assert entries[1].details["actions"] == ["telegram"]
     assert entries[0].details == {"scenario_id": scenario_id}
     text = _entries_text(entries)
     assert "Секретное имя" not in text

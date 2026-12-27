@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from uuid import uuid4
 
 import pytest
 from conftest import FakeCameraGateway, login, make_client
 
 from ai_house.db import DatabaseUnavailableError
+from ai_house.debug_log import InMemoryDebugLogStore
 from ai_house.frigate import (
     FrigateCameraConfig,
     FrigateConfig,
@@ -132,6 +134,7 @@ def test_create_list_update_delete_scenario() -> None:
     assert item["dwell_seconds"] == 5.0
     assert item["cooldown_seconds"] == 60.0
     assert item["action"] == "notify"
+    assert item["actions"] == ["telegram"]  # старый клиент без actions
     assert item["vision_prompt"] is None  # пустая строка → null
     assert item["notification_template"] == "Сценарий {name}: {label} ({confidence}) {time}"
     assert item["config_version"] == 1
@@ -233,6 +236,12 @@ def test_invalid_uuid_422(method: str) -> None:
         {"notification_template": "Привет {name"},
         {"action": "counter"},
         {"action": "unknown"},
+        {"actions": []},
+        {"actions": ["telegram", "telegram"]},
+        {"actions": ["sms"]},
+        {"actions": ["telegram", "sms"]},
+        {"actions": "telegram"},
+        {"actions": [1]},
         {"enabled": "true"},
         {"extra": 1},
     ],
@@ -250,6 +259,70 @@ def test_counter_action_has_clear_message() -> None:
     response = client.post("/api/scenarios", json=payload(action="counter"))
     assert response.status_code == 422
     assert "Пока поддерживается только notify" in response.text
+    response_with_actions = client.post(
+        "/api/scenarios", json=payload(action="counter", actions=["voice"])
+    )
+    assert response_with_actions.status_code == 422
+    assert "Пока поддерживается только notify" in response_with_actions.text
+
+
+def test_scenario_actions_default_voice_and_order_normalization() -> None:
+    client = make_client()
+    login(client)
+
+    default = client.post("/api/scenarios", json=payload(name="По умолчанию"))
+    assert default.status_code == 201
+    assert default.json()["scenario"]["actions"] == ["telegram"]
+
+    voice_only = client.post("/api/scenarios", json=payload(name="Только голос", actions=["voice"]))
+    assert voice_only.status_code == 201
+    voice_item = voice_only.json()["scenario"]
+    assert voice_item["actions"] == ["voice"]
+    assert voice_item["action"] == "notify"
+
+    both = client.post("/api/scenarios", json=payload(name="Оба", actions=["voice", "telegram"]))
+    assert both.status_code == 201
+    both_item = both.json()["scenario"]
+    assert both_item["actions"] == ["telegram", "voice"]
+
+    updated = client.put(
+        f"/api/scenarios/{both_item['id']}",
+        json=payload(name="Оба", actions=["voice"]),
+    )
+    assert updated.status_code == 200
+    updated_item = updated.json()["scenario"]
+    assert updated_item["actions"] == ["voice"]
+    assert updated_item["config_version"] == 2
+
+    # Старый клиент без actions при обновлении получает telegram по умолчанию.
+    legacy_update = client.put(
+        f"/api/scenarios/{voice_item['id']}", json=payload(name="Старый клиент")
+    )
+    assert legacy_update.status_code == 200
+    assert legacy_update.json()["scenario"]["actions"] == ["telegram"]
+
+
+def test_scenario_actions_logged_with_action_in_debug_log() -> None:
+    debug_logs = InMemoryDebugLogStore()
+    client = make_client(debug_logs=debug_logs)
+    login(client)
+    created = client.post("/api/scenarios", json=payload(name="Голос", actions=["voice"]))
+    assert created.status_code == 201
+    scenario_id = created.json()["scenario"]["id"]
+    updated = client.put(
+        f"/api/scenarios/{scenario_id}",
+        json=payload(name="Оба", actions=["telegram", "voice"]),
+    )
+    assert updated.status_code == 200
+
+    entries = asyncio.run(debug_logs.list(limit=50))
+    by_message = {entry.message: entry for entry in entries}
+    created_entry = by_message["scenario_created"]
+    assert created_entry.details["action"] == "notify"
+    assert created_entry.details["actions"] == ["voice"]
+    updated_entry = by_message["scenario_updated"]
+    assert updated_entry.details["action"] == "notify"
+    assert updated_entry.details["actions"] == ["telegram", "voice"]
 
 
 def test_create_frigate_target_validation_422() -> None:

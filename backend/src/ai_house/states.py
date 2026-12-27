@@ -22,6 +22,7 @@ from ai_house.db import Database, DatabaseError, db_operation
 logger = logging.getLogger(__name__)
 
 WATCH_HOME = "watch_home"
+ALICE_CONNECTED = "alice_connected"
 
 StateValueType = Literal["boolean"]
 StateValue = bool
@@ -48,6 +49,17 @@ STATE_DEFINITIONS: Mapping[str, StateDefinition] = {
             "и других объектах, которые заметил Frigate"
         ),
         llm_writable=True,
+    ),
+    ALICE_CONNECTED: StateDefinition(
+        key=ALICE_CONNECTED,
+        value_type="boolean",
+        title="Подключение к Алисе",
+        description=(
+            "Подключение к Bluetooth-колонке «Алиса»: включено — подключает колонку "
+            "и разрешает голосовые уведомления, выключено — отключает колонку "
+            "и пропускает голос"
+        ),
+        llm_writable=False,
     ),
 }
 

@@ -247,7 +247,7 @@ class VisionScenarioWorker:
         *,
         settings: Settings,
         frigate: EventGateway,
-        telegram: ScenarioTelegramSender,
+        telegram: ScenarioTelegramSender | None,
         store: ScenarioStore,
         ai: AIProvider | None,
         clock: Callable[[], float] | None = None,
@@ -304,11 +304,42 @@ class VisionScenarioWorker:
             level, message, details, dedup_key=dedup_key, dedup_ttl_seconds=dedup_ttl_seconds
         )
 
-    def _recipient_index(self, chat_id: int) -> int:
+    def _recipient_index(self, chat_id: int | None) -> int:
+        if chat_id is None:
+            return -1
         try:
             return self._chat_ids.index(chat_id)
         except ValueError:
             return -1
+
+    async def _log_telegram_not_configured_if_needed(
+        self, incident: ScenarioIncident, scenario: CameraScenario, status: str
+    ) -> None:
+        """Фиксирует пропуск telegram-доставки, когда получателей нет вовсе."""
+        if (
+            status != "confirmed"
+            or self._telegram is not None
+            or "telegram" not in scenario.actions
+            or self._chat_ids
+        ):
+            return
+        logger.warning(
+            "Сценарий «%s»: Telegram не настроен — доставка в Telegram пропущена",
+            scenario.name,
+        )
+        await self._dlog(
+            "warning",
+            "Telegram не настроен — доставка сценария в Telegram пропущена",
+            {
+                "scenario_id": str(scenario.id),
+                "incident_id": str(incident.id),
+                "event_id": incident.event_id,
+                "channel": "telegram",
+                "status": "failed",
+                "reason": "telegram_not_configured",
+            },
+            dedup_key=f"telegram_not_configured:{incident.id}",
+        )
 
     async def _db_stage_error(self, stage: str, exc: Exception) -> None:
         await self._dlog(
@@ -881,6 +912,9 @@ class VisionScenarioWorker:
                 "event_id": incident.event_id,
             }
             if confirmed.status == "confirmed":
+                await self._log_telegram_not_configured_if_needed(
+                    incident, scenario, confirmed.status
+                )
                 logger.info(
                     "Сценарий «%s»: подтверждён инцидент %s (доставок: %s)",
                     scenario.name,
@@ -1388,6 +1422,9 @@ class VisionScenarioWorker:
                 return
             if confirmed.status == "confirmed":
                 self._remember_fixed_frame(incident.id, cropped_frame)
+                await self._log_telegram_not_configured_if_needed(
+                    incident, scenario, confirmed.status
+                )
                 logger.info(
                     "Сценарий «%s»: инцидент %s подтверждён vision (уверенность %.2f)",
                     scenario.name,
@@ -1487,9 +1524,13 @@ class VisionScenarioWorker:
             del self._fixed_frames[oldest]
 
     async def _deliver(self, now_dt: datetime) -> None:
-        deliveries = await self._store.due_deliveries(now_dt, limit=_DELIVERY_BATCH_LIMIT)
+        deliveries = await self._store.due_deliveries(
+            now_dt, channel="telegram", limit=_DELIVERY_BATCH_LIMIT
+        )
         batch = _DeliveryBatch()
         for delivery in deliveries:
+            if delivery.channel != "telegram" or delivery.chat_id is None:
+                continue
             try:
                 await self._deliver_one(delivery, batch)
             except DatabaseError as exc:
@@ -1622,6 +1663,32 @@ class VisionScenarioWorker:
         return latest
 
     async def _deliver_one(self, delivery: ScenarioDelivery, batch: _DeliveryBatch) -> None:
+        chat_id = delivery.chat_id
+        if delivery.channel != "telegram" or chat_id is None:
+            return
+        if self._telegram is None:
+            await self._store.mark_delivery_failed(
+                delivery.id, "telegram_not_configured", delivery.attempts + 1
+            )
+            logger.warning(
+                "Доставка сценария %s в чат %s: Telegram не настроен — failed",
+                delivery.incident_id,
+                chat_id,
+            )
+            await self._dlog(
+                "error",
+                "Доставка сценария не удалась",
+                {
+                    "incident_id": str(delivery.incident_id),
+                    "event_id": delivery.event_id,
+                    "recipient_index": self._recipient_index(chat_id),
+                    "recipients_count": len(self._chat_ids),
+                    "attempts": delivery.attempts + 1,
+                    "error_type": "TelegramNotConfigured",
+                    "reason": "telegram_not_configured",
+                },
+            )
+            return
         try:
             frame = await self._delivery_image(delivery, batch)
         except (CropError, FrigateError) as exc:
@@ -1630,7 +1697,7 @@ class VisionScenarioWorker:
         caption = _truncate_caption(delivery.message_text or "")
         try:
             await self._telegram.send_photo(
-                delivery.chat_id,
+                chat_id,
                 frame.data,
                 caption,
                 filename=f"scenario-{delivery.incident_id}.jpg",
@@ -1640,15 +1707,14 @@ class VisionScenarioWorker:
             await self._schedule_telegram_retry(delivery, exc)
         except TelegramAPIError as exc:
             await self._store.mark_delivery_failed(
-                delivery.incident_id,
-                delivery.chat_id,
+                delivery.id,
                 shorten_error(str(exc)),
                 delivery.attempts + 1,
             )
             logger.warning(
                 "Доставка сценария %s в чат %s отклонена Telegram (код=%s) — failed",
                 delivery.incident_id,
-                delivery.chat_id,
+                chat_id,
                 exc.error_code,
             )
             await self._dlog(
@@ -1657,7 +1723,7 @@ class VisionScenarioWorker:
                 {
                     "incident_id": str(delivery.incident_id),
                     "event_id": delivery.event_id,
-                    "recipient_index": self._recipient_index(delivery.chat_id),
+                    "recipient_index": self._recipient_index(chat_id),
                     "recipients_count": len(self._chat_ids),
                     "attempts": delivery.attempts + 1,
                     "error_code": exc.error_code,
@@ -1667,8 +1733,7 @@ class VisionScenarioWorker:
             )
         else:
             await self._store.mark_delivery_sent(
-                delivery.incident_id,
-                delivery.chat_id,
+                delivery.id,
                 datetime.fromtimestamp(self._clock(), tz=UTC),
             )
             await self._dlog(
@@ -1677,7 +1742,7 @@ class VisionScenarioWorker:
                 {
                     "incident_id": str(delivery.incident_id),
                     "event_id": delivery.event_id,
-                    "recipient_index": self._recipient_index(delivery.chat_id),
+                    "recipient_index": self._recipient_index(chat_id),
                     "recipients_count": len(self._chat_ids),
                     "attempts": delivery.attempts + 1,
                 },
@@ -1695,9 +1760,7 @@ class VisionScenarioWorker:
             "error_type": type(exc).__name__,
         }
         if attempts >= self._settings.vision_scenarios_max_attempts:
-            await self._store.mark_delivery_failed(
-                delivery.incident_id, delivery.chat_id, error, attempts
-            )
+            await self._store.mark_delivery_failed(delivery.id, error, attempts)
             logger.warning(
                 "Доставка сценария %s в чат %s: исчерпаны попытки (%s) — failed",
                 delivery.incident_id,
@@ -1713,8 +1776,7 @@ class VisionScenarioWorker:
         delay = backoff_seconds(attempts)
         next_attempt_at = datetime.fromtimestamp(now + delay, tz=UTC)
         await self._store.mark_delivery_retry(
-            delivery.incident_id,
-            delivery.chat_id,
+            delivery.id,
             attempts,
             next_attempt_at,
             error,
@@ -1755,8 +1817,7 @@ class VisionScenarioWorker:
             delay = min(max(backoff_seconds(attempts), retry_after), _RETRY_AFTER_MAX_SECONDS)
             next_attempt_at = datetime.fromtimestamp(now + delay, tz=UTC)
             await self._store.mark_delivery_retry(
-                delivery.incident_id,
-                delivery.chat_id,
+                delivery.id,
                 delivery.attempts,
                 next_attempt_at,
                 error,
@@ -1780,9 +1841,7 @@ class VisionScenarioWorker:
             )
             return
         if attempts >= self._settings.vision_scenarios_max_attempts:
-            await self._store.mark_delivery_failed(
-                delivery.incident_id, delivery.chat_id, error, attempts
-            )
+            await self._store.mark_delivery_failed(delivery.id, error, attempts)
             logger.warning(
                 "Доставка сценария %s в чат %s: исчерпаны попытки (%s) — failed",
                 delivery.incident_id,
@@ -1798,8 +1857,7 @@ class VisionScenarioWorker:
         delay = backoff_seconds(attempts)
         next_attempt_at = datetime.fromtimestamp(now + delay, tz=UTC)
         await self._store.mark_delivery_retry(
-            delivery.incident_id,
-            delivery.chat_id,
+            delivery.id,
             attempts,
             next_attempt_at,
             error,
@@ -1845,19 +1903,21 @@ async def run() -> int:
             "Сценарии камер требуют PostgreSQL: POSTGRES_PASSWORD пуст; контейнер будет перезапущен"
         )
         return 1
-    if not settings.telegram_bot_token:
-        logger.info("Сценарии камер выключены: TELEGRAM_BOT_TOKEN не задан")
-        return 0
-    if not settings.telegram_allowed_user_ids:
-        logger.info("Сценарии камер выключены: TELEGRAM_ALLOWED_USER_IDS пуст")
-        return 0
+    telegram_configured = bool(settings.telegram_bot_token and settings.telegram_allowed_user_ids)
+    if not telegram_configured:
+        logger.warning(
+            "Telegram не настроен — доставки сценариев в Telegram недоступны "
+            "(голосовые доставки и сценарии продолжают работать)"
+        )
 
     frigate = FrigateClient(settings.frigate_url, settings.frigate_timeout_seconds)
-    api = TelegramAPI(
-        settings.telegram_bot_token,
-        base_url=settings.telegram_api_base_url,
-        proxy_url=settings.telegram_proxy_url or None,
-    )
+    api: TelegramAPI | None = None
+    if telegram_configured:
+        api = TelegramAPI(
+            settings.telegram_bot_token,
+            base_url=settings.telegram_api_base_url,
+            proxy_url=settings.telegram_proxy_url or None,
+        )
     database = Database(settings)
     debug_log = DebugLogger(PostgresDebugLogStore(database), "vision-scenarios")
     ai: DeepSeekProvider | None = None
@@ -1884,22 +1944,25 @@ async def run() -> int:
         debug_log=debug_log,
     )
     try:
-        try:
-            me = await api.get_me()
-        except TelegramError as exc:
-            logger.error(
-                "Telegram: не удалось проверить токен (getMe); контейнер будет перезапущен"
-            )
-            await debug_log.error(
-                "Не удалось проверить токен Telegram (getMe)",
-                {"stage": "telegram_get_me", "error_type": type(exc).__name__},
-            )
-            return 1
-        username = me.get("username")
-        if isinstance(username, str):
-            logger.info("Воркер сценариев камер запущен (@%s)", username)
+        if api is not None:
+            try:
+                me = await api.get_me()
+            except TelegramError as exc:
+                logger.error(
+                    "Telegram: не удалось проверить токен (getMe); контейнер будет перезапущен"
+                )
+                await debug_log.error(
+                    "Не удалось проверить токен Telegram (getMe)",
+                    {"stage": "telegram_get_me", "error_type": type(exc).__name__},
+                )
+                return 1
+            username = me.get("username")
+            if isinstance(username, str):
+                logger.info("Воркер сценариев камер запущен (@%s)", username)
+            else:
+                logger.info("Воркер сценариев камер запущен")
         else:
-            logger.info("Воркер сценариев камер запущен")
+            logger.info("Воркер сценариев камер запущен (Telegram не настроен)")
         await debug_log.info("Воркер сценариев камер запущен", {"status": "started"})
         await worker.run_forever()
     except asyncio.CancelledError:
@@ -1907,7 +1970,8 @@ async def run() -> int:
         await debug_log.info("Воркер сценариев камер остановлен", {"status": "stopped"})
     finally:
         await worker.aclose()
-        await api.aclose()
+        if api is not None:
+            await api.aclose()
         await frigate.aclose()
         if ai is not None:
             await ai.aclose()

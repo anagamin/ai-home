@@ -16,7 +16,7 @@ from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 from ai_house.brain import answer_with_ai
 from ai_house.config import Settings
@@ -42,6 +42,7 @@ from ai_house.frigate import (
 from ai_house.intents import CAMERA_TITLES
 from ai_house.llm import AIProvider, DeepSeekProvider
 from ai_house.scenarios import (
+    DELIVERY_CHANNELS,
     CameraScenario,
     PostgresScenarioStore,
     ScenarioDraft,
@@ -50,12 +51,20 @@ from ai_house.scenarios import (
 )
 from ai_house.security import COOKIE_NAME, create_session_token, verify_session_token
 from ai_house.states import (
+    ALICE_CONNECTED,
     STATE_DEFINITIONS,
     HomeState,
     PostgresStateStore,
     StateError,
     StateStore,
     UnknownStateError,
+)
+from ai_house.voice_client import (
+    VoiceAgentClient,
+    VoiceAgentConnectionError,
+    VoiceAgentGateway,
+    VoiceAgentProtocolError,
+    VoiceAgentUnavailableError,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,6 +89,8 @@ _DEBUG_LOG_CLEANUP_INTERVAL_SECONDS = 3600.0
 _DEBUG_LOG_CLEANUP_TIMEOUT_SECONDS = 10.0
 _DEBUG_LOG_DEFAULT_LIMIT = 100
 _DEBUG_LOG_MAX_LIMIT = 200
+_VOICE_AGENT_UNAVAILABLE_DETAIL = "Голосовой агент недоступен"
+_VOICE_AGENT_BAD_RESPONSE_DETAIL = "Голосовой агент вернул некорректный ответ"
 
 
 class LoginRequest(BaseModel):
@@ -158,6 +169,7 @@ class ScenarioRequest(BaseModel):
     dwell_seconds: float = Field(ge=1, le=3600, allow_inf_nan=False)
     cooldown_seconds: float = Field(ge=0, le=86400, allow_inf_nan=False)
     action: Literal["notify", "counter"] = "notify"
+    actions: list[Literal["telegram", "voice"]] | None = None
     vision_prompt: str | None = None
     notification_template: str | None = None
     model_config = ConfigDict(extra="forbid")
@@ -219,6 +231,26 @@ class ScenarioRequest(BaseModel):
             raise ValueError(_ACTION_UNSUPPORTED_MESSAGE)
         return value
 
+    @field_validator("actions")
+    @classmethod
+    def _validate_actions(
+        cls, value: list[Literal["telegram", "voice"]] | None
+    ) -> list[Literal["telegram", "voice"]] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError("actions: укажите хотя бы один канал доставки")
+        if len(set(value)) != len(value):
+            raise ValueError("actions: каналы доставки не должны повторяться")
+        # Канонический порядок: telegram, voice.
+        return [channel for channel in DELIVERY_CHANNELS if channel in value]
+
+    @model_validator(mode="after")
+    def _apply_default_actions(self) -> ScenarioRequest:
+        if self.actions is None:
+            self.actions = ["telegram"]
+        return self
+
 
 class ScenarioItem(BaseModel):
     id: str
@@ -230,6 +262,7 @@ class ScenarioItem(BaseModel):
     dwell_seconds: float
     cooldown_seconds: float
     action: Literal["notify", "counter"]
+    actions: list[Literal["telegram", "voice"]]
     vision_prompt: str | None
     notification_template: str | None
     config_version: int
@@ -330,6 +363,7 @@ def _scenario_item(scenario: CameraScenario) -> ScenarioItem:
         dwell_seconds=scenario.dwell_seconds,
         cooldown_seconds=scenario.cooldown_seconds,
         action=scenario.action,
+        actions=list(scenario.actions),
         vision_prompt=scenario.vision_prompt,
         notification_template=scenario.notification_template,
         config_version=scenario.config_version,
@@ -349,6 +383,7 @@ def _draft_from_request(body: ScenarioRequest) -> ScenarioDraft:
         dwell_seconds=body.dwell_seconds,
         cooldown_seconds=body.cooldown_seconds,
         action=body.action,
+        actions=tuple(body.actions or ("telegram",)),
         vision_prompt=body.vision_prompt,
         notification_template=body.notification_template,
     )
@@ -371,6 +406,12 @@ def _camera_item(camera: CameraInfo) -> CameraItem:
     )
 
 
+def _alice_connection_error_detail(desired: bool) -> str:
+    if desired:
+        return "Не удалось подключить колонку «Алиса»"
+    return "Не удалось отключить колонку «Алиса»"
+
+
 def _state_item(state: HomeState) -> StateItem:
     definition = STATE_DEFINITIONS[state.key]
     return StateItem(
@@ -391,15 +432,17 @@ def create_app(
     states: StateStore | None = None,
     scenarios: ScenarioStore | None = None,
     debug_logs: DebugLogStore | None = None,
+    voice_agent: VoiceAgentGateway | None = None,
 ) -> FastAPI:
     """Создаёт приложение веб-чата.
 
-    settings, frigate, ai, conversations, states, scenarios и debug_logs можно
-    подставить явно (тесты). По умолчанию: настройки из окружения; FrigateClient
-    и — при непустом LLM_API_KEY — DeepSeekProvider (оба закрываются в lifespan);
-    история — новый ConversationStore в памяти; состояния, сценарии и журнал
-    отладки — Postgres-хранилища с ленивым подключением (пул по первому
-    обращению, закрывается в lifespan).
+    settings, frigate, ai, conversations, states, scenarios, debug_logs и
+    voice_agent можно подставить явно (тесты). По умолчанию: настройки из
+    окружения; FrigateClient, VoiceAgentClient (UDS) и — при непустом
+    LLM_API_KEY — DeepSeekProvider (закрываются в lifespan); история — новый
+    ConversationStore в памяти; состояния, сценарии и журнал отладки —
+    Postgres-хранилища с ленивым подключением (пул по первому обращению,
+    закрывается в lifespan).
     """
     app_settings = settings if settings is not None else Settings.from_env()
     own_frigate: FrigateClient | None = None
@@ -449,6 +492,17 @@ def create_app(
     else:
         debug_log_store = debug_logs
     debug_logger = DebugLogger(debug_log_store, "webchat")
+    own_voice_agent: VoiceAgentClient | None = None
+    if voice_agent is None:
+        own_voice_agent = VoiceAgentClient(
+            app_settings.voice_agent_socket,
+            app_settings.voice_agent_token,
+            timeout_seconds=app_settings.voice_agent_timeout_seconds,
+            play_timeout_seconds=app_settings.voice_agent_play_timeout_seconds,
+        )
+        voice_gateway: VoiceAgentGateway = own_voice_agent
+    else:
+        voice_gateway = voice_agent
     camera_online_state: dict[str, bool] = {}
 
     async def observe_camera_state(
@@ -483,12 +537,140 @@ def create_app(
                     pass
             if own_frigate is not None:
                 await own_frigate.aclose()
+            if own_voice_agent is not None:
+                await own_voice_agent.aclose()
             if own_ai is not None:
                 await own_ai.aclose()
             if own_database is not None:
                 await own_database.close()
 
     app = FastAPI(title="AI House Web Chat", lifespan=lifespan)
+
+    async def set_alice_connected(desired: bool) -> HomeState:
+        try:
+            previous = await state_store.get_state(ALICE_CONNECTED)
+        except UnknownStateError:
+            raise HTTPException(status_code=404, detail=_UNKNOWN_STATE_DETAIL) from None
+        except StateError:
+            raise HTTPException(status_code=503, detail=_STORE_UNAVAILABLE_DETAIL) from None
+        try:
+            result = await voice_gateway.set_connected(desired)
+        except VoiceAgentUnavailableError as exc:
+            logger.warning(
+                "Голосовой агент недоступен при изменении alice_connected (%s)",
+                type(exc).__name__,
+            )
+            await debug_logger.warning(
+                "alice_connected_change_failed",
+                details={
+                    "key": ALICE_CONNECTED,
+                    "alice_connected": desired,
+                    "error_type": type(exc).__name__,
+                    "reason": "agent_unavailable",
+                },
+            )
+            raise HTTPException(status_code=503, detail=_VOICE_AGENT_UNAVAILABLE_DETAIL) from None
+        except VoiceAgentProtocolError as exc:
+            logger.warning(
+                "Голосовой агент вернул некорректный ответ при изменении alice_connected (%s)",
+                type(exc).__name__,
+            )
+            await debug_logger.warning(
+                "alice_connected_change_failed",
+                details={
+                    "key": ALICE_CONNECTED,
+                    "alice_connected": desired,
+                    "error_type": type(exc).__name__,
+                    "reason": "agent_protocol",
+                },
+            )
+            raise HTTPException(status_code=502, detail=_VOICE_AGENT_BAD_RESPONSE_DETAIL) from None
+        except VoiceAgentConnectionError as exc:
+            logger.info(
+                "Голосовой агент отклонил изменение alice_connected (%s)",
+                type(exc).__name__,
+            )
+            await debug_logger.warning(
+                "alice_connected_change_failed",
+                details={
+                    "key": ALICE_CONNECTED,
+                    "alice_connected": desired,
+                    "error_type": type(exc).__name__,
+                    "reason": "agent_rejected",
+                },
+            )
+            raise HTTPException(
+                status_code=409, detail=_alice_connection_error_detail(desired)
+            ) from None
+        if result.connected != desired:
+            logger.info("Голосовой агент не изменил подключение к запрошенному состоянию")
+            await debug_logger.warning(
+                "alice_connected_change_failed",
+                details={
+                    "key": ALICE_CONNECTED,
+                    "alice_connected": desired,
+                    "error_type": "VoiceAgentConnectionError",
+                    "reason": "connected_mismatch",
+                },
+            )
+            raise HTTPException(status_code=409, detail=_alice_connection_error_detail(desired))
+        try:
+            state = await state_store.set_boolean(ALICE_CONNECTED, desired)
+        except UnknownStateError:
+            raise HTTPException(status_code=404, detail=_UNKNOWN_STATE_DETAIL) from None
+        except StateError as exc:
+            logger.error(
+                "Не удалось сохранить alice_connected после действия агента (%s)",
+                type(exc).__name__,
+            )
+            await debug_logger.error(
+                "alice_connected_store_failed",
+                details={
+                    "key": ALICE_CONNECTED,
+                    "alice_connected": desired,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            if previous.value != desired:
+                try:
+                    revert = await voice_gateway.set_connected(previous.value)
+                except Exception as compensation_exc:
+                    logger.warning(
+                        "Не удалось вернуть подключение Алисы (%s)",
+                        type(compensation_exc).__name__,
+                    )
+                    await debug_logger.warning(
+                        "alice_connected_compensation_failed",
+                        details={
+                            "key": ALICE_CONNECTED,
+                            "alice_connected": previous.value,
+                            "error_type": type(compensation_exc).__name__,
+                        },
+                    )
+                else:
+                    if revert.connected == previous.value:
+                        await debug_logger.info(
+                            "alice_connected_compensated",
+                            details={
+                                "key": ALICE_CONNECTED,
+                                "alice_connected": previous.value,
+                            },
+                        )
+                    else:
+                        await debug_logger.warning(
+                            "alice_connected_compensation_failed",
+                            details={
+                                "key": ALICE_CONNECTED,
+                                "alice_connected": previous.value,
+                                "reason": "connected_mismatch",
+                            },
+                        )
+            raise HTTPException(status_code=503, detail=_STORE_UNAVAILABLE_DETAIL) from None
+        await debug_logger.info(
+            "alice_connected_changed",
+            details={"key": ALICE_CONNECTED, "alice_connected": state.value},
+        )
+        return state
 
     def require_auth(request: Request) -> None:
         token = request.cookies.get(COOKIE_NAME)
@@ -565,6 +747,9 @@ def create_app(
         # Неизвестный ключ не должен даже обращаться к хранилищу.
         if key not in STATE_DEFINITIONS:
             raise HTTPException(status_code=404, detail=_UNKNOWN_STATE_DETAIL)
+        if key == ALICE_CONNECTED:
+            state = await set_alice_connected(body.value)
+            return StateResponse(state=_state_item(state))
         try:
             state = await state_store.set_boolean(key, body.value)
         except UnknownStateError:
@@ -706,6 +891,7 @@ def create_app(
                 "camera": scenario.camera,
                 "zone": scenario.zone,
                 "action": scenario.action,
+                "actions": list(scenario.actions),
             },
         )
         return ScenarioResponse(scenario=_scenario_item(scenario))
@@ -740,6 +926,7 @@ def create_app(
                 "camera": updated.camera,
                 "zone": updated.zone,
                 "action": updated.action,
+                "actions": list(updated.actions),
             },
         )
         return ScenarioResponse(scenario=_scenario_item(updated))

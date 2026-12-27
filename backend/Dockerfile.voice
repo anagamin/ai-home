@@ -1,0 +1,25 @@
+# Образ voice-notifier: backend + Silero TTS (torch CPU, без CUDA).
+# Модель TTS в образ НЕ входит — монтируется /models:ro (VOICE_TTS_MODEL_PATH).
+FROM python:3.13.13-slim-trixie
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+COPY pyproject.toml README.md ./
+COPY src ./src
+
+# Модель Silero v5 пишет WAV через stdlib wave и использует только torch/numpy
+# (проверено по коду пакета v5_6_ru.pt: torch, numpy, stdlib; torchaudio/soundfile не нужны).
+RUN pip install --no-cache-dir . \
+    && pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.16.0+cpu \
+    && pip install --no-cache-dir numpy==2.5.5
+
+RUN groupadd --gid 10001 webchat \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin webchat
+
+USER webchat
+
+CMD ["python", "-m", "ai_house.voice_notifier"]

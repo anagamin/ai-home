@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -546,3 +547,219 @@ def test_debug_log_retention_validation() -> None:
     for raw in ("abc", "0", "-1", "366", "1.5"):
         with pytest.raises(SettingsError, match="DEBUG_LOG_RETENTION_DAYS"):
             settings_from({"DEBUG_LOG_RETENTION_DAYS": raw})
+
+
+# --- Голосовой хост-агент (voice_client) ---
+
+
+def test_voice_agent_defaults() -> None:
+    settings = settings_from({})
+    assert settings.voice_agent_socket == "/run/voice-agent/agent.sock"
+    assert settings.voice_agent_token == ""
+    assert settings.voice_agent_timeout_seconds == 45.0
+    assert settings.voice_agent_play_timeout_seconds == 120.0
+
+
+def test_voice_agent_custom_values() -> None:
+    settings = settings_from(
+        {
+            "VOICE_AGENT_SOCKET": "/run/custom/voice.sock",
+            "VOICE_AGENT_TOKEN": "voice-token-123",
+            "VOICE_AGENT_TIMEOUT_SECONDS": "2.5",
+            "VOICE_AGENT_PLAY_TIMEOUT_SECONDS": "45",
+        }
+    )
+    assert settings.voice_agent_socket == "/run/custom/voice.sock"
+    assert settings.voice_agent_token == "voice-token-123"
+    assert settings.voice_agent_timeout_seconds == 2.5
+    assert settings.voice_agent_play_timeout_seconds == 45.0
+
+
+def test_voice_agent_socket_validation() -> None:
+    for raw in ("relative.sock", "/tmp/voice agent.sock", "/tmp/voice\n.sock"):
+        with pytest.raises(SettingsError, match="VOICE_AGENT_SOCKET"):
+            settings_from({"VOICE_AGENT_SOCKET": raw})
+    assert (
+        settings_from({"VOICE_AGENT_SOCKET": "  "}).voice_agent_socket
+        == "/run/voice-agent/agent.sock"
+    )
+
+
+def test_voice_agent_token_validation_and_no_secret_leak() -> None:
+    for token in ("токен", "bad token", "line\nbreak"):
+        with pytest.raises(SettingsError, match="VOICE_AGENT_TOKEN") as exc_info:
+            settings_from({"VOICE_AGENT_TOKEN": token})
+        assert token not in str(exc_info.value)
+
+
+def test_voice_agent_timeouts_validation() -> None:
+    for raw in ("abc", "0", "-1", "0.05", "300.1", "nan"):
+        with pytest.raises(SettingsError, match="VOICE_AGENT_TIMEOUT_SECONDS"):
+            settings_from({"VOICE_AGENT_TIMEOUT_SECONDS": raw})
+    for raw in ("abc", "0", "-1", "0.05", "600.1", "inf"):
+        with pytest.raises(SettingsError, match="VOICE_AGENT_PLAY_TIMEOUT_SECONDS"):
+            settings_from({"VOICE_AGENT_PLAY_TIMEOUT_SECONDS": raw})
+    assert (
+        settings_from(
+            {
+                "VOICE_AGENT_TIMEOUT_SECONDS": "0.1",
+                "VOICE_AGENT_PLAY_TIMEOUT_SECONDS": "600",
+            }
+        ).voice_agent_play_timeout_seconds
+        == 600.0
+    )
+
+
+# --- Голосовые уведомления (TTS, доставки, агент) ---
+
+VOICE_ENABLED_ENV: Mapping[str, str] = {
+    "VOICE_NOTIFY_ENABLED": "true",
+    "VOICE_AGENT_TOKEN": "voice-token-123",
+    "VOICE_BLUETOOTH_MAC": "aa:bb:cc:dd:ee:ff",
+}
+
+
+def test_voice_notify_defaults() -> None:
+    settings = settings_from({})
+    assert settings.voice_notify_enabled is False
+    assert settings.voice_notify_poll_seconds == 2.0
+    assert settings.voice_bluetooth_mac == ""
+    assert settings.voice_audio_sink == ""
+    assert settings.voice_tts_model_id == "v5_6_ru"
+    assert settings.voice_tts_model_path == "/models/silero/v5_6_ru.pt"
+    assert settings.voice_tts_speaker == "baya"
+    assert settings.voice_tts_sample_rate == 48000
+    assert settings.voice_tts_threads == 1
+    assert settings.voice_tts_max_text_length == 500
+    assert settings.voice_delivery_max_attempts == 5
+    assert settings.voice_delivery_max_age_seconds == 300.0
+    assert settings.voice_max_wav_bytes == 10 * 1024 * 1024
+    assert settings.voice_max_wav_duration_seconds == 60.0
+
+
+def test_voice_notify_custom_values_and_mac_normalized() -> None:
+    settings = settings_from(
+        {
+            **VOICE_ENABLED_ENV,
+            "VOICE_NOTIFY_POLL_SECONDS": "5.5",
+            "VOICE_BLUETOOTH_MAC": "aa:bb:cc:dd:ee:01",
+            "VOICE_AUDIO_SINK": "bluez_output.AA_BB_CC_DD_EE_01.1",
+            "VOICE_TTS_MODEL_ID": "v5_6_ru",
+            "VOICE_TTS_MODEL_PATH": "/models/custom/model.pt",
+            "VOICE_TTS_SPEAKER": "aidar",
+            "VOICE_TTS_SAMPLE_RATE": "24000",
+            "VOICE_TTS_THREADS": "4",
+            "VOICE_TTS_MAX_TEXT_LENGTH": "200",
+            "VOICE_DELIVERY_MAX_ATTEMPTS": "3",
+            "VOICE_DELIVERY_MAX_AGE_SECONDS": "60",
+            "VOICE_MAX_WAV_BYTES": "2048",
+            "VOICE_MAX_WAV_DURATION_SECONDS": "5.5",
+        }
+    )
+    assert settings.voice_notify_enabled is True
+    assert settings.voice_notify_poll_seconds == 5.5
+    assert settings.voice_bluetooth_mac == "AA:BB:CC:DD:EE:01"
+    assert settings.voice_audio_sink == "bluez_output.AA_BB_CC_DD_EE_01.1"
+    assert settings.voice_tts_model_path == "/models/custom/model.pt"
+    assert settings.voice_tts_speaker == "aidar"
+    assert settings.voice_tts_sample_rate == 24000
+    assert settings.voice_tts_threads == 4
+    assert settings.voice_tts_max_text_length == 200
+    assert settings.voice_delivery_max_attempts == 3
+    assert settings.voice_delivery_max_age_seconds == 60.0
+    assert settings.voice_max_wav_bytes == 2048
+    assert settings.voice_max_wav_duration_seconds == 5.5
+
+
+def test_voice_notify_requires_token_and_mac_when_enabled() -> None:
+    with pytest.raises(SettingsError, match="VOICE_AGENT_TOKEN"):
+        settings_from({**VOICE_ENABLED_ENV, "VOICE_AGENT_TOKEN": ""})
+    with pytest.raises(SettingsError, match="VOICE_BLUETOOTH_MAC"):
+        settings_from({**VOICE_ENABLED_ENV, "VOICE_BLUETOOTH_MAC": ""})
+    # Без включения токен/MAC не обязательны; допустимый минимум проходит.
+    assert settings_from({}).voice_notify_enabled is False
+    assert settings_from(VOICE_ENABLED_ENV).voice_notify_enabled is True
+
+
+def test_voice_notify_validation_ranges_and_formats() -> None:
+    for raw in ("maybe", "2"):
+        with pytest.raises(SettingsError, match="VOICE_NOTIFY_ENABLED"):
+            settings_from({"VOICE_NOTIFY_ENABLED": raw})
+    for raw in ("abc", "0.4", "60.1", "0", "-1"):
+        with pytest.raises(SettingsError, match="VOICE_NOTIFY_POLL_SECONDS"):
+            settings_from({"VOICE_NOTIFY_POLL_SECONDS": raw})
+    for raw in ("AA:BB:CC:DD:EE", "AA-BB-CC-DD-EE-FF", "zz:bb:cc:dd:ee:ff", "AA:BB:CC:DD:EE:FF:00"):
+        with pytest.raises(SettingsError, match="VOICE_BLUETOOTH_MAC"):
+            settings_from({"VOICE_BLUETOOTH_MAC": raw})
+    for raw in ("bad sink", "sink;rm", "имя"):
+        with pytest.raises(SettingsError, match="VOICE_AUDIO_SINK"):
+            settings_from({"VOICE_AUDIO_SINK": raw})
+    for raw in ("../model", "v5 model", "a/b"):
+        with pytest.raises(SettingsError, match="VOICE_TTS_MODEL_ID"):
+            settings_from({"VOICE_TTS_MODEL_ID": raw})
+    for raw in ("relative/model.pt", "/models/bad path.pt", "/models/bad\npath.pt"):
+        with pytest.raises(SettingsError, match="VOICE_TTS_MODEL_PATH"):
+            settings_from({"VOICE_TTS_MODEL_PATH": raw})
+    for raw in ("Baya", "baya!", "очень_длинный_голос_больше_тридцати_двух_символов"):
+        with pytest.raises(SettingsError, match="VOICE_TTS_SPEAKER"):
+            settings_from({"VOICE_TTS_SPEAKER": raw})
+    for raw in ("44100", "16000", "0", "abc"):
+        with pytest.raises(SettingsError, match="VOICE_TTS_SAMPLE_RATE"):
+            settings_from({"VOICE_TTS_SAMPLE_RATE": raw})
+    for raw in ("8000", "24000", "48000"):
+        assert settings_from({"VOICE_TTS_SAMPLE_RATE": raw}).voice_tts_sample_rate == int(raw)
+    for raw in ("0", "-1", "17", "1.5"):
+        with pytest.raises(SettingsError, match="VOICE_TTS_THREADS"):
+            settings_from({"VOICE_TTS_THREADS": raw})
+    for raw in ("0", "5001", "abc"):
+        with pytest.raises(SettingsError, match="VOICE_TTS_MAX_TEXT_LENGTH"):
+            settings_from({"VOICE_TTS_MAX_TEXT_LENGTH": raw})
+    for raw in ("0", "21", "abc"):
+        with pytest.raises(SettingsError, match="VOICE_DELIVERY_MAX_ATTEMPTS"):
+            settings_from({"VOICE_DELIVERY_MAX_ATTEMPTS": raw})
+    for raw in ("9", "86401", "abc", "nan"):
+        with pytest.raises(SettingsError, match="VOICE_DELIVERY_MAX_AGE_SECONDS"):
+            settings_from({"VOICE_DELIVERY_MAX_AGE_SECONDS": raw})
+    for raw in ("1023", "104857601", "0", "abc"):
+        with pytest.raises(SettingsError, match="VOICE_MAX_WAV_BYTES"):
+            settings_from({"VOICE_MAX_WAV_BYTES": raw})
+    for raw in ("0.4", "600.1", "0", "abc", "nan"):
+        with pytest.raises(SettingsError, match="VOICE_MAX_WAV_DURATION_SECONDS"):
+            settings_from({"VOICE_MAX_WAV_DURATION_SECONDS": raw})
+
+
+def test_voice_disabled_does_not_require_token_or_mac() -> None:
+    settings = settings_from(
+        {
+            "VOICE_NOTIFY_ENABLED": "false",
+            "VOICE_AGENT_TOKEN": "",
+            "VOICE_BLUETOOTH_MAC": "",
+        }
+    )
+    assert settings.voice_notify_enabled is False
+
+
+def test_env_example_is_valid_for_webchat_vision_and_migrate() -> None:
+    example = Path(__file__).resolve().parents[1] / ".env.example"
+    env: dict[str, str] = {}
+    for line in example.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        env[key.strip()] = value.strip()
+    assert env["VOICE_NOTIFY_ENABLED"] == "false"
+    settings = Settings.from_env(env)
+    assert settings.voice_notify_enabled is False
+    assert settings.voice_agent_token == ""
+    assert settings.voice_bluetooth_mac == ""
+    # Общие настройки (webchat/vision/migrate) загружаются без ошибок.
+    assert settings.house_timezone == ZoneInfo("Europe/Moscow")
+    assert settings.postgres_password == ""
+
+
+def test_voice_enabled_missing_token_error_does_not_leak_value() -> None:
+    token = "secret-token-value"
+    with pytest.raises(SettingsError, match="VOICE_AGENT_TOKEN") as exc_info:
+        settings_from({**VOICE_ENABLED_ENV, "VOICE_AGENT_TOKEN": ""})
+    assert token not in str(exc_info.value)
