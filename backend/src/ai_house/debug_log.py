@@ -10,7 +10,11 @@ DSN/RTSP URL, cookie, изображения/base64, chat_id не попадаю
 любые ошибки журнала не пробрасываются в основной цикл, ошибка записи
 печатается в stdout не чаще раза в минуту, дедупликация в памяти по
 (source, dedup_key) с TTL и LRU ≤ 2048 (подавленные дубликаты считаются
-и попадают в следующую запись как `suppressed_count`).
+и попадают в следующую запись как `suppressed_count`). Ключ дедупликации
+фиксируется только после успешной записи в хранилище: сбой первой записи
+не подавляет повторы в пределах TTL. При вытеснении ключа по LRU
+накопленные для него suppressed не переносятся в следующую запись
+(сбрасываются), но остаются учтёнными в общем `suppressed_count`.
 """
 
 from __future__ import annotations
@@ -426,6 +430,7 @@ class PostgresDebugLogStore:
         normalized_message = normalize_message(message)
         normalized_details = normalize_details(details)
         details_json = _dumps_details(normalized_details)
+        normalized_created_at = None if created_at is None else _normalize_created_at(created_at)
         async with db_operation("запись в журнал отладки"):
             pool = await self._database.get_pool()
             row = await pool.fetchrow(
@@ -434,7 +439,7 @@ class PostgresDebugLogStore:
                 normalized_source,
                 normalized_message,
                 details_json,
-                created_at,
+                normalized_created_at,
             )
         if row is None:  # pragma: no cover - INSERT RETURNING всегда возвращает строку
             raise DatabaseError("запись журнала отладки не найдена после вставки")
@@ -476,9 +481,10 @@ class PostgresDebugLogStore:
     async def cleanup(self, retention_days: int, now: datetime | None = None) -> int:
         if retention_days < 1:
             raise ValueError("retention_days должен быть положительным")
+        normalized_now = None if now is None else _normalize_created_at(now)
         async with db_operation("очистка журнала отладки"):
             pool = await self._database.get_pool()
-            status = await pool.execute(_CLEANUP_DEBUG_LOGS_SQL, retention_days, now)
+            status = await pool.execute(_CLEANUP_DEBUG_LOGS_SQL, retention_days, normalized_now)
         return _rowcount(status)
 
 
@@ -493,6 +499,11 @@ class DebugLogger:
 
     Любая ошибка хранилища/таймаут/невалидные данные не пробрасываются в
     основной цикл; сбой журнала печатается в stdout не чаще раза в минуту.
+    Ключ дедупликации фиксируется только после успешного append: неудачная
+    запись не подавляет повторы в пределах TTL. Накопленные suppressed
+    записываются со следующей успешной записью того же ключа после TTL;
+    при вытеснении ключа по LRU они сбрасываются (общий `suppressed_count`
+    при этом их по-прежнему учитывает).
     """
 
     def __init__(
@@ -591,6 +602,9 @@ class DebugLogger:
         if self._store is None:
             return
         merged: dict[str, object] = dict(details) if details is not None else {}
+        key: tuple[str, str] | None = None
+        now = 0.0
+        ttl = 0.0
         if dedup_key is not None:
             now = self._clock()
             key = (self._source, dedup_key)
@@ -601,19 +615,23 @@ class DebugLogger:
                     self._suppressed_total += 1
                     self._dedup.move_to_end(key)
                     return
-                suppressed = state.suppressed
-                del self._dedup[key]
-                if suppressed:
-                    merged["suppressed_count"] = int(merged.get("suppressed_count", 0)) + suppressed
+                # TTL истёк: накопленные suppressed уйдут в эту запись, но
+                # истёкшее состояние удаляем/заменяем только после успеха —
+                # при сбое append повторим с тем же счётчиком.
+                if state.suppressed:
+                    merged["suppressed_count"] = (
+                        int(merged.get("suppressed_count", 0)) + state.suppressed
+                    )
             ttl = self._dedup_ttl if dedup_ttl_seconds is None else dedup_ttl_seconds
-            self._dedup[key] = _DedupState(expires_at=now + ttl)
-            self._dedup.move_to_end(key)
-            while len(self._dedup) > self._dedup_max:
-                self._dedup.popitem(last=False)
         await asyncio.wait_for(
             self._store.append(level, self._source, message, merged),
             timeout=self._timeout,
         )
+        if key is not None:
+            self._dedup[key] = _DedupState(expires_at=now + ttl)
+            self._dedup.move_to_end(key)
+            while len(self._dedup) > self._dedup_max:
+                self._dedup.popitem(last=False)
 
     def _report_failure(self, error_type: str) -> None:
         try:

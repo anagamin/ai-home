@@ -17,10 +17,11 @@ import json
 import logging
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Protocol, TypeVar
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -83,6 +84,12 @@ _MAX_EVENT_CHECKS_PER_CYCLE = 10  # лимит HTTP get_event в _expire_disappe
 _VISION_REASON_MAX_LENGTH = 500
 _FIXED_FRAME_CACHE_LIMIT = 16  # закэшированные кропы проверенных vision кадров
 _TELEGRAM_CAPTION_MAX_LENGTH = 1024  # лимит подписи к фото Telegram
+# Память отметок «уже залогировано» ограничена TTL и LRU (воркер живёт долго
+# в контейнере с mem_limit 192m). Потеря отметки — только повтор info-записи.
+_DEBUG_MARK_TTL_SECONDS = 6 * 3600.0
+_DEBUG_MARK_MAX_ENTRIES = 2048
+
+_MarkKey = TypeVar("_MarkKey")
 
 
 class VisionResponseError(Exception):
@@ -260,9 +267,29 @@ class VisionScenarioWorker:
         # использовать тот же кадр, что проверяла модель (m1).
         self._fixed_frames: dict[UUID, CameraFrame] = {}
         self._debug = debug_log or DebugLogger(None, "vision-scenarios")
-        self._logged_candidates: set[tuple[str, str]] = set()
-        self._zone_missed_logged: set[str] = set()
+        self._logged_candidates: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._zone_missed_logged: OrderedDict[str, float] = OrderedDict()
         self._frigate_poll_failed = False
+
+    def _debug_mark_active(self, marks: OrderedDict[_MarkKey, float], key: _MarkKey) -> bool:
+        expires_at = marks.get(key)
+        if expires_at is None:
+            return False
+        if expires_at <= self._clock():
+            return False
+        marks.move_to_end(key)
+        return True
+
+    def _mark_debug_once(self, marks: OrderedDict[_MarkKey, float], key: _MarkKey) -> None:
+        """Отметка «уже залогировано» с TTL и LRU (память воркера ограничена).
+
+        Fail-safe: потеря отметки из-за TTL/вытеснения может привести лишь к
+        повторной info-записи в debug_logs, на логику сценариев не влияет.
+        """
+        marks[key] = self._clock() + _DEBUG_MARK_TTL_SECONDS
+        marks.move_to_end(key)
+        while len(marks) > _DEBUG_MARK_MAX_ENTRIES:
+            marks.popitem(last=False)
 
     async def _dlog(
         self,
@@ -288,7 +315,7 @@ class VisionScenarioWorker:
             "warning",
             "Сбой хранилища сценариев",
             {"stage": stage, "error_type": type(exc).__name__},
-            dedup_key=f"db:{stage}",
+            dedup_key=f"db:{stage}:{type(exc).__name__}",
         )
 
     async def _log_expired(
@@ -525,7 +552,7 @@ class VisionScenarioWorker:
                 "warning",
                 "Ошибка опроса Frigate в сценариях",
                 {"stage": "get_events", "error_type": type(exc).__name__},
-                dedup_key="frigate_poll_failed",
+                dedup_key=f"frigate_poll_failed:{type(exc).__name__}",
             )
             return False
         if self._frigate_poll_failed:
@@ -540,9 +567,10 @@ class VisionScenarioWorker:
             events_by_id.values(), key=lambda event: (event.start_time, event.id)
         )
         # Диагностика промахов по зонам: камера/метка подходят, зоны нет.
-        # Один раз на event_id за процесс, со всеми ожидаемыми сценариями.
+        # Один раз на event_id в пределах TTL/LRU отметок, со всеми ожидаемыми
+        # сценариями; потеря отметки — лишь повтор info-записи.
         for event in sorted_events:
-            if event.id in self._zone_missed_logged:
+            if self._debug_mark_active(self._zone_missed_logged, event.id):
                 continue
             expected_zones = [
                 {"scenario_id": str(scenario.id), "zone": scenario.zone}
@@ -552,7 +580,7 @@ class VisionScenarioWorker:
                 and scenario.zone not in event.zones
             ]
             if expected_zones:
-                self._zone_missed_logged.add(event.id)
+                self._mark_debug_once(self._zone_missed_logged, event.id)
                 await self._dlog(
                     "info",
                     "Событие подходит по камере/метке, но нужной зоны нет",
@@ -595,8 +623,8 @@ class VisionScenarioWorker:
                     has_snapshot=event.has_snapshot,
                 )
                 candidate_key = (str(scenario.id), event.id)
-                if candidate_key not in self._logged_candidates:
-                    self._logged_candidates.add(candidate_key)
+                if not self._debug_mark_active(self._logged_candidates, candidate_key):
+                    self._mark_debug_once(self._logged_candidates, candidate_key)
                     details: dict[str, object] = {
                         "scenario_id": str(scenario.id),
                         "scenario_name": scenario.name,
@@ -675,7 +703,7 @@ class VisionScenarioWorker:
                         "event_id": incident.event_id,
                         "error_type": type(exc).__name__,
                     },
-                    dedup_key=f"frigate_event:{incident.event_id}",
+                    dedup_key=f"frigate_event:{incident.event_id}:{type(exc).__name__}",
                 )
                 continue
             if event is None:
@@ -1148,7 +1176,7 @@ class VisionScenarioWorker:
                 "warning",
                 "Снимок события недоступен в Frigate",
                 {**base_details, "error_type": type(exc).__name__},
-                dedup_key=f"snapshot_fetch:{incident.event_id}",
+                dedup_key=f"snapshot_fetch:{incident.event_id}:{type(exc).__name__}",
             )
             return
         if snapshot is None:
@@ -1511,7 +1539,7 @@ class VisionScenarioWorker:
                     "camera": delivery.camera,
                     "error_type": type(exc).__name__,
                 },
-                dedup_key=f"delivery_snapshot_error:{delivery.event_id}",
+                dedup_key=(f"delivery_snapshot_error:{delivery.event_id}:{type(exc).__name__}"),
             )
             raise
         fallback_error: Exception | None = None

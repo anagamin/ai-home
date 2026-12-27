@@ -21,15 +21,18 @@ from conftest import (
 )
 
 from ai_house.conversations import ConversationStore
+from ai_house.debug_log import DebugLogger, InMemoryDebugLogStore
 from ai_house.states import InMemoryStateStore
 from ai_house.telegram import (
     TelegramAPI,
     TelegramAPIError,
     TelegramBot,
+    TelegramPollStatus,
     TelegramUnavailableError,
     poll_forever,
     split_message,
 )
+from ai_house.telegram_bot import poll_status_logger
 
 TOKEN = "123456:TEST-TOKEN"
 BASE_URL = "https://api.telegram.org"
@@ -696,6 +699,7 @@ UpdateHandler = Callable[[dict[str, object]], Awaitable[None]]
 def run_poll(
     batches: list[list[dict[str, object]] | Exception],
     handler: UpdateHandler | None = None,
+    on_status: Callable[[TelegramPollStatus], Awaitable[None]] | None = None,
 ) -> tuple[FakePollAPI, list[float]]:
     """Запускает poll_forever на сценарии; возвращает API (offset'ы) и паузы sleep."""
 
@@ -716,6 +720,7 @@ def run_poll(
             25,
             stop_event=stop_event,
             sleep=fake_sleep,
+            on_status=on_status,
         )
         return api, sleeps
 
@@ -772,6 +777,75 @@ def test_poll_forever_handler_failure_does_not_stop_loop() -> None:
     api, _ = run_poll([[{"update_id": 10}, {"update_id": 11}]], failing_handler)
     assert handled == [10, 11]  # первый вызов упал, но оба обновления обработаны
     assert api.offsets == [None, 12]
+
+
+def test_poll_forever_reports_error_changes_and_recovery_once() -> None:
+    statuses: list[TelegramPollStatus] = []
+
+    async def on_status(status: TelegramPollStatus) -> None:
+        statuses.append(status)
+
+    run_poll(
+        [
+            TelegramUnavailableError("сеть"),
+            TelegramUnavailableError("сеть"),  # повтор того же типа — без события
+            TelegramAPIError("конфликт поллинга", error_code=409),
+            TelegramAPIError("конфликт поллинга", error_code=409),  # тот же код
+            TelegramUnavailableError("сеть"),  # смена типа — событие
+            [],  # успех — восстановление
+            TelegramAPIError("плохой запрос", error_code=400),  # новая серия
+            [],  # восстановление
+        ],
+        on_status=on_status,
+    )
+    assert statuses == [
+        TelegramPollStatus("error", error_type="TelegramUnavailableError"),
+        TelegramPollStatus("error", error_type="TelegramAPIError", error_code=409),
+        TelegramPollStatus("error", error_type="TelegramUnavailableError"),
+        TelegramPollStatus("recovered"),
+        TelegramPollStatus("error", error_type="TelegramAPIError", error_code=400),
+        TelegramPollStatus("recovered"),
+    ]
+
+
+def test_poll_forever_status_callback_failure_does_not_stop_loop() -> None:
+    async def broken(_: TelegramPollStatus) -> None:
+        raise RuntimeError("сбой диагностики")
+
+    api, sleeps = run_poll(
+        [TelegramUnavailableError("сеть"), []],
+        on_status=broken,
+    )
+    assert len(api.offsets) >= 2
+    assert sleeps == [1.0]
+
+
+def test_poll_status_logger_writes_debug_logs_without_exception_text() -> None:
+    store = InMemoryDebugLogStore()
+    logger = DebugLogger(store, "telegram-bot")
+    on_status = poll_status_logger(logger)
+
+    async def scenario() -> None:
+        await on_status(TelegramPollStatus("error", error_type="TelegramUnavailableError"))
+        await on_status(TelegramPollStatus("error", error_type="TelegramAPIError", error_code=409))
+        await on_status(TelegramPollStatus("recovered"))
+
+    asyncio.run(scenario())
+    entries = sorted(asyncio.run(store.list()), key=lambda entry: entry.id)
+    assert [entry.level for entry in entries] == ["warning", "warning", "info"]
+    assert entries[0].source == "telegram-bot"
+    assert entries[0].message == "Ошибка long polling Telegram"
+    assert entries[0].details == {
+        "stage": "polling",
+        "error_type": "TelegramUnavailableError",
+    }
+    assert entries[1].details == {
+        "stage": "polling",
+        "error_type": "TelegramAPIError",
+        "error_code": 409,
+    }
+    assert entries[2].message == "Long polling Telegram восстановлен"
+    assert entries[2].details == {"stage": "polling"}
 
 
 def test_poll_forever_stops_immediately_when_event_set() -> None:

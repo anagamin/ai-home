@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
+import subprocess
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -239,7 +242,25 @@ def test_index_page_has_debug_tab() -> None:
     assert "Ранее" in response.text
     assert "debug-load-more" in response.text
     assert "Intl.DateTimeFormat" in response.text
+    assert "AIHouseDebugLogic" in response.text
+    assert "prependDebugEntries" in response.text
+    assert "applyDebugResponseMeta(data, !incremental)" in response.text
     assert ".innerHTML" not in response.text
+
+
+def test_debug_ui_logic_js() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node не установлен — JS-проверка вкладки «Отладка» пропущена")
+    script = Path(__file__).with_name("check_debug_ui_logic.js")
+    result = subprocess.run(
+        [node, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 # --- Логирование действий webchat (source webchat) ---
@@ -352,6 +373,46 @@ def test_watch_home_change_logged() -> None:
     other = client.patch("/api/states/unknown", json={"value": True})
     assert other.status_code == 404
     assert len(asyncio.run(store.list())) == 1
+
+
+def test_scenarios_frigate_config_errors_logged_with_endpoint_and_type() -> None:
+    store = InMemoryDebugLogStore()
+    gateway = FakeCameraGateway(config_error=FrigateUnavailableError("нет связи"))
+    client = _client_with_store(store, frigate=gateway)
+
+    assert client.get("/api/scenarios/options").status_code == 503
+    assert client.get("/api/scenarios/options").status_code == 503
+    entries = asyncio.run(store.list())
+    assert len(entries) == 1
+    assert entries[0].level == "warning"
+    assert entries[0].message == "frigate_error"
+    assert entries[0].details == {
+        "endpoint": "/api/scenarios/options",
+        "error_type": "FrigateUnavailableError",
+    }
+    assert "нет связи" not in _entries_text(entries)
+
+    gateway.config_error = FrigateResponseError("битый конфиг")
+    assert client.post("/api/scenarios", json=SCENARIO_PAYLOAD).status_code == 502
+    entries = asyncio.run(store.list())
+    assert entries[0].details == {
+        "endpoint": "/api/scenarios",
+        "error_type": "FrigateResponseError",
+    }
+
+    gateway.config_error = None
+    created = client.post("/api/scenarios", json=SCENARIO_PAYLOAD)
+    assert created.status_code == 201
+    scenario_id = created.json()["scenario"]["id"]
+    gateway.config_error = FrigateUnavailableError("нет связи")
+    assert client.put(f"/api/scenarios/{scenario_id}", json=SCENARIO_PAYLOAD).status_code == 503
+    entries = asyncio.run(store.list())
+    assert entries[0].level == "warning"
+    assert entries[0].message == "frigate_error"
+    assert entries[0].details == {
+        "endpoint": "/api/scenarios/{scenario_id}",
+        "error_type": "FrigateUnavailableError",
+    }
 
 
 def test_scenario_crud_logged_without_request_content() -> None:

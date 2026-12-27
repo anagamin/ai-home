@@ -221,8 +221,23 @@ async def check_cleanup(store: DebugLogStore, clock: ContractClock) -> None:
     assert await store.cleanup(365, now=now) == 0
 
 
+async def check_naive_datetime(store: DebugLogStore, clock: ContractClock) -> None:
+    naive_at = datetime(2026, 12, 27, 11, 30, 0)
+    entry = await store.append("info", "webchat", "Naive время", created_at=naive_at)
+    assert entry.created_at.tzinfo is not None
+    assert entry.created_at == naive_at.replace(tzinfo=UTC)
+    listed = await store.list(limit=1)
+    assert listed[0].id == entry.id
+    assert listed[0].created_at == entry.created_at
+    # naive `now` в cleanup тоже нормализуется в UTC
+    removed = await store.cleanup(30, now=datetime(2027, 2, 1, 0, 0, 0))
+    assert removed == 1
+    assert await store.list() == []
+
+
 CONTRACT_CHECKS = (
     ("append_list_filters", check_append_list_filters),
     ("normalization", check_normalization),
     ("cleanup", check_cleanup),
+    ("naive_datetime", check_naive_datetime),
 )

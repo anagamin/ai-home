@@ -19,6 +19,7 @@ from ai_house.debug_log import DebugLogger, InMemoryDebugLogStore
 from ai_house.frigate import (
     CameraFrame,
     FrigateEvent,
+    FrigateResponseError,
     FrigateUnavailableError,
 )
 from ai_house.frigate_notifier import format_local_time
@@ -1745,6 +1746,31 @@ def test_worker_debug_logs_zone_missed_once_per_event_id() -> None:
     assert len(_debug_by_message(env, "Кандидат сценария наблюдается")) == 1
 
 
+def test_worker_debug_marks_bounded_by_lru_and_ttl(monkeypatch) -> None:
+    import ai_house.vision_scenarios as vision_module
+
+    monkeypatch.setattr(vision_module, "_DEBUG_MARK_TTL_SECONDS", 5.0)
+    monkeypatch.setattr(vision_module, "_DEBUG_MARK_MAX_ENTRIES", 2)
+    env = Env(events=[scenario_event()])
+    worker = env.worker
+    marks = worker._zone_missed_logged
+
+    assert worker._debug_mark_active(marks, "a") is False
+    worker._mark_debug_once(marks, "a")
+    worker._mark_debug_once(marks, "b")
+    assert list(marks) == ["a", "b"]
+    worker._mark_debug_once(marks, "c")
+    assert list(marks) == ["b", "c"]  # LRU: самая старая отметка вытеснена
+    assert worker._debug_mark_active(marks, "b") is True
+    assert worker._debug_mark_active(marks, "a") is False
+
+    env.clock.advance(5.0)
+    assert worker._debug_mark_active(marks, "b") is False  # TTL истёк
+    worker._mark_debug_once(marks, "b")
+    assert list(marks) == ["c", "b"]
+    assert len(worker._logged_candidates) == 0
+
+
 def test_worker_debug_logs_full_chain_candidate_dwell_vision_terminal_delivery() -> None:
     raw = '{"match": true, "confidence": 0.92, "reason": "кот виден"}'
     ai = ScriptedAI([raw])
@@ -1922,6 +1948,14 @@ def test_worker_debug_logs_frigate_poll_error_and_recovery() -> None:
     }
     assert "Frigate недоступен" not in json.dumps(failed[0].details, ensure_ascii=False)
 
+    # Смена типа ошибки не скрывается дедупликацией.
+    env.frigate.events_error = FrigateResponseError("битый ответ")
+    env.clock.advance(1)
+    env.run_cycle()
+    failed = _debug_by_message(env, "Ошибка опроса Frigate в сценариях")
+    assert len(failed) == 2
+    assert failed[1].details["error_type"] == "FrigateResponseError"
+
     env.frigate.events_error = None
     env.run_cycle()
     recovered = _debug_by_message(env, "Опрос Frigate в сценариях восстановлен")
@@ -1950,6 +1984,28 @@ def test_worker_debug_logs_db_errors_do_not_break_cycle() -> None:
         "error_type": "DatabaseUnavailableError",
     }
     assert "секрет БД" not in json.dumps([entry.details for entry in entries], ensure_ascii=False)
+
+
+def test_worker_debug_logs_db_error_type_change_not_hidden_by_dedup() -> None:
+    failing_store = InMemoryScenarioStore(failure=DatabaseUnavailableError("секрет БД"))
+    env = Env(store=failing_store)
+    env.run_cycle()
+    first = _debug_by_message(env, "Сбой хранилища сценариев")
+    assert [entry.details["error_type"] for entry in first] == [
+        "DatabaseUnavailableError",
+        "DatabaseUnavailableError",
+    ]
+
+    failing_store._failure = DatabaseError("другой сбой")
+    env.clock.advance(1)
+    env.run_cycle()
+    entries = _debug_by_message(env, "Сбой хранилища сценариев")
+    assert len(entries) == 3
+    assert entries[-1].details == {
+        "stage": "list_scenarios",
+        "error_type": "DatabaseError",
+    }
+    assert "секрет БД" not in json.dumps(entries[-1].details, ensure_ascii=False)
 
 
 def test_worker_debug_logs_telegram_retry_rate_limit_and_failed() -> None:

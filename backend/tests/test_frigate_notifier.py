@@ -23,6 +23,7 @@ from ai_house.debug_log import DebugLogger, InMemoryDebugLogStore
 from ai_house.frigate import (
     CameraFrame,
     FrigateEvent,
+    FrigateResponseError,
     FrigateUnavailableError,
     RecordingClipUnavailableError,
 )
@@ -2541,3 +2542,74 @@ def test_debug_logs_stage_errors_and_recovery() -> None:
         "error_type": "DatabaseNotConfiguredError",
     }
     assert any(e.details.get("stage") == "cleanup" for e in db_error)
+
+
+def test_debug_logs_stage_error_type_change_not_hidden_by_dedup() -> None:
+    fake_clock = FakeClock()
+    store, logger = debug_store_for(fake_clock)
+    frigate = FakeFrigateEvents([], events_error=FrigateUnavailableError("нет связи"))
+    notifier, _, _ = make_notifier(
+        frigate, FakeTelegramSender(), clock=fake_clock, debug_log=logger
+    )
+    cycle(notifier)
+    frigate._events_error = FrigateResponseError("битый ответ")
+    fake_clock.now += 1.0
+    cycle(notifier)
+    cycle(notifier)  # тот же тип/стадия — подавлено дедупликацией
+    errors = [
+        entry
+        for entry in debug_entries(store)
+        if entry.message == "Ошибка стадии воркера уведомлений"
+        and entry.details.get("stage") == "frigate_events"
+    ]
+    assert [entry.details["error_type"] for entry in errors] == [
+        "FrigateUnavailableError",
+        "FrigateResponseError",
+    ]
+
+
+def test_debug_logs_watch_disabled_recovered_when_watch_home_true() -> None:
+    fake_clock = FakeClock()
+    store, logger = debug_store_for(fake_clock)
+    notification_store = InMemoryNotificationStore(
+        failure=DatabaseNotConfiguredError("секрет БД"),
+        clock=lambda: fake_clock.as_datetime(),
+    )
+    states = InMemoryStateStore({"watch_home": False})
+    notifier, _, _ = make_notifier(
+        FakeFrigateEvents([]),
+        FakeTelegramSender(),
+        store=notification_store,
+        states=states,
+        clock=fake_clock,
+        debug_log=logger,
+    )
+    cycle(notifier)
+    entries = debug_entries(store)
+    assert any(
+        entry.message == "Ошибка стадии воркера уведомлений"
+        and entry.details
+        == {
+            "stage": "watch_disabled",
+            "error_type": "DatabaseNotConfiguredError",
+        }
+        for entry in entries
+    )
+    assert not any(
+        entry.message == "Стадия воркера уведомлений восстановлена"
+        and entry.details.get("stage") == "watch_disabled"
+        for entry in entries
+    )
+
+    notification_store._failure = None
+    asyncio.run(states.set_boolean("watch_home", True))
+    fake_clock.now += 1.0
+    cycle(notifier)
+    recovered = [
+        entry
+        for entry in debug_entries(store)
+        if entry.message == "Стадия воркера уведомлений восстановлена"
+        and entry.details == {"stage": "watch_disabled"}
+    ]
+    assert len(recovered) == 1
+    assert recovered[0].level == "info"

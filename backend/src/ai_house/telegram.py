@@ -12,7 +12,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Protocol
+from dataclasses import dataclass
+from typing import Literal, Protocol
 
 import httpx
 
@@ -64,6 +65,18 @@ class TelegramAPIError(TelegramError):
     def __init__(self, message: str, *, error_code: int | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+
+
+@dataclass(frozen=True)
+class TelegramPollStatus:
+    """Событие состояния long polling для диагностики (без текста исключений)."""
+
+    state: Literal["error", "recovered"]
+    error_type: str | None = None
+    error_code: int | None = None
+
+
+PollStatusCallback = Callable[[TelegramPollStatus], Awaitable[None]]
 
 
 def _is_int(value: object) -> bool:
@@ -390,6 +403,17 @@ def split_message(text: str, limit: int = _MESSAGE_LIMIT) -> list[str]:
     return parts
 
 
+async def _emit_poll_status(
+    on_status: PollStatusCallback | None, status: TelegramPollStatus
+) -> None:
+    if on_status is None:
+        return
+    try:
+        await on_status(status)
+    except Exception as exc:  # диагностика не должна ломать polling
+        logger.warning("Telegram: сбой обработчика состояния polling (%s)", type(exc).__name__)
+
+
 async def poll_forever(
     api: TelegramAPI,
     handler: Callable[[dict[str, object]], Awaitable[None]],
@@ -397,6 +421,7 @@ async def poll_forever(
     *,
     stop_event: asyncio.Event | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    on_status: PollStatusCallback | None = None,
 ) -> None:
     """Long polling: getUpdates → обработка; сбои не останавливают цикл.
 
@@ -404,18 +429,37 @@ async def poll_forever(
     обработчика не приводит к вечному повтору. TelegramUnavailableError —
     экспоненциальный backoff 1→2→…→30 с (сброс после успеха); TelegramAPIError
     (например, 409 при втором поллинге) — пауза 5 с. Остановка — stop_event.
+    Опциональный `on_status` получает события серии ошибок для диагностики:
+    первая ошибка, смена типа/кода ошибки и восстановление после успеха
+    (повторы той же ошибки не дублируются).
     """
     offset: int | None = None
     backoff_seconds = 1.0
+    last_error_signature: tuple[str, int | None] | None = None
     while stop_event is None or not stop_event.is_set():
         try:
             updates = await api.get_updates(offset, poll_timeout)
-        except TelegramUnavailableError:
+        except TelegramUnavailableError as exc:
+            error_type = type(exc).__name__
+            signature = (error_type, None)
+            if signature != last_error_signature:
+                last_error_signature = signature
+                await _emit_poll_status(
+                    on_status, TelegramPollStatus("error", error_type=error_type)
+                )
             logger.warning("Telegram недоступен — повтор через %.0f с", backoff_seconds)
             await sleep(backoff_seconds)
             backoff_seconds = min(backoff_seconds * 2, _MAX_BACKOFF_SECONDS)
             continue
         except TelegramAPIError as exc:
+            error_type = type(exc).__name__
+            signature = (error_type, exc.error_code)
+            if signature != last_error_signature:
+                last_error_signature = signature
+                await _emit_poll_status(
+                    on_status,
+                    TelegramPollStatus("error", error_type=error_type, error_code=exc.error_code),
+                )
             logger.warning(
                 "Telegram API ошибка (код=%s) — пауза %.0f с",
                 exc.error_code,
@@ -423,6 +467,9 @@ async def poll_forever(
             )
             await sleep(_API_ERROR_PAUSE_SECONDS)
             continue
+        if last_error_signature is not None:
+            last_error_signature = None
+            await _emit_poll_status(on_status, TelegramPollStatus("recovered"))
         backoff_seconds = 1.0
         for update in updates:
             update_id = update.get("update_id")

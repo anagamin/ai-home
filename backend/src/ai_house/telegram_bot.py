@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 
 from ai_house.config import Settings, SettingsError
 from ai_house.conversations import ConversationStore
@@ -16,9 +17,42 @@ from ai_house.debug_log import DebugLogger, PostgresDebugLogStore
 from ai_house.frigate import FrigateClient
 from ai_house.llm import DeepSeekProvider
 from ai_house.states import PostgresStateStore
-from ai_house.telegram import TelegramAPI, TelegramBot, TelegramError, poll_forever
+from ai_house.telegram import (
+    TelegramAPI,
+    TelegramBot,
+    TelegramError,
+    TelegramPollStatus,
+    poll_forever,
+)
 
 logger = logging.getLogger("ai_house.telegram_bot")
+
+
+def poll_status_logger(
+    debug_log: DebugLogger,
+) -> Callable[[TelegramPollStatus], Awaitable[None]]:
+    """Хук диагностики long polling: ошибки/восстановление в debug_logs.
+
+    Пишет только тип/код ошибки, без `str(exc)` и секретов; повторы одной
+    ошибки подавляет сам `poll_forever` (события — первая ошибка, смена
+    типа/кода и восстановление).
+    """
+
+    async def on_status(status: TelegramPollStatus) -> None:
+        if status.state == "error":
+            error_type = status.error_type or "UnknownError"
+            details: dict[str, object] = {"stage": "polling", "error_type": error_type}
+            if status.error_code is not None:
+                details["error_code"] = status.error_code
+            await debug_log.warning(
+                "Ошибка long polling Telegram",
+                details,
+                dedup_key=f"polling:{error_type}:{status.error_code}",
+            )
+        else:
+            await debug_log.info("Long polling Telegram восстановлен", {"stage": "polling"})
+
+    return on_status
 
 
 async def run() -> int:
@@ -73,7 +107,12 @@ async def run() -> int:
 
         bot = TelegramBot(api, settings, frigate, ai, conversations, states)
         try:
-            await poll_forever(api, bot.handle_update, settings.telegram_poll_timeout_seconds)
+            await poll_forever(
+                api,
+                bot.handle_update,
+                settings.telegram_poll_timeout_seconds,
+                on_status=poll_status_logger(debug_log),
+            )
         except Exception as exc:
             await debug_log.error(
                 "Фатальная ошибка long polling Telegram-бота",

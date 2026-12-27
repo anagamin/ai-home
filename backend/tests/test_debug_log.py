@@ -266,6 +266,90 @@ def test_logger_fail_safe_database_error_and_stdout_throttle(
     assert "Первая" not in output
 
 
+def test_logger_failed_append_does_not_set_dedup_key() -> None:
+    class FailOnceStore:
+        def __init__(self, inner: InMemoryDebugLogStore) -> None:
+            self.inner = inner
+            self.calls = 0
+
+        async def append(self, level, source, message, details=None, *, created_at=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise DatabaseUnavailableError("первый сбой")
+            return await self.inner.append(level, source, message, details, created_at=created_at)
+
+        async def list(self, limit=100, before_id=None, level=None, source=None):
+            return await self.inner.list(limit, before_id, level, source)
+
+        async def cleanup(self, retention_days, now=None):
+            return await self.inner.cleanup(retention_days, now)
+
+    clock = FakeClock()
+    inner = InMemoryDebugLogStore(clock=lambda: datetime.fromtimestamp(clock.now, tz=UTC))
+    store = FailOnceStore(inner)
+    logger = DebugLogger(store, "webchat", clock=clock, dedup_ttl_seconds=60.0)
+
+    async def scenario() -> None:
+        await logger.warning("Ошибка", {"event_id": "e1"}, dedup_key="same")
+        assert store.calls == 1
+        assert await inner.list() == []
+        assert logger.dedup_size == 0
+        # Первый append упал — повтор в пределах TTL снова пытается писать.
+        await logger.warning("Ошибка", {"event_id": "e1"}, dedup_key="same")
+        assert store.calls == 2
+        assert logger.dedup_size == 1
+        entries = await inner.list()
+        assert [entry.message for entry in entries] == ["Ошибка"]
+        # И только теперь ключ реально дедуплицирует.
+        await logger.warning("Ошибка", {"event_id": "e1"}, dedup_key="same")
+        assert store.calls == 2
+        assert logger.suppressed_count == 1
+
+    run(scenario())
+
+
+def test_logger_suppressed_count_survives_failed_append_after_ttl() -> None:
+    class FlakyStore:
+        def __init__(self, inner: InMemoryDebugLogStore) -> None:
+            self.inner = inner
+            self.fail_next = False
+            self.calls = 0
+
+        async def append(self, level, source, message, details=None, *, created_at=None):
+            self.calls += 1
+            if self.fail_next:
+                self.fail_next = False
+                raise DatabaseUnavailableError("сбой")
+            return await self.inner.append(level, source, message, details, created_at=created_at)
+
+        async def list(self, limit=100, before_id=None, level=None, source=None):
+            return await self.inner.list(limit, before_id, level, source)
+
+        async def cleanup(self, retention_days, now=None):
+            return await self.inner.cleanup(retention_days, now)
+
+    clock = FakeClock()
+    inner = InMemoryDebugLogStore(clock=lambda: datetime.fromtimestamp(clock.now, tz=UTC))
+    store = FlakyStore(inner)
+    logger = DebugLogger(store, "webchat", clock=clock, dedup_ttl_seconds=10.0)
+
+    async def scenario() -> None:
+        await logger.warning("Ошибка", {}, dedup_key="k")
+        await logger.warning("Ошибка", {}, dedup_key="k")
+        await logger.warning("Ошибка", {}, dedup_key="k")
+        clock.advance(10.0)
+        store.fail_next = True
+        await logger.warning("Ошибка", {}, dedup_key="k")
+        assert len(await inner.list()) == 1
+        # Следующая успешная запись после TTL несёт накопленные suppressed.
+        await logger.warning("Ошибка", {}, dedup_key="k")
+        entries = await inner.list()
+        assert len(entries) == 2
+        assert entries[0].details["suppressed_count"] == 2
+
+    run(scenario())
+
+
 def test_logger_fail_safe_timeout_and_unexpected_error(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

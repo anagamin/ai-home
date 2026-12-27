@@ -267,7 +267,7 @@ class FrigateNotifier:
             "warning",
             "Ошибка стадии воркера уведомлений",
             {"stage": stage, "error_type": error_type},
-            dedup_key=f"stage_error:{stage}",
+            dedup_key=f"stage_error:{stage}:{error_type}",
         )
 
     async def _stage_recovered(self, stage: str) -> None:
@@ -304,7 +304,9 @@ class FrigateNotifier:
                 logger.warning("Хранилище уведомлений недоступно — цикл пропущен")
                 await self._stage_error("watch_disabled", type(exc).__name__)
                 return
-            await self._stage_recovered("watch_disabled")
+        # Восстановление стадии watch_disabled фиксируем и при watch_home=true:
+        # иначе ошибка выключения висела бы в debug_logs до следующего выключения.
+        await self._stage_recovered("watch_disabled")
 
         try:
             cursor = await self._store.get_cursor()
@@ -618,7 +620,7 @@ class FrigateNotifier:
                     "warning",
                     "Событие с открытым эпизодом недоступно в Frigate",
                     {"event_id": event_id, "error_type": type(exc).__name__},
-                    dedup_key=f"open_episode_fetch:{event_id}",
+                    dedup_key=f"open_episode_fetch:{event_id}:{type(exc).__name__}",
                 )
                 continue
             if event is not None:

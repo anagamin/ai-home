@@ -629,6 +629,32 @@
 </div>
 
 <script>
+var AIHouseDebugLogic = (function () {
+  "use strict";
+
+  // Чистая логика вкладки «Отладка» без DOM: отбор новых записей для
+  // вставки сверху при автообновлении с дедупликацией по id.
+  function selectNewEntries(existingIds, entries) {
+    var seen = {};
+    if (existingIds) {
+      Object.keys(existingIds).forEach(function (key) { seen[key] = true; });
+    }
+    var result = [];
+    if (!Array.isArray(entries)) { return result; }
+    entries.forEach(function (entry) {
+      if (!entry || entry.id === null || entry.id === undefined) { return; }
+      var idKey = String(entry.id);
+      if (seen[idKey]) { return; }
+      seen[idKey] = true;
+      result.push(entry);
+    });
+    return result;
+  }
+
+  return { selectNewEntries: selectNewEntries };
+})();
+</script>
+<script>
 (function () {
   "use strict";
 
@@ -1976,6 +2002,7 @@
   var debugNextBeforeId = null;
   var debugTimezone = "";
   var debugExpanded = {};
+  var debugEntryIds = {};
 
   function isDebugPageActive() {
     return !appView.classList.contains("hidden")
@@ -1990,6 +2017,11 @@
     while (debugList.firstChild) {
       debugList.removeChild(debugList.firstChild);
     }
+    debugEntryIds = {};
+  }
+
+  function hasDebugEntries() {
+    return Object.keys(debugEntryIds).length > 0;
   }
 
   function clearDebugAutoTimer() {
@@ -2088,6 +2120,7 @@
       : "info";
     var card = document.createElement("div");
     card.className = "debug-card level-" + level;
+    card.setAttribute("data-entry-id", idKey);
 
     var head = document.createElement("div");
     head.className = "debug-card-head";
@@ -2148,6 +2181,9 @@
     }
     entries.forEach(function (entry) {
       if (!entry || entry.id === null || entry.id === undefined) { return; }
+      var idKey = String(entry.id);
+      if (debugEntryIds[idKey]) { return; }
+      debugEntryIds[idKey] = true;
       debugList.appendChild(buildDebugCard(entry));
     });
     if (!debugList.childElementCount) {
@@ -2156,13 +2192,41 @@
   }
 
   function appendDebugEntries(entries) {
-    var added = 0;
-    entries.forEach(function (entry) {
-      if (!entry || entry.id === null || entry.id === undefined) { return; }
+    var fresh = AIHouseDebugLogic.selectNewEntries(debugEntryIds, entries);
+    fresh.forEach(function (entry) {
+      var idKey = String(entry.id);
+      debugEntryIds[idKey] = true;
       debugList.appendChild(buildDebugCard(entry));
-      added += 1;
     });
-    return added;
+    return fresh.length;
+  }
+
+  function prependDebugEntries(entries) {
+    // Автообновление: новые записи сверху, уже загруженные страницы и
+    // позиция «Ранее» (debugNextBeforeId) сохраняются; дубли по id
+    // отбрасываются; раскрытые <details> существующих карточек не
+    // пересоздаются, при прокрутке вниз позиция компенсируется.
+    var fresh = AIHouseDebugLogic.selectNewEntries(debugEntryIds, entries);
+    if (!fresh.length) { return 0; }
+    var beforeHeight = debugPage.scrollHeight;
+    var beforeTop = debugPage.scrollTop;
+    var fragment = document.createDocumentFragment();
+    fresh.forEach(function (entry) {
+      debugEntryIds[String(entry.id)] = true;
+      fragment.appendChild(buildDebugCard(entry));
+    });
+    if (debugList.firstChild) {
+      debugList.insertBefore(fragment, debugList.firstChild);
+    } else {
+      debugList.appendChild(fragment);
+    }
+    if (beforeTop > 0) {
+      var addedHeight = debugPage.scrollHeight - beforeHeight;
+      if (addedHeight > 0) {
+        debugPage.scrollTop = beforeTop + addedHeight;
+      }
+    }
+    return fresh.length;
   }
 
   function debugQueryString(includeBeforeId) {
@@ -2177,11 +2241,13 @@
     return parts.join("&");
   }
 
-  function applyDebugResponseMeta(data) {
+  function applyDebugResponseMeta(data, updateCursor) {
     debugTimezone = typeof data.house_timezone === "string" ? data.house_timezone : "";
-    debugNextBeforeId = typeof data.next_before_id === "number"
-      ? data.next_before_id
-      : null;
+    if (updateCursor) {
+      debugNextBeforeId = typeof data.next_before_id === "number"
+        ? data.next_before_id
+        : null;
+    }
   }
 
   function finishDebugRequest() {
@@ -2214,6 +2280,9 @@
     var gen = debugGeneration;
     var token = ++debugLoadToken;
     debugInFlight = true;
+    if (!isAuto) {
+      debugNextBeforeId = null;
+    }
     updateDebugControls();
     if (!isAuto) {
       debugNotice.textContent = "";
@@ -2241,9 +2310,14 @@
             debugFirstPageFailed(isAuto, "Некорректный ответ сервера");
             return;
           }
-          applyDebugResponseMeta(data);
+          var incremental = Boolean(isAuto) && hasDebugEntries();
+          applyDebugResponseMeta(data, !incremental);
           debugNotice.textContent = "";
-          renderDebugEntries(data.entries);
+          if (incremental) {
+            prependDebugEntries(data.entries);
+          } else {
+            renderDebugEntries(data.entries);
+          }
           finishDebugRequest();
         });
       })
@@ -2281,7 +2355,7 @@
             finishDebugRequest();
             return;
           }
-          applyDebugResponseMeta(data);
+          applyDebugResponseMeta(data, true);
           appendDebugEntries(data.entries);
           finishDebugRequest();
         });

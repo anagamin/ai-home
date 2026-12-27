@@ -587,7 +587,7 @@ def create_app(
             await debug_logger.warning(
                 "frigate_error",
                 details={"endpoint": "/api/cameras", "error_type": "FrigateUnavailableError"},
-                dedup_key="frigate:/api/cameras:unavailable",
+                dedup_key="frigate:/api/cameras:FrigateUnavailableError",
             )
             raise HTTPException(status_code=503, detail=_FRIGATE_UNAVAILABLE_DETAIL) from None
         except FrigateResponseError:
@@ -595,7 +595,7 @@ def create_app(
             await debug_logger.warning(
                 "frigate_error",
                 details={"endpoint": "/api/cameras", "error_type": "FrigateResponseError"},
-                dedup_key="frigate:/api/cameras:response",
+                dedup_key="frigate:/api/cameras:FrigateResponseError",
             )
             raise HTTPException(status_code=502, detail=_FRIGATE_BAD_RESPONSE_DETAIL) from None
         for camera in cameras:
@@ -618,7 +618,7 @@ def create_app(
                     "camera": camera,
                     "error_type": "FrigateUnavailableError",
                 },
-                dedup_key=f"frigate:/api/cameras/frame:{camera}:unavailable",
+                dedup_key=f"frigate:/api/cameras/frame:{camera}:FrigateUnavailableError",
             )
             raise HTTPException(status_code=503, detail=_FRIGATE_UNAVAILABLE_DETAIL) from None
         except FrigateResponseError:
@@ -630,7 +630,7 @@ def create_app(
                     "camera": camera,
                     "error_type": "FrigateResponseError",
                 },
-                dedup_key=f"frigate:/api/cameras/frame:{camera}:response",
+                dedup_key=f"frigate:/api/cameras/frame:{camera}:FrigateResponseError",
             )
             raise HTTPException(status_code=502, detail=_FRIGATE_BAD_RESPONSE_DETAIL) from None
         await observe_camera_state(camera, True)
@@ -640,14 +640,24 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
-    async def load_frigate_config() -> FrigateConfig:
+    async def load_frigate_config(endpoint: str) -> FrigateConfig:
         try:
             return await camera_gateway.get_config()
         except FrigateUnavailableError:
             logger.warning("Конфигурация Frigate недоступна: Frigate не отвечает")
+            await debug_logger.warning(
+                "frigate_error",
+                details={"endpoint": endpoint, "error_type": "FrigateUnavailableError"},
+                dedup_key=f"frigate:{endpoint}:FrigateUnavailableError",
+            )
             raise HTTPException(status_code=503, detail=_FRIGATE_UNAVAILABLE_DETAIL) from None
         except FrigateResponseError:
             logger.warning("Конфигурация Frigate: некорректный ответ")
+            await debug_logger.warning(
+                "frigate_error",
+                details={"endpoint": endpoint, "error_type": "FrigateResponseError"},
+                dedup_key=f"frigate:{endpoint}:FrigateResponseError",
+            )
             raise HTTPException(status_code=502, detail=_FRIGATE_BAD_RESPONSE_DETAIL) from None
 
     @app.get("/api/scenarios")
@@ -662,7 +672,7 @@ def create_app(
 
     @app.get("/api/scenarios/options")
     async def scenario_options(_: None = Depends(require_auth)) -> ScenarioOptionsResponse:
-        config = await load_frigate_config()
+        config = await load_frigate_config("/api/scenarios/options")
         cameras = [
             ScenarioCameraOption(
                 id=camera.name,
@@ -680,7 +690,7 @@ def create_app(
     async def create_scenario(
         body: ScenarioRequest, _: None = Depends(require_auth)
     ) -> ScenarioResponse:
-        config = await load_frigate_config()
+        config = await load_frigate_config("/api/scenarios")
         _validate_scenario_target(config, body)
         try:
             scenario = await scenario_store.create_scenario(_draft_from_request(body))
@@ -712,7 +722,7 @@ def create_app(
             ) from None
         if existing is None:
             raise HTTPException(status_code=404, detail=_SCENARIO_NOT_FOUND_DETAIL)
-        config = await load_frigate_config()
+        config = await load_frigate_config("/api/scenarios/{scenario_id}")
         _validate_scenario_target(config, body)
         try:
             updated = await scenario_store.update_scenario(scenario_id, _draft_from_request(body))
