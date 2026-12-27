@@ -459,3 +459,77 @@ def test_frigate_notify_max_attempts_validation() -> None:
         with pytest.raises(SettingsError, match="FRIGATE_NOTIFY_MAX_ATTEMPTS"):
             settings_from({"FRIGATE_NOTIFY_MAX_ATTEMPTS": raw})
     assert settings_from({"FRIGATE_NOTIFY_MAX_ATTEMPTS": "1"}).frigate_notify_max_attempts == 1
+
+
+# --- Сценарии камер (vision_scenarios) ---
+
+
+def test_vision_scenarios_defaults() -> None:
+    settings = settings_from({})
+    assert settings.vision_scenarios_enabled is True
+    assert settings.vision_scenarios_poll_seconds == 2.0
+    assert settings.vision_scenarios_max_vision_calls_per_hour == 20
+    assert settings.vision_scenarios_min_confidence == 0.8
+    assert settings.vision_scenarios_retention_days == 30
+    assert settings.vision_scenarios_max_attempts == 5
+    assert settings.vision_scenarios_dwell_gap_seconds == 10.0
+    assert settings.vision_scenarios_snapshot_wait_seconds == 300.0
+
+
+def test_vision_scenarios_custom_values() -> None:
+    settings = settings_from(
+        {
+            "VISION_SCENARIOS_ENABLED": "false",
+            "VISION_SCENARIOS_POLL_SECONDS": "5",
+            "VISION_SCENARIOS_MAX_VISION_CALLS_PER_HOUR": "7",
+            "VISION_SCENARIOS_MIN_CONFIDENCE": "0.65",
+            "VISION_SCENARIOS_RETENTION_DAYS": "14",
+            "VISION_SCENARIOS_MAX_ATTEMPTS": "3",
+            "VISION_SCENARIOS_DWELL_GAP_SECONDS": "15.5",
+            "VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS": "45",
+        }
+    )
+    assert settings.vision_scenarios_enabled is False
+    assert settings.vision_scenarios_poll_seconds == 5.0
+    assert settings.vision_scenarios_max_vision_calls_per_hour == 7
+    assert settings.vision_scenarios_min_confidence == 0.65
+    assert settings.vision_scenarios_retention_days == 14
+    assert settings.vision_scenarios_max_attempts == 3
+    assert settings.vision_scenarios_dwell_gap_seconds == 15.5
+    assert settings.vision_scenarios_snapshot_wait_seconds == 45.0
+
+
+def test_vision_scenarios_validation() -> None:
+    with pytest.raises(SettingsError, match="VISION_SCENARIOS_ENABLED"):
+        settings_from({"VISION_SCENARIOS_ENABLED": "maybe"})
+    for raw in ("abc", "0.4", "60.1", "0", "-1"):
+        with pytest.raises(SettingsError, match="VISION_SCENARIOS_POLL_SECONDS"):
+            settings_from({"VISION_SCENARIOS_POLL_SECONDS": raw})
+    for raw in ("abc", "0", "1001", "1.5"):
+        with pytest.raises(SettingsError, match="VISION_SCENARIOS_MAX_VISION_CALLS_PER_HOUR"):
+            settings_from({"VISION_SCENARIOS_MAX_VISION_CALLS_PER_HOUR": raw})
+    for raw in ("abc", "-0.1", "1.1", "nan"):
+        with pytest.raises(SettingsError, match="VISION_SCENARIOS_MIN_CONFIDENCE"):
+            settings_from({"VISION_SCENARIOS_MIN_CONFIDENCE": raw})
+    assert (
+        settings_from({"VISION_SCENARIOS_MIN_CONFIDENCE": "0"}).vision_scenarios_min_confidence
+        == 0.0
+    )
+    for raw in ("abc", "0", "366"):
+        with pytest.raises(SettingsError, match="VISION_SCENARIOS_RETENTION_DAYS"):
+            settings_from({"VISION_SCENARIOS_RETENTION_DAYS": raw})
+    for raw in ("abc", "0", "21"):
+        with pytest.raises(SettingsError, match="VISION_SCENARIOS_MAX_ATTEMPTS"):
+            settings_from({"VISION_SCENARIOS_MAX_ATTEMPTS": raw})
+    for raw in ("abc", "0", "3601"):
+        with pytest.raises(SettingsError, match="VISION_SCENARIOS_DWELL_GAP_SECONDS"):
+            settings_from({"VISION_SCENARIOS_DWELL_GAP_SECONDS": raw})
+    for raw in ("abc", "-1", "3601"):
+        with pytest.raises(SettingsError, match="VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS"):
+            settings_from({"VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS": raw})
+    assert (
+        settings_from(
+            {"VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS": "0"}
+        ).vision_scenarios_snapshot_wait_seconds
+        == 0.0
+    )

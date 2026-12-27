@@ -10,8 +10,9 @@ from fastapi.testclient import TestClient
 from ai_house.api import create_app
 from ai_house.config import Settings
 from ai_house.conversations import ConversationStore
-from ai_house.frigate import CameraFrame, CameraInfo
+from ai_house.frigate import CameraFrame, CameraInfo, FrigateCameraConfig, FrigateConfig
 from ai_house.llm import AssistantTurn, ToolCall
+from ai_house.scenarios import InMemoryScenarioStore
 from ai_house.security import COOKIE_NAME
 from ai_house.states import InMemoryStateStore
 
@@ -32,8 +33,17 @@ def make_settings(**overrides: object) -> Settings:
     return Settings(**values)  # type: ignore[arg-type]  # ключи совпадают с полями Settings
 
 
+DEFAULT_TEST_FRIGATE_CONFIG = FrigateConfig(
+    cameras=(
+        FrigateCameraConfig(name="living_room", zones=("indoor",), labels=("person", "cat")),
+        FrigateCameraConfig(name="outdoor", zones=("yard",), labels=("person", "car")),
+    ),
+    labels=("person", "cat", "car"),
+)
+
+
 class FakeCameraGateway:
-    """Подменяет FrigateClient: счётчики, список камер, кадры и настраиваемые ошибки."""
+    """Подменяет FrigateClient: счётчики, список камер, кадры, конфиг и ошибки."""
 
     def __init__(
         self,
@@ -43,6 +53,8 @@ class FakeCameraGateway:
         frame_errors: Mapping[str, Exception] | None = None,
         cameras: Mapping[str, bool] | None = None,
         cameras_error: Exception | None = None,
+        config: FrigateConfig | None = None,
+        config_error: Exception | None = None,
     ) -> None:
         self.values: dict[str, int] = dict(values or {})
         self.errors: dict[str, Exception] = dict(errors or {})
@@ -52,9 +64,12 @@ class FakeCameraGateway:
             {"living_room": True, "outdoor": True} if cameras is None else dict(cameras)
         )
         self.cameras_error = cameras_error
+        self.config = config if config is not None else DEFAULT_TEST_FRIGATE_CONFIG
+        self.config_error = config_error
         self.frame_requests: list[str] = []
         self.jpeg_frame_requests: list[str] = []
         self.list_cameras_requests: int = 0
+        self.config_requests: int = 0
 
     async def count_persons(self, camera: str) -> int:
         if camera in self.errors:
@@ -68,6 +83,12 @@ class FakeCameraGateway:
         return [
             CameraInfo(name=name, online=online) for name, online in sorted(self.cameras.items())
         ]
+
+    async def get_config(self) -> FrigateConfig:
+        self.config_requests += 1
+        if self.config_error is not None:
+            raise self.config_error
+        return self.config
 
     async def get_latest_frame(self, camera: str) -> CameraFrame:
         self.frame_requests.append(camera)
@@ -140,6 +161,7 @@ def make_client(
     ai: FakeAIProvider | None = None,
     conversations: ConversationStore | None = None,
     states: InMemoryStateStore | None = None,
+    scenarios: InMemoryScenarioStore | None = None,
 ) -> TestClient:
     return TestClient(
         create_app(
@@ -147,8 +169,9 @@ def make_client(
             frigate or FakeCameraGateway(),
             ai=ai,
             conversations=conversations,
-            # InMemoryStateStore по умолчанию — тесты не ходят в реальную БД.
+            # InMemory-хранилища по умолчанию — тесты не ходят в реальную БД.
             states=states or InMemoryStateStore(dict(DEFAULT_TEST_STATES)),
+            scenarios=scenarios or InMemoryScenarioStore(),
         )
     )
 

@@ -71,6 +71,26 @@ _DEFAULT_FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS = 12.0
 _MIN_FRIGATE_NOTIFY_VIDEO_MAX_BYTES = 1_048_576
 _MAX_FRIGATE_NOTIFY_VIDEO_MAX_BYTES = 524_288_000
 _DEFAULT_FRIGATE_NOTIFY_VIDEO_MAX_BYTES = 52_428_800  # 50 MiB
+_DEFAULT_VISION_SCENARIOS_ENABLED = True
+_MIN_VISION_SCENARIOS_POLL_SECONDS = 0.5
+_MAX_VISION_SCENARIOS_POLL_SECONDS = 60.0
+_DEFAULT_VISION_SCENARIOS_POLL_SECONDS = 2.0
+_MIN_VISION_SCENARIOS_MAX_VISION_CALLS_PER_HOUR = 1
+_MAX_VISION_SCENARIOS_MAX_VISION_CALLS_PER_HOUR = 1000
+_DEFAULT_VISION_SCENARIOS_MAX_VISION_CALLS_PER_HOUR = 20
+_DEFAULT_VISION_SCENARIOS_MIN_CONFIDENCE = 0.8
+_MIN_VISION_SCENARIOS_RETENTION_DAYS = 1
+_MAX_VISION_SCENARIOS_RETENTION_DAYS = 365
+_DEFAULT_VISION_SCENARIOS_RETENTION_DAYS = 30
+_MIN_VISION_SCENARIOS_MAX_ATTEMPTS = 1
+_MAX_VISION_SCENARIOS_MAX_ATTEMPTS = 20
+_DEFAULT_VISION_SCENARIOS_MAX_ATTEMPTS = 5
+_MIN_VISION_SCENARIOS_DWELL_GAP_SECONDS = 1.0
+_MAX_VISION_SCENARIOS_DWELL_GAP_SECONDS = 3600.0
+_DEFAULT_VISION_SCENARIOS_DWELL_GAP_SECONDS = 10.0
+_MIN_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS = 0.0
+_MAX_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS = 3600.0
+_DEFAULT_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS = 300.0
 
 
 class SettingsError(ValueError):
@@ -138,6 +158,16 @@ class Settings:
     frigate_notify_video_min_seconds: float = _DEFAULT_FRIGATE_NOTIFY_VIDEO_MIN_SECONDS
     frigate_notify_video_delay_seconds: float = _DEFAULT_FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS
     frigate_notify_video_max_bytes: int = _DEFAULT_FRIGATE_NOTIFY_VIDEO_MAX_BYTES
+    vision_scenarios_enabled: bool = _DEFAULT_VISION_SCENARIOS_ENABLED
+    vision_scenarios_poll_seconds: float = _DEFAULT_VISION_SCENARIOS_POLL_SECONDS
+    vision_scenarios_max_vision_calls_per_hour: int = (
+        _DEFAULT_VISION_SCENARIOS_MAX_VISION_CALLS_PER_HOUR
+    )
+    vision_scenarios_min_confidence: float = _DEFAULT_VISION_SCENARIOS_MIN_CONFIDENCE
+    vision_scenarios_retention_days: int = _DEFAULT_VISION_SCENARIOS_RETENTION_DAYS
+    vision_scenarios_max_attempts: int = _DEFAULT_VISION_SCENARIOS_MAX_ATTEMPTS
+    vision_scenarios_dwell_gap_seconds: float = _DEFAULT_VISION_SCENARIOS_DWELL_GAP_SECONDS
+    vision_scenarios_snapshot_wait_seconds: float = _DEFAULT_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -324,6 +354,59 @@ class Settings:
             _MAX_FRIGATE_NOTIFY_VIDEO_MAX_BYTES,
         )
 
+        vision_scenarios_enabled = _parse_bool_or_default_true(
+            source.get("VISION_SCENARIOS_ENABLED", ""), "VISION_SCENARIOS_ENABLED"
+        )
+        vision_scenarios_poll = _parse_float_range(
+            source.get("VISION_SCENARIOS_POLL_SECONDS", ""),
+            _DEFAULT_VISION_SCENARIOS_POLL_SECONDS,
+            "VISION_SCENARIOS_POLL_SECONDS",
+            _MIN_VISION_SCENARIOS_POLL_SECONDS,
+            _MAX_VISION_SCENARIOS_POLL_SECONDS,
+        )
+        vision_scenarios_max_calls = _parse_int_range(
+            source.get("VISION_SCENARIOS_MAX_VISION_CALLS_PER_HOUR", ""),
+            _DEFAULT_VISION_SCENARIOS_MAX_VISION_CALLS_PER_HOUR,
+            "VISION_SCENARIOS_MAX_VISION_CALLS_PER_HOUR",
+            _MIN_VISION_SCENARIOS_MAX_VISION_CALLS_PER_HOUR,
+            _MAX_VISION_SCENARIOS_MAX_VISION_CALLS_PER_HOUR,
+        )
+        vision_scenarios_min_confidence = _parse_float_range(
+            source.get("VISION_SCENARIOS_MIN_CONFIDENCE", ""),
+            _DEFAULT_VISION_SCENARIOS_MIN_CONFIDENCE,
+            "VISION_SCENARIOS_MIN_CONFIDENCE",
+            0.0,
+            1.0,
+        )
+        vision_scenarios_retention_days = _parse_int_range(
+            source.get("VISION_SCENARIOS_RETENTION_DAYS", ""),
+            _DEFAULT_VISION_SCENARIOS_RETENTION_DAYS,
+            "VISION_SCENARIOS_RETENTION_DAYS",
+            _MIN_VISION_SCENARIOS_RETENTION_DAYS,
+            _MAX_VISION_SCENARIOS_RETENTION_DAYS,
+        )
+        vision_scenarios_max_attempts = _parse_int_range(
+            source.get("VISION_SCENARIOS_MAX_ATTEMPTS", ""),
+            _DEFAULT_VISION_SCENARIOS_MAX_ATTEMPTS,
+            "VISION_SCENARIOS_MAX_ATTEMPTS",
+            _MIN_VISION_SCENARIOS_MAX_ATTEMPTS,
+            _MAX_VISION_SCENARIOS_MAX_ATTEMPTS,
+        )
+        vision_scenarios_dwell_gap = _parse_float_range(
+            source.get("VISION_SCENARIOS_DWELL_GAP_SECONDS", ""),
+            _DEFAULT_VISION_SCENARIOS_DWELL_GAP_SECONDS,
+            "VISION_SCENARIOS_DWELL_GAP_SECONDS",
+            _MIN_VISION_SCENARIOS_DWELL_GAP_SECONDS,
+            _MAX_VISION_SCENARIOS_DWELL_GAP_SECONDS,
+        )
+        vision_scenarios_snapshot_wait = _parse_float_range(
+            source.get("VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS", ""),
+            _DEFAULT_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS,
+            "VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS",
+            _MIN_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS,
+            _MAX_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS,
+        )
+
         return cls(
             webchat_password=password,
             webchat_session_secret=secret,
@@ -362,6 +445,14 @@ class Settings:
             frigate_notify_video_min_seconds=frigate_notify_video_min_seconds,
             frigate_notify_video_delay_seconds=frigate_notify_video_delay_seconds,
             frigate_notify_video_max_bytes=frigate_notify_video_max_bytes,
+            vision_scenarios_enabled=vision_scenarios_enabled,
+            vision_scenarios_poll_seconds=vision_scenarios_poll,
+            vision_scenarios_max_vision_calls_per_hour=vision_scenarios_max_calls,
+            vision_scenarios_min_confidence=vision_scenarios_min_confidence,
+            vision_scenarios_retention_days=vision_scenarios_retention_days,
+            vision_scenarios_max_attempts=vision_scenarios_max_attempts,
+            vision_scenarios_dwell_gap_seconds=vision_scenarios_dwell_gap,
+            vision_scenarios_snapshot_wait_seconds=vision_scenarios_snapshot_wait,
         )
 
 

@@ -4,31 +4,42 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import secrets
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from ai_house.brain import answer_with_ai
 from ai_house.config import Settings
 from ai_house.conversations import ConversationStore
-from ai_house.db import Database
+from ai_house.db import Database, DatabaseError
 from ai_house.frigate import (
     CameraGateway,
     CameraInfo,
     CameraUnavailableError,
     FrigateClient,
+    FrigateConfig,
     FrigateResponseError,
     FrigateUnavailableError,
 )
 from ai_house.intents import CAMERA_TITLES
 from ai_house.llm import AIProvider, DeepSeekProvider
+from ai_house.scenarios import (
+    CameraScenario,
+    PostgresScenarioStore,
+    ScenarioDraft,
+    ScenarioStore,
+    validate_template_placeholders,
+)
 from ai_house.security import COOKIE_NAME, create_session_token, verify_session_token
 from ai_house.states import (
     STATE_DEFINITIONS,
@@ -50,6 +61,12 @@ _UNKNOWN_STATE_DETAIL = "Неизвестное состояние"
 _FRIGATE_UNAVAILABLE_DETAIL = "Frigate недоступен"
 _FRIGATE_BAD_RESPONSE_DETAIL = "Frigate вернул некорректный ответ"
 _CAMERA_UNAVAILABLE_DETAIL = "Камера недоступна"
+_SCENARIO_STORE_UNAVAILABLE_DETAIL = "Хранилище сценариев недоступно"
+_SCENARIO_NOT_FOUND_DETAIL = "Сценарий не найден"
+_SCENARIO_TARGET_DETAIL = "Камера, зона или метки не найдены в конфигурации Frigate"
+_SCENARIO_NAME_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+_SCENARIO_NAME_RE = re.compile(_SCENARIO_NAME_PATTERN)
+_ACTION_UNSUPPORTED_MESSAGE = "Пока поддерживается только notify"
 
 
 class LoginRequest(BaseModel):
@@ -117,6 +134,170 @@ class CamerasResponse(BaseModel):
     cameras: list[CameraItem]
 
 
+class ScenarioRequest(BaseModel):
+    """Тело POST/PUT /api/scenarios: строгая валидация полей и плейсхолдеров."""
+
+    name: str = Field(min_length=1, max_length=100)
+    enabled: StrictBool = True
+    camera: str = Field(min_length=1, max_length=64, pattern=_SCENARIO_NAME_PATTERN)
+    zone: str = Field(min_length=1, max_length=64, pattern=_SCENARIO_NAME_PATTERN)
+    labels: list[str]
+    dwell_seconds: float = Field(ge=1, le=3600, allow_inf_nan=False)
+    cooldown_seconds: float = Field(ge=0, le=86400, allow_inf_nan=False)
+    action: Literal["notify", "counter"] = "notify"
+    vision_prompt: str | None = None
+    notification_template: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("name не должен быть пустым")
+        if len(stripped) > 100:
+            raise ValueError("name: не более 100 символов")
+        return stripped
+
+    @field_validator("labels")
+    @classmethod
+    def _validate_labels(cls, value: list[str]) -> list[str]:
+        if not 1 <= len(value) <= 10:
+            raise ValueError("labels: требуется от 1 до 10 меток")
+        if len(set(value)) != len(value):
+            raise ValueError("labels: метки должны быть уникальными")
+        for label in value:
+            if _SCENARIO_NAME_RE.fullmatch(label) is None:
+                raise ValueError("labels: недопустимый формат метки")
+        return value
+
+    @field_validator("vision_prompt", mode="before")
+    @classmethod
+    def _normalize_vision_prompt(cls, value: object) -> object:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            return value
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if len(stripped) > 4000:
+            raise ValueError("vision_prompt: не более 4000 символов")
+        return stripped
+
+    @field_validator("notification_template", mode="before")
+    @classmethod
+    def _normalize_template(cls, value: object) -> object:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            return value
+        if not value.strip():
+            return None
+        if len(value) > 1000:
+            raise ValueError("notification_template: не более 1000 символов")
+        validate_template_placeholders(value)
+        return value
+
+    @field_validator("action")
+    @classmethod
+    def _validate_action(cls, value: str) -> str:
+        if value != "notify":
+            raise ValueError(_ACTION_UNSUPPORTED_MESSAGE)
+        return value
+
+
+class ScenarioItem(BaseModel):
+    id: str
+    name: str
+    enabled: bool
+    camera: str
+    zone: str
+    labels: list[str]
+    dwell_seconds: float
+    cooldown_seconds: float
+    action: Literal["notify", "counter"]
+    vision_prompt: str | None
+    notification_template: str | None
+    config_version: int
+    last_triggered_at: str | None
+    created_at: str
+    updated_at: str
+
+
+class ScenarioResponse(BaseModel):
+    scenario: ScenarioItem
+
+
+class ScenariosResponse(BaseModel):
+    scenarios: list[ScenarioItem]
+
+
+class ScenarioZoneOption(BaseModel):
+    id: str
+    title: str
+
+
+class ScenarioCameraOption(BaseModel):
+    id: str
+    title: str
+    zones: list[ScenarioZoneOption]
+    labels: list[str]
+
+
+class ScenarioOptionsResponse(BaseModel):
+    cameras: list[ScenarioCameraOption]
+    house_timezone: str
+
+
+def _iso_or_none(value: datetime | None) -> str | None:
+    return None if value is None else value.isoformat()
+
+
+def _scenario_item(scenario: CameraScenario) -> ScenarioItem:
+    return ScenarioItem(
+        id=str(scenario.id),
+        name=scenario.name,
+        enabled=scenario.enabled,
+        camera=scenario.camera,
+        zone=scenario.zone,
+        labels=list(scenario.labels),
+        dwell_seconds=scenario.dwell_seconds,
+        cooldown_seconds=scenario.cooldown_seconds,
+        action=scenario.action,
+        vision_prompt=scenario.vision_prompt,
+        notification_template=scenario.notification_template,
+        config_version=scenario.config_version,
+        last_triggered_at=_iso_or_none(scenario.last_triggered_at),
+        created_at=scenario.created_at.isoformat(),
+        updated_at=scenario.updated_at.isoformat(),
+    )
+
+
+def _draft_from_request(body: ScenarioRequest) -> ScenarioDraft:
+    return ScenarioDraft(
+        name=body.name,
+        enabled=body.enabled,
+        camera=body.camera,
+        zone=body.zone,
+        labels=tuple(body.labels),
+        dwell_seconds=body.dwell_seconds,
+        cooldown_seconds=body.cooldown_seconds,
+        action=body.action,
+        vision_prompt=body.vision_prompt,
+        notification_template=body.notification_template,
+    )
+
+
+def _validate_scenario_target(config: FrigateConfig, body: ScenarioRequest) -> None:
+    camera = next((item for item in config.cameras if item.name == body.camera), None)
+    if camera is None or body.zone not in camera.zones:
+        raise HTTPException(status_code=422, detail=_SCENARIO_TARGET_DETAIL)
+    available = set(camera.labels or config.labels)
+    if any(label not in available for label in body.labels):
+        raise HTTPException(status_code=422, detail=_SCENARIO_TARGET_DETAIL)
+
+
 def _camera_item(camera: CameraInfo) -> CameraItem:
     return CameraItem(
         id=camera.name,
@@ -143,13 +324,14 @@ def create_app(
     ai: AIProvider | None = None,
     conversations: ConversationStore | None = None,
     states: StateStore | None = None,
+    scenarios: ScenarioStore | None = None,
 ) -> FastAPI:
     """Создаёт приложение веб-чата.
 
-    settings, frigate, ai, conversations и states можно подставить явно (тесты).
-    По умолчанию: настройки из окружения; FrigateClient и — при непустом
+    settings, frigate, ai, conversations, states и scenarios можно подставить явно
+    (тесты). По умолчанию: настройки из окружения; FrigateClient и — при непустом
     LLM_API_KEY — DeepSeekProvider (оба закрываются в lifespan); история — новый
-    ConversationStore в памяти; состояния — PostgresStateStore с ленивым
+    ConversationStore в памяти; состояния и сценарии — Postgres-хранилища с ленивым
     подключением (пул по первому обращению, закрывается в lifespan).
     """
     app_settings = settings if settings is not None else Settings.from_env()
@@ -176,12 +358,22 @@ def create_app(
     store = ConversationStore() if conversations is None else conversations
 
     own_database: Database | None = None
+    if states is None or scenarios is None:
+        own_database = Database(app_settings)
     state_store: StateStore
     if states is None:
-        own_database = Database(app_settings)
+        if own_database is None:  # pragma: no cover - защита инварианта
+            raise RuntimeError("хранилище состояний недоступно")
         state_store = PostgresStateStore(own_database)
     else:
         state_store = states
+    scenario_store: ScenarioStore
+    if scenarios is None:
+        if own_database is None:  # pragma: no cover - защита инварианта
+            raise RuntimeError("хранилище сценариев недоступно")
+        scenario_store = PostgresScenarioStore(own_database)
+    else:
+        scenario_store = scenarios
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -307,5 +499,91 @@ def create_app(
             media_type=frame.mime_type,
             headers={"Cache-Control": "no-store"},
         )
+
+    async def load_frigate_config() -> FrigateConfig:
+        try:
+            return await camera_gateway.get_config()
+        except FrigateUnavailableError:
+            logger.warning("Конфигурация Frigate недоступна: Frigate не отвечает")
+            raise HTTPException(status_code=503, detail=_FRIGATE_UNAVAILABLE_DETAIL) from None
+        except FrigateResponseError:
+            logger.warning("Конфигурация Frigate: некорректный ответ")
+            raise HTTPException(status_code=502, detail=_FRIGATE_BAD_RESPONSE_DETAIL) from None
+
+    @app.get("/api/scenarios")
+    async def list_scenarios(_: None = Depends(require_auth)) -> ScenariosResponse:
+        try:
+            items = await scenario_store.list_scenarios()
+        except DatabaseError:
+            raise HTTPException(
+                status_code=503, detail=_SCENARIO_STORE_UNAVAILABLE_DETAIL
+            ) from None
+        return ScenariosResponse(scenarios=[_scenario_item(item) for item in items])
+
+    @app.get("/api/scenarios/options")
+    async def scenario_options(_: None = Depends(require_auth)) -> ScenarioOptionsResponse:
+        config = await load_frigate_config()
+        cameras = [
+            ScenarioCameraOption(
+                id=camera.name,
+                title=CAMERA_TITLES.get(camera.name, camera.name),
+                zones=[ScenarioZoneOption(id=zone, title=zone) for zone in camera.zones],
+                labels=list(camera.labels),
+            )
+            for camera in config.cameras
+        ]
+        return ScenarioOptionsResponse(
+            cameras=cameras, house_timezone=app_settings.house_timezone.key
+        )
+
+    @app.post("/api/scenarios", status_code=201)
+    async def create_scenario(
+        body: ScenarioRequest, _: None = Depends(require_auth)
+    ) -> ScenarioResponse:
+        config = await load_frigate_config()
+        _validate_scenario_target(config, body)
+        try:
+            scenario = await scenario_store.create_scenario(_draft_from_request(body))
+        except DatabaseError:
+            raise HTTPException(
+                status_code=503, detail=_SCENARIO_STORE_UNAVAILABLE_DETAIL
+            ) from None
+        return ScenarioResponse(scenario=_scenario_item(scenario))
+
+    @app.put("/api/scenarios/{scenario_id}")
+    async def update_scenario(
+        scenario_id: UUID, body: ScenarioRequest, _: None = Depends(require_auth)
+    ) -> ScenarioResponse:
+        try:
+            existing = await scenario_store.get_scenario(scenario_id)
+        except DatabaseError:
+            raise HTTPException(
+                status_code=503, detail=_SCENARIO_STORE_UNAVAILABLE_DETAIL
+            ) from None
+        if existing is None:
+            raise HTTPException(status_code=404, detail=_SCENARIO_NOT_FOUND_DETAIL)
+        config = await load_frigate_config()
+        _validate_scenario_target(config, body)
+        try:
+            updated = await scenario_store.update_scenario(scenario_id, _draft_from_request(body))
+        except DatabaseError:
+            raise HTTPException(
+                status_code=503, detail=_SCENARIO_STORE_UNAVAILABLE_DETAIL
+            ) from None
+        if updated is None:
+            raise HTTPException(status_code=404, detail=_SCENARIO_NOT_FOUND_DETAIL)
+        return ScenarioResponse(scenario=_scenario_item(updated))
+
+    @app.delete("/api/scenarios/{scenario_id}", status_code=204)
+    async def delete_scenario(scenario_id: UUID, _: None = Depends(require_auth)) -> Response:
+        try:
+            deleted = await scenario_store.delete_scenario(scenario_id)
+        except DatabaseError:
+            raise HTTPException(
+                status_code=503, detail=_SCENARIO_STORE_UNAVAILABLE_DETAIL
+            ) from None
+        if not deleted:
+            raise HTTPException(status_code=404, detail=_SCENARIO_NOT_FOUND_DETAIL)
+        return Response(status_code=204)
 
     return app

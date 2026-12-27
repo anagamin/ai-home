@@ -61,6 +61,53 @@ def event_json(
     return payload
 
 
+def test_get_events_parses_zones_and_normalized_box() -> None:
+    payload = [
+        event_json(
+            "evt-1",
+            zones=["yard"],
+            entered_zones=["porch", "yard"],
+            data={"box": [0.4, 0.3, 0.6, 0.7]},
+        ),
+        event_json("evt-2", zones="broken", data={"box": [1, 2, 3]}),
+        event_json("evt-3", data={"box": [0, 0, True, 10]}),
+        event_json("evt-4", data={"box": [10, 20, 110.5, 220]}),  # пиксели — не нормализовано
+        event_json("evt-5", data={"box": [0.5, 0.5, 0.5, 0.7]}),
+        event_json("evt-6", data={"box": [0.7, 0.3, 0.4, 0.6]}),
+        event_json("evt-7", data={"box": [-0.5, 0.1, 0.5, 0.5]}),
+        event_json("evt-8", data={"box": [0.1, 0.1, 0.5, 1.5]}),
+        event_json("evt-9", data={"box": [0.1, 0.1, "x", 0.5]}),
+        event_json("evt-10", data={"box": [0.4, 0.3, 0.6, 0.7], "extra": 1}),
+    ]
+    frigate = client(lambda _: httpx.Response(200, json=payload))
+    events = run(frigate.get_events(after=0.0, cameras=["living_room"], labels=["person"]))
+    by_id = {event.id: event for event in events}
+    assert by_id["evt-1"].zones == ("yard", "porch")
+    assert by_id["evt-1"].box == (0.4, 0.3, 0.6, 0.7)
+    assert by_id["evt-2"].zones == ()
+    assert by_id["evt-2"].box is None
+    assert by_id["evt-3"].box is None
+    assert by_id["evt-4"].box is None
+    assert by_id["evt-5"].box is None
+    assert by_id["evt-6"].box is None
+    assert by_id["evt-7"].box is None
+    assert by_id["evt-8"].box is None
+    assert by_id["evt-9"].box is None
+    assert by_id["evt-10"].box == (0.4, 0.3, 0.6, 0.7)
+
+
+def test_get_events_box_clamps_small_epsilon_and_none_data() -> None:
+    payload = [
+        event_json("clamped", data={"box": [-0.0005, 0.0, 1.0005, 1.0]}),
+        event_json("no-data", data=None),
+    ]
+    frigate = client(lambda _: httpx.Response(200, json=payload))
+    events = run(frigate.get_events(after=0.0, cameras=["living_room"], labels=["person"]))
+    by_id = {event.id: event for event in events}
+    assert by_id["clamped"].box == (0.0, 0.0, 1.0, 1.0)
+    assert by_id["no-data"].box is None
+
+
 # --- get_events: запрос и разбор ---
 
 

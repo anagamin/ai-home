@@ -52,6 +52,9 @@ async def _drop_tables(database: Database) -> None:
     async with pool.acquire() as connection:
         # В порядке зависимостей; frigate-таблицы чистим, чтобы сценарий
         # миграций не зависел от оставшихся данных других postgres-тестов.
+        await connection.execute("DROP TABLE IF EXISTS camera_scenario_deliveries")
+        await connection.execute("DROP TABLE IF EXISTS camera_scenario_incidents")
+        await connection.execute("DROP TABLE IF EXISTS camera_scenarios")
         await connection.execute("DROP TABLE IF EXISTS frigate_media_deliveries")
         await connection.execute("DROP TABLE IF EXISTS frigate_event_episodes")
         await connection.execute("DROP TABLE IF EXISTS frigate_notification_deliveries")
@@ -80,6 +83,7 @@ async def _scenario(dsn: str) -> None:
             "0003_delivery_status_default",
             "0004_notification_episodes",
             "0005_episode_safety",
+            "0006_camera_scenarios",
         ]
 
         store = PostgresStateStore(database)

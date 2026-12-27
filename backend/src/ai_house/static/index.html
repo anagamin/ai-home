@@ -104,6 +104,7 @@
   #logout-button:hover { color: var(--text); border-color: var(--muted); }
   #main-nav {
     display: flex;
+    flex-wrap: wrap;
     gap: 6px;
     padding: 10px 2px;
     border-bottom: 1px solid var(--border);
@@ -199,9 +200,9 @@
   #send-button:hover { background: var(--accent-dark); }
   #send-button:disabled { opacity: 0.6; cursor: default; }
 
-  /* Страницы состояний и камер */
-  #states-page, #cameras-page { overflow-y: auto; padding: 14px 2px; }
-  #states-page h2, #cameras-page h2 { margin: 0 0 12px; font-size: 17px; }
+  /* Страницы состояний, камер и сценариев */
+  #states-page, #cameras-page, #scenarios-page { overflow-y: auto; padding: 14px 2px; }
+  #states-page h2, #cameras-page h2, #scenarios-page h2 { margin: 0 0 12px; font-size: 17px; }
   #states-list { display: flex; flex-direction: column; gap: 10px; }
   .state-status {
     display: flex;
@@ -299,6 +300,121 @@
     background: #000;
     min-height: 160px;
   }
+
+  /* Страница сценариев */
+  .scenarios-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .scenarios-header h2 { margin: 0; }
+  .primary-button {
+    padding: 8px 14px;
+    border: none;
+    border-radius: 10px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .primary-button:hover { background: var(--accent-dark); }
+  .primary-button:disabled { opacity: 0.6; cursor: default; }
+  #scenario-options-status:empty { display: none; }
+  #scenarios-message {
+    margin-bottom: 8px;
+    font-size: 13px;
+    color: var(--error);
+    overflow-wrap: break-word;
+  }
+  #scenarios-message:empty { display: none; }
+  #scenarios-list { display: flex; flex-direction: column; gap: 10px; }
+  .scenario-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+  }
+  .scenario-card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .scenario-name { font-size: 15px; font-weight: 600; overflow-wrap: break-word; }
+  .scenario-badge {
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .scenario-badge.enabled { color: var(--accent); border-color: var(--accent); }
+  .scenario-meta { font-size: 13px; color: var(--muted); line-height: 1.4; overflow-wrap: break-word; }
+  .scenario-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+  .danger-button { color: var(--error); border-color: var(--error); }
+  .danger-button:hover { color: #fff; border-color: var(--error); background: var(--error); }
+  .retry-button:disabled { opacity: 0.5; cursor: default; }
+  .scenario-form-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+    margin-bottom: 12px;
+  }
+  .scenario-form-card h3 { margin: 0; font-size: 15px; }
+  .form-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    border: none;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .form-field legend { padding: 0; margin-bottom: 6px; }
+  .form-field input[type="text"],
+  .form-field input[type="number"],
+  .form-field select,
+  .form-field textarea {
+    width: 100%;
+    padding: 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 15px;
+  }
+  .form-field textarea { resize: vertical; min-height: 64px; }
+  .form-field input:focus,
+  .form-field select:focus,
+  .form-field textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .form-field input:disabled,
+  .form-field select:disabled,
+  .form-field textarea:disabled { opacity: 0.6; }
+  .form-row { display: flex; flex-wrap: wrap; gap: 10px; }
+  .form-row .form-field { flex: 1; min-width: 140px; }
+  .form-check { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--text); }
+  .labels-list { display: flex; flex-wrap: wrap; gap: 6px 12px; }
+  .label-option { display: flex; align-items: center; gap: 5px; font-size: 13px; color: var(--text); }
+  .form-hint { font-size: 12px; color: var(--muted); line-height: 1.4; }
+  .form-hint.error-text { color: var(--error); }
+  .form-error {
+    min-height: 18px;
+    font-size: 13px;
+    color: var(--error);
+    overflow-wrap: break-word;
+  }
+  .form-actions { display: flex; gap: 8px; }
 </style>
 </head>
 <body>
@@ -322,6 +438,7 @@
     <button type="button" class="nav-button" data-page="chat" aria-current="page">Чат</button>
     <button type="button" class="nav-button" data-page="states">Состояния</button>
     <button type="button" class="nav-button" data-page="cameras">Камеры</button>
+    <button type="button" class="nav-button" data-page="scenarios">Сценарии</button>
   </nav>
 
   <section id="chat-page" class="page">
@@ -347,6 +464,65 @@
   <section id="cameras-page" class="page hidden" aria-label="Камеры">
     <h2>Камеры</h2>
     <div id="cameras-list"></div>
+  </section>
+
+  <section id="scenarios-page" class="page hidden" aria-label="Сценарии">
+    <div class="scenarios-header">
+      <h2>Сценарии</h2>
+      <button type="button" id="scenario-add-button" class="primary-button">Добавить сценарий</button>
+    </div>
+    <form id="scenario-form" class="scenario-form-card hidden" novalidate>
+      <h3 id="scenario-form-title">Новый сценарий</h3>
+      <div id="scenario-options-status"></div>
+      <label class="form-field" for="scenario-name">Имя сценария
+        <input id="scenario-name" type="text" maxlength="100" autocomplete="off" required>
+      </label>
+      <label class="form-check" for="scenario-enabled">
+        <input id="scenario-enabled" type="checkbox" checked> Включён
+      </label>
+      <div class="form-row">
+        <label class="form-field" for="scenario-camera">Камера
+          <select id="scenario-camera" required></select>
+        </label>
+        <label class="form-field" for="scenario-zone">Зона
+          <select id="scenario-zone" required></select>
+        </label>
+      </div>
+      <fieldset class="form-field">
+        <legend>Метки объектов</legend>
+        <div id="scenario-labels" class="labels-list"></div>
+      </fieldset>
+      <div class="form-row">
+        <label class="form-field" for="scenario-dwell">Dwell, секунд
+          <input id="scenario-dwell" type="number" min="1" max="3600" step="any" value="5" required>
+        </label>
+        <label class="form-field" for="scenario-cooldown">Cooldown, секунд
+          <input id="scenario-cooldown" type="number" min="0" max="86400" step="any" value="60" required>
+        </label>
+      </div>
+      <label class="form-field" for="scenario-action">Действие
+        <select id="scenario-action">
+          <option value="notify">notify — уведомление</option>
+          <option value="counter" disabled>counter — пока не поддерживается</option>
+        </select>
+      </label>
+      <label class="form-field" for="scenario-vision-prompt">Vision-промпт (опционально)
+        <textarea id="scenario-vision-prompt" rows="3" maxlength="4000"></textarea>
+        <span class="form-hint">Если задан, после dwell кадр события проверяется облачной vision-моделью (только для камер из CLOUD_VISION_CAMERAS).</span>
+      </label>
+      <label class="form-field" for="scenario-template">Шаблон уведомления (опционально)
+        <textarea id="scenario-template" rows="3" maxlength="1000"></textarea>
+        <span class="form-hint">Плейсхолдеры: {name}, {camera}, {zone}, {label}, {time}, {confidence}.</span>
+      </label>
+      <div class="form-hint">Сохранение изменений сбрасывает активные кандидаты сценария: dwell начнётся заново.</div>
+      <div id="scenario-form-error" class="form-error" aria-live="polite"></div>
+      <div class="form-actions">
+        <button type="submit" id="scenario-save-button" class="primary-button">Сохранить</button>
+        <button type="button" id="scenario-cancel-button" class="retry-button">Отмена</button>
+      </div>
+    </form>
+    <div id="scenarios-message" aria-live="polite"></div>
+    <div id="scenarios-list"></div>
   </section>
 </div>
 
@@ -375,6 +551,26 @@
 
   var statesList = document.getElementById("states-list");
   var camerasList = document.getElementById("cameras-list");
+  var scenariosPage = document.getElementById("scenarios-page");
+  var scenariosList = document.getElementById("scenarios-list");
+  var scenariosMessage = document.getElementById("scenarios-message");
+  var scenarioAddButton = document.getElementById("scenario-add-button");
+  var scenarioForm = document.getElementById("scenario-form");
+  var scenarioFormTitle = document.getElementById("scenario-form-title");
+  var scenarioOptionsStatus = document.getElementById("scenario-options-status");
+  var scenarioNameInput = document.getElementById("scenario-name");
+  var scenarioEnabledInput = document.getElementById("scenario-enabled");
+  var scenarioCameraSelect = document.getElementById("scenario-camera");
+  var scenarioZoneSelect = document.getElementById("scenario-zone");
+  var scenarioLabelsBox = document.getElementById("scenario-labels");
+  var scenarioDwellInput = document.getElementById("scenario-dwell");
+  var scenarioCooldownInput = document.getElementById("scenario-cooldown");
+  var scenarioActionSelect = document.getElementById("scenario-action");
+  var scenarioVisionPromptInput = document.getElementById("scenario-vision-prompt");
+  var scenarioTemplateInput = document.getElementById("scenario-template");
+  var scenarioFormError = document.getElementById("scenario-form-error");
+  var scenarioSaveButton = document.getElementById("scenario-save-button");
+  var scenarioCancelButton = document.getElementById("scenario-cancel-button");
 
   // Идентификатор диалога: один на браузер, в localStorage
   // (crypto.randomUUID недоступен по HTTP; при запрете localStorage — в переменной).
@@ -400,6 +596,9 @@
     // будет проигнорирован по токену.
     resetChatRequest();
     stopCameraPolling();
+    stopScenarios();
+    clearScenariosList();
+    scenariosMessage.textContent = "";
     loginError.textContent = "";
     passwordInput.value = "";
     appView.classList.add("hidden");
@@ -419,7 +618,12 @@
 
   // Переключение страниц без перезагрузки: чат остаётся в DOM,
   // поэтому история, введённый текст и идущие запросы не теряются.
-  var pages = { chat: chatPage, states: statesPage, cameras: camerasPage };
+  var pages = {
+    chat: chatPage,
+    states: statesPage,
+    cameras: camerasPage,
+    scenarios: scenariosPage
+  };
 
   function showPage(name) {
     Object.keys(pages).forEach(function (key) {
@@ -441,6 +645,12 @@
       // При каждом открытии перечитываем список: он мог измениться
       // через чат или Telegram.
       loadStates();
+    }
+    if (name === "scenarios") {
+      // Список сценариев читается из БД при каждом открытии вкладки.
+      loadScenarios();
+    } else {
+      stopScenarios();
     }
   }
 
@@ -976,6 +1186,663 @@
     }
   });
 
+  /* Страница «Сценарии» */
+
+  // Поколение запросов сценариев: при уходе с вкладки/выходе из аккаунта
+  // поздние ответы игнорируются, форма закрывается, запросы options устаревают.
+  var scenariosGeneration = 0;
+  var scenariosLoadToken = 0;
+  var scenarioOptionsLoadToken = 0;
+  var scenarioMutationBusy = false;
+  var scenarioFormSaving = false;
+  var scenarioFormVisible = false;
+  var editingScenario = null;
+  var scenarioOptions = null;
+  var initialScenarioTargets = null;
+  var scenarioLabelInputs = [];
+
+  function clearElement(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function clearScenariosList() {
+    clearElement(scenariosList);
+  }
+
+  function isScenariosVisible() {
+    return !appView.classList.contains("hidden")
+      && !scenariosPage.classList.contains("hidden");
+  }
+
+  // Единый разбор detail ошибок FastAPI: строка или список ошибок 422.
+  function formatApiError(data, fallback) {
+    if (data && typeof data.detail === "string" && data.detail) {
+      return data.detail;
+    }
+    if (data && Array.isArray(data.detail)) {
+      var messages = [];
+      data.detail.forEach(function (item) {
+        if (item && typeof item.msg === "string" && item.msg) {
+          messages.push(item.msg);
+        }
+      });
+      if (messages.length) {
+        return messages.join("; ");
+      }
+    }
+    return fallback;
+  }
+
+  function updateScenarioControls() {
+    scenarioAddButton.disabled = scenarioMutationBusy
+      || scenarioFormVisible
+      || !isScenariosVisible();
+    Array.prototype.forEach.call(
+      scenariosList.querySelectorAll(".scenario-action-button"),
+      function (button) {
+        button.disabled = scenarioMutationBusy
+          || scenarioFormSaving
+          || scenarioFormVisible;
+      }
+    );
+    var saving = scenarioFormSaving;
+    scenarioNameInput.disabled = saving;
+    scenarioEnabledInput.disabled = saving;
+    scenarioDwellInput.disabled = saving;
+    scenarioCooldownInput.disabled = saving;
+    scenarioActionSelect.disabled = saving;
+    scenarioVisionPromptInput.disabled = saving;
+    scenarioTemplateInput.disabled = saving;
+    var targetsDisabled = saving || !scenarioOptions;
+    scenarioCameraSelect.disabled = targetsDisabled;
+    scenarioZoneSelect.disabled = targetsDisabled;
+    scenarioLabelInputs.forEach(function (checkbox) {
+      checkbox.disabled = targetsDisabled;
+    });
+    scenarioSaveButton.disabled = saving || scenarioMutationBusy || !scenarioOptions;
+    scenarioCancelButton.disabled = saving;
+  }
+
+  function renderScenariosLoading() {
+    clearScenariosList();
+    var box = document.createElement("div");
+    box.className = "state-status";
+    var hint = document.createElement("div");
+    hint.className = "loading-hint";
+    hint.textContent = "Загрузка…";
+    box.appendChild(hint);
+    scenariosList.appendChild(box);
+    updateScenarioControls();
+  }
+
+  function renderScenariosError(message) {
+    clearScenariosList();
+    var box = document.createElement("div");
+    box.className = "state-status";
+    var text = document.createElement("div");
+    text.className = "error-text";
+    text.textContent = message;
+    var retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "retry-button";
+    retry.textContent = "Повторить";
+    retry.addEventListener("click", loadScenarios);
+    box.appendChild(text);
+    box.appendChild(retry);
+    scenariosList.appendChild(box);
+    updateScenarioControls();
+  }
+
+  function renderScenariosEmpty() {
+    clearScenariosList();
+    var box = document.createElement("div");
+    box.className = "state-status";
+    box.textContent = "Нет сценариев";
+    scenariosList.appendChild(box);
+    updateScenarioControls();
+  }
+
+  function formatSeconds(value) {
+    return typeof value === "number" && isFinite(value) ? String(value) : "?";
+  }
+
+  function buildScenarioCard(scenario) {
+    var card = document.createElement("div");
+    card.className = "scenario-card";
+
+    var head = document.createElement("div");
+    head.className = "scenario-card-head";
+    var name = document.createElement("div");
+    name.className = "scenario-name";
+    name.textContent = scenario.name || "Без имени";
+    var badge = document.createElement("span");
+    badge.className = "scenario-badge" + (scenario.enabled ? " enabled" : "");
+    badge.textContent = scenario.enabled ? "Включён" : "Выключен";
+    head.appendChild(name);
+    head.appendChild(badge);
+    card.appendChild(head);
+
+    var target = document.createElement("div");
+    target.className = "scenario-meta";
+    target.textContent = "Камера: " + (scenario.camera || "?")
+      + " · Зона: " + (scenario.zone || "?");
+    card.appendChild(target);
+
+    var labels = document.createElement("div");
+    labels.className = "scenario-meta";
+    labels.textContent = "Метки: " + (
+      Array.isArray(scenario.labels) && scenario.labels.length
+        ? scenario.labels.join(", ")
+        : "—"
+    );
+    card.appendChild(labels);
+
+    var timing = document.createElement("div");
+    timing.className = "scenario-meta";
+    timing.textContent = "Dwell: " + formatSeconds(scenario.dwell_seconds)
+      + " с · Cooldown: " + formatSeconds(scenario.cooldown_seconds) + " с";
+    card.appendChild(timing);
+
+    var vision = document.createElement("div");
+    vision.className = "scenario-meta";
+    vision.textContent = "Vision: "
+      + (typeof scenario.vision_prompt === "string" && scenario.vision_prompt.trim()
+        ? "есть (промпт задан)"
+        : "нет");
+    card.appendChild(vision);
+
+    var actions = document.createElement("div");
+    actions.className = "scenario-actions";
+    var edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "retry-button scenario-action-button";
+    edit.textContent = "Изменить";
+    edit.addEventListener("click", function () { openScenarioForm(scenario); });
+    var remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "retry-button danger-button scenario-action-button";
+    remove.textContent = "Удалить";
+    remove.addEventListener("click", function () { deleteScenario(scenario); });
+    actions.appendChild(edit);
+    actions.appendChild(remove);
+    card.appendChild(actions);
+
+    return card;
+  }
+
+  function renderScenarios(scenarios) {
+    clearScenariosList();
+    if (!scenarios.length) {
+      renderScenariosEmpty();
+      return;
+    }
+    scenarios.forEach(function (scenario) {
+      if (!scenario || typeof scenario.id !== "string") { return; }
+      scenariosList.appendChild(buildScenarioCard(scenario));
+    });
+    if (!scenariosList.childElementCount) {
+      renderScenariosEmpty();
+      return;
+    }
+    updateScenarioControls();
+  }
+
+  function loadScenarios() {
+    var token = ++scenariosLoadToken;
+    scenariosMessage.textContent = "";
+    renderScenariosLoading();
+    fetch("/api/scenarios", { credentials: "same-origin" })
+      .then(function (response) {
+        if (token !== scenariosLoadToken) { return null; }
+        if (response.status === 401) {
+          showLogin();
+          return null;
+        }
+        if (!response.ok) {
+          return response.json().catch(function () { return null; }).then(function (data) {
+            if (token !== scenariosLoadToken) { return; }
+            renderScenariosError(formatApiError(data, "Не удалось загрузить сценарии"));
+          });
+        }
+        return response.json().catch(function () { return null; }).then(function (data) {
+          if (token !== scenariosLoadToken) { return; }
+          if (!data || !Array.isArray(data.scenarios)) {
+            renderScenariosError("Некорректный ответ сервера");
+            return;
+          }
+          if (!isScenariosVisible()) { return; }
+          renderScenarios(data.scenarios);
+        });
+      })
+      .catch(function () {
+        if (token !== scenariosLoadToken) { return; }
+        renderScenariosError("Не удалось связаться с сервером");
+      });
+  }
+
+  function stopScenarios() {
+    scenariosGeneration += 1;
+    scenariosLoadToken += 1;
+    scenarioMutationBusy = false;
+    closeScenarioForm();
+  }
+
+  function closeScenarioForm() {
+    scenarioOptionsLoadToken += 1;
+    scenarioFormVisible = false;
+    editingScenario = null;
+    scenarioOptions = null;
+    initialScenarioTargets = null;
+    scenarioFormSaving = false;
+    scenarioLabelInputs = [];
+    scenarioForm.classList.add("hidden");
+    scenarioFormError.textContent = "";
+    clearElement(scenarioOptionsStatus);
+    clearElement(scenarioCameraSelect);
+    clearElement(scenarioZoneSelect);
+    clearElement(scenarioLabelsBox);
+    updateScenarioControls();
+  }
+
+  function addSelectOption(select, value, text) {
+    var option = document.createElement("option");
+    option.value = value;
+    option.textContent = text;
+    select.appendChild(option);
+  }
+
+  function hasSelectOption(select, value) {
+    for (var i = 0; i < select.options.length; i += 1) {
+      if (select.options[i].value === value) { return true; }
+    }
+    return false;
+  }
+
+  function findScenarioCamera(cameraId) {
+    if (!scenarioOptions || !Array.isArray(scenarioOptions.cameras)) { return null; }
+    for (var i = 0; i < scenarioOptions.cameras.length; i += 1) {
+      var camera = scenarioOptions.cameras[i];
+      if (camera && camera.id === cameraId) { return camera; }
+    }
+    return null;
+  }
+
+  function populateScenarioZones(selectedZone) {
+    clearElement(scenarioZoneSelect);
+    var camera = findScenarioCamera(scenarioCameraSelect.value);
+    var zones = camera && Array.isArray(camera.zones) ? camera.zones : [];
+    zones.forEach(function (zone) {
+      if (!zone || typeof zone.id !== "string") { return; }
+      addSelectOption(scenarioZoneSelect, zone.id, zone.title || zone.id);
+    });
+    if (selectedZone && !hasSelectOption(scenarioZoneSelect, selectedZone)) {
+      addSelectOption(scenarioZoneSelect, selectedZone, selectedZone);
+    }
+    if (selectedZone && hasSelectOption(scenarioZoneSelect, selectedZone)) {
+      scenarioZoneSelect.value = selectedZone;
+    } else if (scenarioZoneSelect.options.length) {
+      scenarioZoneSelect.selectedIndex = 0;
+    } else {
+      addSelectOption(scenarioZoneSelect, "", "Зоны не настроены");
+      scenarioZoneSelect.value = "";
+    }
+  }
+
+  function populateScenarioLabels(selectedLabels) {
+    clearElement(scenarioLabelsBox);
+    scenarioLabelInputs = [];
+    var selected = Array.isArray(selectedLabels) ? selectedLabels.slice() : [];
+    var camera = findScenarioCamera(scenarioCameraSelect.value);
+    var labels = camera && Array.isArray(camera.labels) ? camera.labels.slice() : [];
+    selected.forEach(function (label) {
+      if (labels.indexOf(label) === -1) { labels.push(label); }
+    });
+    labels.forEach(function (label, index) {
+      var optionId = "scenario-label-" + index;
+      var wrapper = document.createElement("label");
+      wrapper.className = "label-option";
+      wrapper.setAttribute("for", optionId);
+      var checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.id = optionId;
+      checkbox.value = label;
+      checkbox.checked = selected.indexOf(label) !== -1;
+      var text = document.createElement("span");
+      text.textContent = label;
+      wrapper.appendChild(checkbox);
+      wrapper.appendChild(text);
+      scenarioLabelsBox.appendChild(wrapper);
+      scenarioLabelInputs.push(checkbox);
+    });
+    if (!labels.length) {
+      var hint = document.createElement("span");
+      hint.className = "form-hint";
+      hint.textContent = "Нет доступных меток (проверьте конфигурацию Frigate)";
+      scenarioLabelsBox.appendChild(hint);
+    }
+  }
+
+  function populateScenarioTargets() {
+    clearElement(scenarioCameraSelect);
+    var cameras = scenarioOptions && Array.isArray(scenarioOptions.cameras)
+      ? scenarioOptions.cameras
+      : [];
+    cameras.forEach(function (camera) {
+      if (!camera || typeof camera.id !== "string" || !camera.id) { return; }
+      var title = camera.title && camera.title !== camera.id
+        ? camera.title + " (" + camera.id + ")"
+        : camera.id;
+      addSelectOption(scenarioCameraSelect, camera.id, title);
+    });
+    var desiredCamera = initialScenarioTargets
+      ? initialScenarioTargets.camera
+      : "";
+    if (desiredCamera && !hasSelectOption(scenarioCameraSelect, desiredCamera)) {
+      addSelectOption(scenarioCameraSelect, desiredCamera, desiredCamera);
+    }
+    if (desiredCamera && hasSelectOption(scenarioCameraSelect, desiredCamera)) {
+      scenarioCameraSelect.value = desiredCamera;
+    } else if (scenarioCameraSelect.options.length) {
+      scenarioCameraSelect.selectedIndex = 0;
+    } else {
+      addSelectOption(scenarioCameraSelect, "", "Камеры не найдены");
+      scenarioCameraSelect.value = "";
+    }
+    var initialZone = initialScenarioTargets ? initialScenarioTargets.zone : null;
+    var initialLabels = initialScenarioTargets && Array.isArray(initialScenarioTargets.labels)
+      ? initialScenarioTargets.labels
+      : [];
+    initialScenarioTargets = null;
+    populateScenarioZones(initialZone);
+    populateScenarioLabels(initialLabels);
+  }
+
+  function showScenarioOptionsError(message) {
+    scenarioOptions = null;
+    clearElement(scenarioOptionsStatus);
+    var text = document.createElement("div");
+    text.className = "form-hint error-text";
+    text.textContent = "Не удалось загрузить камеры и зоны: " + message;
+    var retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "retry-button";
+    retry.textContent = "Повторить";
+    retry.addEventListener("click", loadScenarioOptions);
+    scenarioOptionsStatus.appendChild(text);
+    scenarioOptionsStatus.appendChild(retry);
+    updateScenarioControls();
+  }
+
+  function loadScenarioOptions() {
+    if (!scenarioFormVisible) { return; }
+    var token = ++scenarioOptionsLoadToken;
+    var gen = scenariosGeneration;
+    scenarioOptions = null;
+    clearElement(scenarioOptionsStatus);
+    var loading = document.createElement("div");
+    loading.className = "form-hint loading-hint";
+    loading.textContent = "Загрузка камер и зон…";
+    scenarioOptionsStatus.appendChild(loading);
+    updateScenarioControls();
+    fetch("/api/scenarios/options", { credentials: "same-origin" })
+      .then(function (response) {
+        if (token !== scenarioOptionsLoadToken || gen !== scenariosGeneration) { return null; }
+        if (response.status === 401) {
+          showLogin();
+          return null;
+        }
+        if (!response.ok) {
+          return response.json().catch(function () { return null; }).then(function (data) {
+            if (token !== scenarioOptionsLoadToken || gen !== scenariosGeneration) { return; }
+            showScenarioOptionsError(
+              formatApiError(data, "сервер вернул ошибку")
+            );
+          });
+        }
+        return response.json().catch(function () { return null; }).then(function (data) {
+          if (token !== scenarioOptionsLoadToken || gen !== scenariosGeneration) { return; }
+          if (!data || !Array.isArray(data.cameras)) {
+            showScenarioOptionsError("некорректный ответ сервера");
+            return;
+          }
+          scenarioOptions = data;
+          clearElement(scenarioOptionsStatus);
+          populateScenarioTargets();
+          updateScenarioControls();
+        });
+      })
+      .catch(function () {
+        if (token !== scenarioOptionsLoadToken || gen !== scenariosGeneration) { return; }
+        showScenarioOptionsError("не удалось связаться с сервером");
+      });
+  }
+
+  function openScenarioForm(scenario) {
+    if (scenarioMutationBusy || scenarioFormSaving) { return; }
+    editingScenario = scenario || null;
+    initialScenarioTargets = scenario ? {
+      camera: scenario.camera || "",
+      zone: scenario.zone || "",
+      labels: Array.isArray(scenario.labels) ? scenario.labels.slice() : []
+    } : null;
+    scenarioFormTitle.textContent = scenario ? "Изменить сценарий" : "Новый сценарий";
+    scenarioNameInput.value = scenario ? (scenario.name || "") : "";
+    scenarioEnabledInput.checked = scenario ? scenario.enabled !== false : true;
+    scenarioDwellInput.value = scenario ? String(scenario.dwell_seconds) : "5";
+    scenarioCooldownInput.value = scenario ? String(scenario.cooldown_seconds) : "60";
+    scenarioActionSelect.value = scenario && scenario.action ? scenario.action : "notify";
+    scenarioVisionPromptInput.value = scenario && typeof scenario.vision_prompt === "string"
+      ? scenario.vision_prompt
+      : "";
+    scenarioTemplateInput.value = scenario && typeof scenario.notification_template === "string"
+      ? scenario.notification_template
+      : "";
+    scenarioFormError.textContent = "";
+    scenariosMessage.textContent = "";
+    scenarioOptions = null;
+    scenarioLabelInputs = [];
+    clearElement(scenarioOptionsStatus);
+    clearElement(scenarioCameraSelect);
+    clearElement(scenarioZoneSelect);
+    clearElement(scenarioLabelsBox);
+    scenarioFormVisible = true;
+    scenarioForm.classList.remove("hidden");
+    updateScenarioControls();
+    loadScenarioOptions();
+  }
+
+  function selectedScenarioLabels() {
+    var labels = [];
+    scenarioLabelInputs.forEach(function (checkbox) {
+      if (checkbox.checked) { labels.push(checkbox.value); }
+    });
+    return labels;
+  }
+
+  function parseScenarioNumber(input) {
+    var raw = input.value.trim();
+    if (!raw) { return null; }
+    var value = Number(raw);
+    return isNaN(value) ? null : value;
+  }
+
+  function validateScenarioPayload(payload) {
+    if (!payload.name) {
+      return "Укажите имя сценария";
+    }
+    if (payload.name.length > 100) {
+      return "Имя сценария — не более 100 символов";
+    }
+    if (!payload.camera || !payload.zone) {
+      return "Выберите камеру и зону";
+    }
+    if (!Array.isArray(payload.labels) || payload.labels.length === 0) {
+      return "Выберите хотя бы одну метку";
+    }
+    if (payload.labels.length > 10) {
+      return "Можно выбрать не более 10 меток";
+    }
+    if (typeof payload.dwell_seconds !== "number" || !isFinite(payload.dwell_seconds)) {
+      return "Dwell должен быть числом";
+    }
+    if (payload.dwell_seconds < 1 || payload.dwell_seconds > 3600) {
+      return "Dwell должен быть в диапазоне от 1 до 3600 секунд";
+    }
+    if (typeof payload.cooldown_seconds !== "number" || !isFinite(payload.cooldown_seconds)) {
+      return "Cooldown должен быть числом";
+    }
+    if (payload.cooldown_seconds < 0 || payload.cooldown_seconds > 86400) {
+      return "Cooldown должен быть в диапазоне от 0 до 86400 секунд";
+    }
+    if (payload.action !== "notify") {
+      return "Поддерживается только действие notify";
+    }
+    if (payload.vision_prompt !== null && payload.vision_prompt.length > 4000) {
+      return "Vision-промпт — не более 4000 символов";
+    }
+    if (payload.notification_template !== null && payload.notification_template.length > 1000) {
+      return "Шаблон уведомления — не более 1000 символов";
+    }
+    return "";
+  }
+
+  function submitScenarioForm(event) {
+    event.preventDefault();
+    if (scenarioFormSaving || scenarioMutationBusy || !scenarioOptions) { return; }
+    var gen = scenariosGeneration;
+    var editing = editingScenario;
+    var visionPrompt = scenarioVisionPromptInput.value.trim();
+    var template = scenarioTemplateInput.value.trim()
+      ? scenarioTemplateInput.value
+      : null;
+    var payload = {
+      name: scenarioNameInput.value.trim(),
+      enabled: scenarioEnabledInput.checked,
+      camera: scenarioCameraSelect.value,
+      zone: scenarioZoneSelect.value,
+      labels: selectedScenarioLabels(),
+      dwell_seconds: parseScenarioNumber(scenarioDwellInput),
+      cooldown_seconds: parseScenarioNumber(scenarioCooldownInput),
+      action: scenarioActionSelect.value,
+      vision_prompt: visionPrompt ? visionPrompt : null,
+      notification_template: template
+    };
+    var validationError = validateScenarioPayload(payload);
+    if (validationError) {
+      scenarioFormError.textContent = validationError;
+      return;
+    }
+    if (editing && !window.confirm(
+      "Изменение сценария сбросит активные кандидаты (dwell начнётся заново). Сохранить?"
+    )) {
+      return;
+    }
+    scenarioFormSaving = true;
+    scenarioFormError.textContent = "";
+    updateScenarioControls();
+    var url = editing
+      ? "/api/scenarios/" + encodeURIComponent(editing.id)
+      : "/api/scenarios";
+    fetch(url, {
+      method: editing ? "PUT" : "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    })
+      .then(function (response) {
+        if (gen !== scenariosGeneration) { return null; }
+        if (response.status === 401) {
+          showLogin();
+          return null;
+        }
+        if (!response.ok) {
+          return response.json().catch(function () { return null; }).then(function (data) {
+            if (gen !== scenariosGeneration) { return; }
+            scenarioFormSaving = false;
+            updateScenarioControls();
+            scenarioFormError.textContent = formatApiError(
+              data,
+              "Не удалось сохранить сценарий"
+            );
+          });
+        }
+        return response.json().catch(function () { return null; }).then(function (data) {
+          if (gen !== scenariosGeneration) { return; }
+          if (!data || !data.scenario) {
+            scenarioFormSaving = false;
+            updateScenarioControls();
+            scenarioFormError.textContent = "Некорректный ответ сервера";
+            return;
+          }
+          scenarioFormSaving = false;
+          closeScenarioForm();
+          loadScenarios();
+        });
+      })
+      .catch(function () {
+        if (gen !== scenariosGeneration) { return; }
+        scenarioFormSaving = false;
+        updateScenarioControls();
+        scenarioFormError.textContent = "Не удалось связаться с сервером";
+      });
+  }
+
+  function deleteScenario(scenario) {
+    if (scenarioMutationBusy || scenarioFormSaving) { return; }
+    if (!window.confirm("Удалить сценарий «" + (scenario.name || "") + "»?")) { return; }
+    var gen = scenariosGeneration;
+    scenarioMutationBusy = true;
+    scenariosMessage.textContent = "";
+    updateScenarioControls();
+    fetch("/api/scenarios/" + encodeURIComponent(scenario.id), {
+      method: "DELETE",
+      credentials: "same-origin"
+    })
+      .then(function (response) {
+        if (gen !== scenariosGeneration) { return null; }
+        if (response.status === 401) {
+          showLogin();
+          return null;
+        }
+        if (!response.ok) {
+          return response.json().catch(function () { return null; }).then(function (data) {
+            if (gen !== scenariosGeneration) { return; }
+            scenarioMutationBusy = false;
+            updateScenarioControls();
+            scenariosMessage.textContent = formatApiError(
+              data,
+              response.status === 404 ? "Сценарий не найден" : "Не удалось удалить сценарий"
+            );
+          });
+        }
+        scenarioMutationBusy = false;
+        updateScenarioControls();
+        loadScenarios();
+      })
+      .catch(function () {
+        if (gen !== scenariosGeneration) { return; }
+        scenarioMutationBusy = false;
+        updateScenarioControls();
+        scenariosMessage.textContent = "Не удалось связаться с сервером";
+      });
+  }
+
+  scenarioAddButton.addEventListener("click", function () {
+    openScenarioForm(null);
+  });
+  scenarioCancelButton.addEventListener("click", function () {
+    if (scenarioFormSaving) { return; }
+    closeScenarioForm();
+  });
+  scenarioCameraSelect.addEventListener("change", function () {
+    populateScenarioZones(null);
+    populateScenarioLabels([]);
+    updateScenarioControls();
+  });
+  scenarioForm.addEventListener("submit", submitScenarioForm);
+
   loginForm.addEventListener("submit", function (event) {
     event.preventDefault();
     loginError.textContent = "";
@@ -1009,6 +1876,9 @@
         statesLoadToken += 1; // ответы «висящих» запросов состояний больше не актуальны
         stopCameraPolling(); // опрос кадров камер останавливается
         clearCamerasList();
+        stopScenarios();
+        clearScenariosList();
+        scenariosMessage.textContent = "";
         showLogin();
       })
       .catch(function () {

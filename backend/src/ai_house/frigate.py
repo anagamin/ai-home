@@ -68,10 +68,29 @@ class CameraInfo:
     online: bool
 
 
+@dataclass(frozen=True)
+class FrigateCameraConfig:
+    """Безопасный срез конфигурации камеры: имя, зоны и доступные метки."""
+
+    name: str
+    zones: tuple[str, ...]
+    labels: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FrigateConfig:
+    """Безопасный срез /api/config: только камеры/зоны/метки, без секретов."""
+
+    cameras: tuple[FrigateCameraConfig, ...]
+    labels: tuple[str, ...]
+
+
 class CameraGateway(PersonCountProvider, Protocol):
-    """Источник данных камер: счётчик людей, список камер и последние кадры."""
+    """Источник данных камер: счётчик людей, список камер, кадры и конфигурация."""
 
     async def list_cameras(self) -> list[CameraInfo]: ...
+
+    async def get_config(self) -> FrigateConfig: ...
 
     async def get_latest_frame(self, camera: str) -> CameraFrame: ...
 
@@ -92,6 +111,13 @@ class FrigateEvent:
     # Frigate 0.18 не возвращает отдельного поля in_progress: активное событие
     # держит end_time=null, завершённое — число (проверено на живом API 0.18.4).
     end_time: float | None = None  # None — событие ещё идёт
+    # Накопленные зоны события (zones/entered_zones/current_zones ответа) и
+    # нормализованный bbox из data.box (x1, y1, x2, y2 в долях кадра 0..1).
+    zones: tuple[str, ...] = ()
+    # Frigate 0.18.4 отдаёт data.box в НОРМАЛИЗОВАННЫХ координатах 0..1
+    # (x1, y1, x2, y2 относительно кадра; frigate/events/maintainer.py пишет
+    # to_relative_box). Невалидный/пиксельный bbox — None.
+    box: tuple[float, float, float, float] | None = None
 
     @property
     def in_progress(self) -> bool:
@@ -219,6 +245,31 @@ class FrigateClient:
             for name, stats in cameras.items()
         ]
         return sorted(infos, key=lambda camera: camera.name)
+
+    async def get_config(self) -> FrigateConfig:
+        """Безопасный срез GET /api/config: камеры, зоны и доступные labels.
+
+        Сырой ответ Frigate содержит RTSP-пароли и прочие секреты — наружу
+        возвращаются только имена камер, имена зон и списки меток; остальное
+        отбрасывается. Ошибки — FrigateUnavailableError/FrigateResponseError.
+        """
+        try:
+            response = await self._http.get("/api/config")
+        except httpx.HTTPError as exc:
+            logger.warning("Frigate /api/config недоступен (ошибка=%s)", type(exc).__name__)
+            raise FrigateUnavailableError("Frigate не отвечает") from exc
+        if response.status_code >= 400:
+            logger.warning("Frigate /api/config: HTTP %s", response.status_code)
+            raise FrigateUnavailableError(
+                f"Frigate вернул HTTP {response.status_code} на /api/config"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise FrigateResponseError("Frigate вернул невалидный JSON в /api/config") from exc
+        if not isinstance(payload, dict):
+            raise FrigateResponseError("Frigate /api/config: ожидается JSON-объект")
+        return _parse_config(payload)
 
     async def get_latest_frame(self, camera: str) -> CameraFrame:
         """Последний кадр камеры (WebP).
@@ -428,7 +479,7 @@ class FrigateClient:
         return event
 
     async def get_event_snapshot(self, event_id: str) -> CameraFrame | None:
-        """Снимок события (JPEG) или None, если снимка ещё нет / нет (HTTP 404).
+        """Полный снимок события (JPEG) без кропа/bbox или None, если снимка нет.
 
         GET /api/events/{event_id}/snapshot.jpg?bbox=0&crop=0&quality=90.
         Frigate отдаёт 404 и для «снимок ещё не записан» у свежего события —
@@ -510,6 +561,8 @@ def _parse_event(item: object) -> FrigateEvent | None:
     else:
         end_time_float = float(end_time)
         end_time = end_time_float if math.isfinite(end_time_float) else None
+    zones = _parse_zones(item)
+    box = _parse_event_box(item.get("data"))
     return FrigateEvent(
         id=event_id,
         camera=camera,
@@ -519,7 +572,94 @@ def _parse_event(item: object) -> FrigateEvent | None:
         false_positive=false_positive,
         top_score=None if top_score is None else float(top_score),
         end_time=None if end_time is None else float(end_time),
+        zones=zones,
+        box=box,
     )
+
+
+def _parse_zones(item: Mapping[str, object]) -> tuple[str, ...]:
+    """Накопленные зоны события из zones/entered_zones/current_zones (без дублей)."""
+    zones: list[str] = []
+    for key in ("zones", "entered_zones", "current_zones"):
+        raw = item.get(key)
+        if not isinstance(raw, list):
+            continue
+        for value in raw:
+            if isinstance(value, str) and value and value not in zones:
+                zones.append(value)
+    return tuple(zones)
+
+
+_BOX_EPSILON = 1e-3
+
+
+def _parse_event_box(data: object) -> tuple[float, float, float, float] | None:
+    """Нормализованный bbox события из data.box (0..1), иначе None.
+
+    Ожидается 4 конечных числа 0 <= x1 < x2 <= 1 и 0 <= y1 < y2 <= 1;
+    небольшое отклонение за границы 0..1 в пределах _BOX_EPSILON клэмпится.
+    """
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("box")
+    if not isinstance(raw, list | tuple) or len(raw) != 4:
+        return None
+    coords: list[float] = []
+    for value in raw:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            return None
+        number = float(value)
+        if not math.isfinite(number):
+            return None
+        coords.append(number)
+    x1, y1, x2, y2 = coords
+    if any(value < -_BOX_EPSILON or value > 1.0 + _BOX_EPSILON for value in coords):
+        return None
+    x1 = min(1.0, max(0.0, x1))
+    y1 = min(1.0, max(0.0, y1))
+    x2 = min(1.0, max(0.0, x2))
+    y2 = min(1.0, max(0.0, y2))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def _parse_config(payload: Mapping[str, object]) -> FrigateConfig:
+    """Строит безопасный FrigateConfig из сырого /api/config."""
+    cameras_raw = payload.get("cameras")
+    if not isinstance(cameras_raw, dict):
+        raise FrigateResponseError("Frigate /api/config: отсутствует объект cameras")
+    objects = payload.get("objects")
+    if not isinstance(objects, dict) or not isinstance(objects.get("track"), list):
+        raise FrigateResponseError("Frigate /api/config: отсутствует список objects.track")
+    global_labels = _parse_name_list(objects.get("track"))
+    cameras: list[FrigateCameraConfig] = []
+    for name in sorted(key for key in cameras_raw if isinstance(key, str) and key):
+        raw_camera = cameras_raw.get(name)
+        zones: tuple[str, ...] = ()
+        labels = global_labels
+        if isinstance(raw_camera, dict):
+            raw_zones = raw_camera.get("zones")
+            if isinstance(raw_zones, dict):
+                zones = tuple(sorted(zone for zone in raw_zones if isinstance(zone, str) and zone))
+            raw_objects = raw_camera.get("objects")
+            if isinstance(raw_objects, dict) and isinstance(raw_objects.get("track"), list):
+                labels = _parse_name_list(raw_objects.get("track"))
+        cameras.append(FrigateCameraConfig(name=name, zones=zones, labels=labels))
+    return FrigateConfig(cameras=tuple(cameras), labels=global_labels)
+
+
+def _parse_name_list(raw: object) -> tuple[str, ...]:
+    """Список непустых строк без дублей в порядке появления."""
+    if not isinstance(raw, list):
+        return ()
+    names: list[str] = []
+    for value in raw:
+        if isinstance(value, str):
+            name = value.strip()
+            if name and name not in names:
+                names.append(name)
+    return tuple(names)
 
 
 def _is_camera_online(camera_stats: Mapping[str, object]) -> bool:

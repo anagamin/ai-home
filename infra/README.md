@@ -10,18 +10,22 @@ Compose) в каталоге `/srv/ai-house/app`. Общие правила — 
 
 | Файл | Назначение |
 |---|---|
-| `compose.yaml` | Production-версия compose-проекта `ai-house`: серверные сервисы (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier) — **соответствует фактическому compose-файлу на сервере** |
+| `compose.yaml` | Production-версия compose-проекта `ai-house`: 7 сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier и vision-scenarios); синхронизирована с серверной версией, задеплоена 27.12.2026 |
 | `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input) |
 | `mosquitto/config/mosquitto.conf` | Точная копия серверного конфига Mosquitto 2.0.23 |
 | `mosquitto/config/acl` | ACL: пользователь `frigate`, `topic readwrite frigate/#` |
 
 ## Соотношение с сервером
 
-- **`compose.yaml`** — соответствует фактической production-версии на сервере
-  (`/srv/ai-house/app/compose.yaml`, 6 сервисов, включая `postgres` и `frigate-notifier`;
-  все работают). `build.context: ./backend` на сервере указывает на
-  `/srv/ai-house/app/backend` (копия `backend/` из репозитория); поэтому запуск
-  `docker compose` с этим файлом осмыслен только на сервере.
+- **`compose.yaml`** — production-версия, синхронизированная с сервером: 7 сервисов
+  (`mosquitto`, `frigate`, `postgres`, `webchat`, `telegram-bot`, `frigate-notifier` и
+  `vision-scenarios` — сценарии камер, ADR-0010). **`vision-scenarios` задеплоен
+  27.12.2026** (бэкап `pre-scenarios-20261227T150758Z`, `docker compose config -q` — OK,
+  все 7 сервисов up). Особенности и ограничения сценариев — в
+  [../docs/current-state.md](../docs/current-state.md) (разделы 3, 7).
+  `build.context: ./backend` на сервере указывает на `/srv/ai-house/app/backend`
+  (копия `backend/` из репозитория); поэтому запуск `docker compose` с этим файлом
+  осмыслен только на сервере.
 - Миграции БД применены на сервере: `0001_app_states`, `0002_frigate_notifications`,
   `0003_delivery_status_default`, `0004_notification_episodes` и `0005_episode_safety` —
   все через штатный `python -m ai_house.migrate` (0003 добавляет DEFAULT 'pending' для
@@ -29,7 +33,10 @@ Compose) в каталоге `/srv/ai-house/app`. Общие правила — 
   таблицы эпизодов `frigate_event_episodes`/`frigate_media_deliveries` и удаляет старые
   queued-receipts и таблицу `frigate_notification_deliveries` из 0002; 0005 — нормализация
   `ended_at` закрытых эпизодов и `false_positive` в CHECK `end_reason`, исправления по
-  независимому ревью 26.12.2026). **Миграции forward-only; откат кода зависит от
+  независимому ревью 26.12.2026). **Миграция `0006_camera_scenarios`** (таблицы
+  `camera_scenarios`, `camera_scenario_incidents`, `camera_scenario_deliveries` для
+  сценариев камер) применена на сервере 27.12.2026 (повторный `migrate` идемпотентен).
+  **Миграции forward-only; откат кода зависит от
   целевого образа**: (i) откат на образ, собранный после 0004, но до 0005,
   совместим со схемой 0005, но запускать `python -m ai_house.migrate` из такого
   кода нельзя — мигратор упадёт с ошибкой unknown_in_db (в `schema_migrations`
@@ -67,6 +74,21 @@ Compose) в каталоге `/srv/ai-house/app`. Общие правила — 
 Тот же backend-образ, `command: python -m ai_house.frigate_notifier`; опрашивает Frigate API,
 пишет события в PostgreSQL. Зависимости: `frigate` (started) и `postgres` (healthy).
 
+## Сервис vision-scenarios (задеплоен 27.12.2026)
+
+Тот же backend-образ (сборка `./backend`), `command: python -m ai_house.vision_scenarios`;
+отдельный воркер сценариев камер (см. `docs/decisions/0010-camera-scenarios.md`): читает
+сценарии из PostgreSQL, опрашивает активные события Frigate (`GET /api/events?in_progress=1`),
+считает dwell/cooldown, при `vision_prompt` отправляет кроп события в облачную
+vision-модель (только для камер из `CLOUD_VISION_CAMERAS`, с почасовым бюджетом) и доставляет
+подтверждённые фото в Telegram по `TELEGRAM_ALLOWED_USER_IDS`. Независим от `watch_home`
+и `frigate-notifier`. Без портов; `mem_limit: 192m` (замер на сервере 27.12.2026:
+35,17 МиБ / 192 МиБ, 18,32%); `logging` json-file 10m×3; `restart: unless-stopped`;
+`depends_on`: `frigate` (started) и `postgres` (healthy). Healthcheck в compose пока нет.
+Задеплоен 27.12.2026, сценариев в БД пока 0; в `infra/frigate/config/config.example.yml`
+зоны `cat_await`/`cat_plant` (есть на сервере) пока не синхронизированы; выявлен дефект
+формата `data.box` (см. `docs/current-state.md`, раздел 7).
+
 ## Новые переменные окружения (в `.env` на сервере)
 
 PostgreSQL (см. [../backend/.env.example](../backend/.env.example), там же значения по умолчанию):
@@ -89,6 +111,21 @@ Frigate-notifier (имена по постановке этапа; актуал�
 - `FRIGATE_NOTIFY_VIDEO_MIN_SECONDS` (минимальная длительность эпизода для видео)
 - `FRIGATE_NOTIFY_VIDEO_DELAY_SECONDS` (задержка перед скачиванием клипа)
 - `FRIGATE_NOTIFY_VIDEO_MAX_BYTES` (предохранитель размера клипа, 50 МиБ)
+
+Сценарии камер (`vision-scenarios`; актуальные значения по умолчанию и описания —
+в [../backend/.env.example](../backend/.env.example)):
+
+- `VISION_SCENARIOS_ENABLED` (по умолчанию `true`)
+- `VISION_SCENARIOS_POLL_SECONDS` (по умолчанию `2.0`, 0.5..60)
+- `VISION_SCENARIOS_MAX_VISION_CALLS_PER_HOUR` (по умолчанию `20`, 1..1000)
+- `VISION_SCENARIOS_MIN_CONFIDENCE` (по умолчанию `0.8`, 0.0..1.0)
+- `VISION_SCENARIOS_RETENTION_DAYS` (по умолчанию `30`, 1..365)
+- `VISION_SCENARIOS_MAX_ATTEMPTS` (по умолчанию `5`, 1..20)
+- `VISION_SCENARIOS_DWELL_GAP_SECONDS` (по умолчанию `10.0`, 1..3600)
+- `VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS` (по умолчанию `300.0`, 0..3600 — таймаут ожидания снимка события для vision после dwell)
+
+Для vision-проверки дополнительно используются `CLOUD_VISION_CAMERAS` (allowlist камер)
+и `LLM_API_KEY`/`LLM_*`; для доставки — `TELEGRAM_BOT_TOKEN` и `TELEGRAM_ALLOWED_USER_IDS`.
 
 ## Порядок внедрения этапа на сервере (выполнен 26.12.2026; оставлен как справка для подобных изменений)
 
@@ -115,5 +152,5 @@ Frigate-notifier (имена по постановке этапа; актуал�
 - `docker compose -f infra/compose.yaml config` на машине репозитория не запускался:
   docker недоступен в окружении разработки, а `build.context: ./backend` относительно
   `infra/` указывает на несуществующий `infra/backend` (пути верны только на сервере,
-  где compose лежит в `/srv/ai-house/app`). Перед применением на сервере владельцу стоит
-  выполнить `docker compose config -q` уже в `/srv/ai-house/app`.
+  где compose лежит в `/srv/ai-house/app`). На сервере `docker compose config -q` в
+  `/srv/ai-house/app` проверен 27.12.2026 — OK.

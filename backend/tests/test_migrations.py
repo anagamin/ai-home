@@ -126,6 +126,28 @@ def test_load_migrations_includes_episode_safety() -> None:
     assert "'event_ended','max_duration','watch_disabled','false_positive'" in sql
 
 
+def test_load_migrations_includes_camera_scenarios() -> None:
+    migrations = load_migrations()
+    assert "0006_camera_scenarios" in migrations
+    sql = migrations["0006_camera_scenarios"]
+    assert "CREATE TABLE IF NOT EXISTS camera_scenarios" in sql
+    assert "CREATE TABLE IF NOT EXISTS camera_scenario_incidents" in sql
+    assert "CREATE TABLE IF NOT EXISTS camera_scenario_deliveries" in sql
+    # статусы инцидентов и доставок, unique/каскады
+    assert "'dwelling','vision_pending','confirmed','rejected','unknown'" in sql
+    assert "'suppressed','expired','cancelled'" in sql
+    assert "'pending','sent','failed','cancelled'" in sql
+    assert "has_snapshot boolean NOT NULL DEFAULT true" in sql
+    assert "UNIQUE (scenario_id, event_id)" in sql
+    assert "REFERENCES camera_scenarios(id) ON DELETE CASCADE" in sql
+    assert "REFERENCES camera_scenario_incidents(id) ON DELETE CASCADE" in sql
+    assert "PRIMARY KEY (incident_id, channel, chat_id)" in sql
+    # индексы выборок due/активных
+    assert "ON camera_scenario_incidents (status, last_seen_at)" in sql
+    assert "ON camera_scenario_incidents (scenario_id, status)" in sql
+    assert "ON camera_scenario_deliveries (status, next_attempt_at)" in sql
+
+
 def test_plan_applies_package_migrations_in_order() -> None:
     migrations = load_migrations()
     plan = plan_migrations(migrations, {})
@@ -135,6 +157,7 @@ def test_plan_applies_package_migrations_in_order() -> None:
         "0003_delivery_status_default",
         "0004_notification_episodes",
         "0005_episode_safety",
+        "0006_camera_scenarios",
     ]
     assert all(migration.checksum == migration_checksum(migration.sql) for migration in plan)
 
