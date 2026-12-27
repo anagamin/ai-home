@@ -11,7 +11,7 @@ Compose) в каталоге `/srv/ai-house/app`. Общие правила — 
 | Файл | Назначение |
 |---|---|
 | `compose.yaml` | Production-версия compose-проекта `ai-house`: 7 сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier и vision-scenarios); синхронизирована с серверной версией, задеплоена 27.12.2026 |
-| `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input) |
+| `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input); с 27.12.2026 синхронизирован с сервером: `living_room` — main-поток `subtype=0` и явный detect 1280×720 (зоны/переопределение `objects.track` на сервере в пример не дублируются) |
 | `mosquitto/config/mosquitto.conf` | Точная копия серверного конфига Mosquitto 2.0.23 |
 | `mosquitto/config/acl` | ACL: пользователь `frigate`, `topic readwrite frigate/#` |
 
@@ -21,8 +21,10 @@ Compose) в каталоге `/srv/ai-house/app`. Общие правила — 
   (`mosquitto`, `frigate`, `postgres`, `webchat`, `telegram-bot`, `frigate-notifier` и
   `vision-scenarios` — сценарии камер, ADR-0010). **`vision-scenarios` задеплоен
   27.12.2026** (бэкап `pre-scenarios-20261227T150758Z`, `docker compose config -q` — OK,
-  все 7 сервисов up). Особенности и ограничения сценариев — в
-  [../docs/current-state.md](../docs/current-state.md) (разделы 3, 7).
+  все 7 сервисов up). 27.12.2026 `living_room` переключён на main-поток `subtype=0`
+  (1280×720, detect 1280×720; бэкап `pre-main-stream-20261227T160141Z`); RTSP-медиа
+  камеры нестабильны — см. [../docs/current-state.md](../docs/current-state.md),
+  раздел 7. Особенности и ограничения сценариев — там же (разделы 3, 7).
   `build.context: ./backend` на сервере указывает на `/srv/ai-house/app/backend`
   (копия `backend/` из репозитория); поэтому запуск `docker compose` с этим файлом
   осмыслен только на сервере.
@@ -49,7 +51,10 @@ Compose) в каталоге `/srv/ai-house/app`. Общие правила — 
 - **`frigate/config/config.example.yml`** — пример, не готов к запуску: RTSP-учётные данные и
   MQTT-пароль заменены на плейсхолдеры `<RTSP_USER>` / `<RTSP_PASSWORD>` / `<MQTT_PASSWORD>`.
   Фактический `config.yml` с секретами живёт только на сервере. Пороги фильтров — стартовые,
-  подбираются по реальным кадрам (см. комментарии в файле); motion masks / zones не заданы.
+  подбираются по реальным кадрам (см. комментарии в файле); motion masks не заданы.
+  С 27.12.2026 пример синхронизирован с сервером: `living_room` использует main-поток
+  (`subtype=0`, 1280×720) с явным detect 1280×720; серверные зоны `cat_await`/`cat_plant`
+  и per-camera `objects.track` `living_room` (22 метки) в пример не дублируются.
   Запись видео (`record.enabled: true`, роли `record`+`detect` на одном input) нужна
   видео-уведомлениям за эпизоды событий; включена на сервере 26.12.2026 (проверено:
   `record.enabled: true` в `/api/config`, записи в `/srv/ai-house/media/frigate/recordings`
@@ -86,8 +91,12 @@ vision-модель (только для камер из `CLOUD_VISION_CAMERAS`,
 35,15 МиБ / 192 МиБ, ~18,3%); `logging` json-file 10m×3; `restart: unless-stopped`;
 `depends_on`: `frigate` (started) и `postgres` (healthy). Healthcheck в compose пока нет.
 Задеплоен 27.12.2026 (парсер `data.box` исправлен и передеплоен 27.12.2026, живая
-проверка 50/50 боксов), сценариев в БД пока 0; в `infra/frigate/config/config.example.yml`
-зоны `cat_await`/`cat_plant` (есть на сервере) пока не синхронизированы (см.
+проверка 50/50 боксов); 27.12.2026 владелец создал в БД 2 сценария (`Впусти кота`
+на `cat_await`, `Охрана растения` на `cat_plant`; инцидентов/доставок 0 — живое
+срабатывание не проверено, камера `living_room` не отдаёт поток). В
+`infra/frigate/config/config.example.yml` зоны `cat_await`/`cat_plant` и per-camera
+`objects.track` `living_room` (есть на сервере) не синхронизированы; main-поток
+`living_room` (`subtype=0`, detect 1280×720) в примере синхронизирован (см.
 `docs/current-state.md`, раздел 7).
 
 ## Новые переменные окружения (в `.env` на сервере)
