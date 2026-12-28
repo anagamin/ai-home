@@ -47,7 +47,7 @@
   (1280×720; с 28.12.2026 detect 2560×1440, per-camera `motion` и `objects.filters`
   cat/dog — бэкап `pre-catdetect-20261227T230914Z`; в тот же день 28.12.2026
   detect возвращён на 1280×720 без per-camera motion/фильтров, добавлена
-  зум-камера окна `living_room_cat` через встроенный `go2rtc` (кроп 810×240+330×180 → 1620×480 @5fps,
+  зум-камера окна `living_room_cat` через встроенный `go2rtc` (кроп 810×240+330+180 → 1620×480 @5fps,
   VAAPI, track cat/dog, зоны `cat_await`/`cat_plant`, только detect), бэкап
   `pre-catzoom-20261228T125039Z`, перезапущен только `frigate`; сценарии переведены
   на `living_room_cat` через API, обновлён `CLOUD_VISION_CAMERAS` и пересобраны/пересозданы
@@ -140,9 +140,11 @@ vision-модель (только для камер из `CLOUD_VISION_CAMERAS`,
 `depends_on`: `frigate` (started) и `postgres` (healthy). Healthcheck в compose пока нет.
 Задеплоен 27.12.2026 (парсер `data.box` исправлен и передеплоен 27.12.2026, живая
 проверка 50/50 боксов); 27.12.2026 владелец создал в БД 2 сценария (`Впусти кота`
-на `cat_await`, `Охрана растения` на `cat_plant`; инцидентов/доставок 0 — живое
+на `cat_await`, `Охрана растения` на `cat_plant`; инцидентов 3 (1 expired dog 27.12,
+2 rejected cat 28.12 10:03/10:08 UTC до перевода), доставок 0 — живое
 срабатывание не проверено; на 27.12.2026 камера `living_room` не отдавала поток, с
-28.12.2026 поток работает (detect 2560×1440), проверка на коте предстоит). В
+28.12.2026 потоки работают (detect `living_room` 1280×720, `living_room_cat` 1620×480,
+`outdoor` 640×720), проверка на коте предстоит). В
 `infra/frigate/config/config.example.yml` зоны `cat_await`/`cat_plant` и per-camera
 `objects.track` `living_room` (есть на сервере) на `living_room` не синхронизированы;
 main-поток `living_room` (`subtype=0`, detect 1280×720), встроенный `go2rtc` и камера

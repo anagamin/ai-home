@@ -158,7 +158,7 @@ uvicorn ai_house.main:app --port 8080
 ## Тесты и линтер
 
 ```bash
-python -m pytest          # 1114 passed + 19 skipped (14 postgres-интеграционных + 5 POSIX/Windows-тестов агента), без сети/реального Frigate/реальной LLM (fake-провайдеры, httpx.MockTransport)
+python -m pytest          # 1115 passed + 19 skipped (14 postgres-интеграционных + 5 POSIX/Windows-тестов агента), без сети/реального Frigate/реальной LLM (fake-провайдеры, httpx.MockTransport)
 ruff check .              # линтер
 ruff format --check .     # форматирование
 ```
@@ -182,7 +182,7 @@ ruff format --check .     # форматирование
 
 ## Поддерживаемые вопросы
 
-- **С LLM** (`LLM_API_KEY` задан): любые вопросы. Вопросы о доме — модель вызывает `count_people` («сколько человек в зале/на улице») и, при разрешённом allowlist, `describe_camera` («что сейчас в зале / на улице»). На сервере allowlist разрешает обе камеры — `describe_camera` проверен вживую для `living_room` и `outdoor`. Общие вопросы — как обычный ассистент, с учётом истории диалога.
+- **С LLM** (`LLM_API_KEY` задан): любые вопросы. Вопросы о доме — модель вызывает `count_people` («сколько человек в зале/на улице») и, при разрешённом allowlist, `describe_camera` («что сейчас в зале / на улице»). На сервере allowlist разрешает 3 камеры (`CLOUD_VISION_CAMERAS=living_room,living_room_cat,outdoor`, включая detect-only кроп окна `living_room_cat`); `describe_camera` проверен вживую для `living_room` и `outdoor`. Общие вопросы — как обычный ассистент, с учётом истории диалога.
 - **Без LLM / при её сбое**: «Сколько человек в зале / на улице / везде?» — детерминированный подсчёт (зал/гостиная → `living_room`; улица/двор/снаружи → `outdoor`); прочее — честная подсказка об ограничении (`status="error"`).
 - Ответы: «Сейчас в зале: 1 человек. На улице: 0 человек.»; при частичном сбое — «Данные по улице сейчас недоступны» со статусом `partial`; при полном — `error`. Недоступная камера — это `unknown`, не `0`.
 
