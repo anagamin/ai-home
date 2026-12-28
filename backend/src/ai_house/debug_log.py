@@ -62,7 +62,6 @@ ALLOWED_DETAIL_KEYS: frozenset[str] = frozenset(
         "closed_episodes",
         "confidence",
         "count",
-        "crop_size",
         "decision",
         "delivery_size",
         "duration_seconds",

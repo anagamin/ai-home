@@ -525,6 +525,15 @@ def test_validate_snapshot_checks_size_and_pixels(monkeypatch: pytest.MonkeyPatc
         validate_snapshot(make_image(20, 20))
 
 
+def test_validate_snapshot_rejects_truncated_jpeg_body() -> None:
+    # Заголовок JPEG читается (размер 200x100), но тело обрезано — load() падает.
+    truncated = DEFAULT_SNAPSHOT[: len(DEFAULT_SNAPSHOT) // 2]
+    with Image.open(io.BytesIO(truncated)) as image:
+        assert image.size == (200, 100)
+    with pytest.raises(CropError, match="не удалось обработать изображение"):
+        validate_snapshot(truncated)
+
+
 def test_render_message_truncates_to_telegram_caption_limit() -> None:
     from zoneinfo import ZoneInfo
 
@@ -998,6 +1007,31 @@ def test_worker_vision_complete_snapshot_check_blocks_llm() -> None:
     assert inc.vision_attempted_at is None
     assert ai.image_calls == []
     assert env.telegram.sent_photos == []
+
+
+def test_worker_vision_truncated_jpeg_rejected_before_llm_and_budget() -> None:
+    # Валидный заголовок JPEG (200x100), но битое тело: отклоняется до LLM
+    # и не расходует почасовой бюджет vision-проверок.
+    broken = DEFAULT_SNAPSHOT[: len(DEFAULT_SNAPSHOT) // 2]
+    ai = ScriptedAI(['{"match": true, "confidence": 0.99, "reason": "ок"}'])
+    env = Env(
+        settings=scenario_settings(vision_scenarios_max_vision_calls_per_hour=1),
+        events=[scenario_event("evt-1"), scenario_event("evt-2")],
+        snapshots={"evt-1": broken, "evt-2": DEFAULT_SNAPSHOT},
+        ai=ai,
+    )
+    scenario = env.scenario(dwell_seconds=1.0, vision_prompt="Проверь")
+    env.run_cycle()
+    env.clock.advance(1)
+    env.run_cycle()
+    broken_inc = env.incident(scenario.id, "evt-1")
+    assert broken_inc.status == "unknown"
+    assert broken_inc.vision_attempted_at is None
+    valid_inc = env.incident(scenario.id, "evt-2")
+    assert valid_inc.status == "confirmed"
+    assert valid_inc.vision_attempted_at is not None
+    assert len(ai.image_calls) == 1
+    assert ai.image_calls[0][0] == DEFAULT_SNAPSHOT
 
 
 def test_worker_vision_delivery_crop_error_falls_back_to_full_snapshot(

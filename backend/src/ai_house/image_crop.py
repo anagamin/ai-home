@@ -97,8 +97,10 @@ def validate_snapshot(image_bytes: bytes) -> None:
             width, height = image.size
             if width <= 0 or height <= 0:
                 raise CropError("некорректный размер изображения")
+            # Проверка до load(): не декодируем заведомо огромный кадр.
             if width * height > MAX_IMAGE_PIXELS:
                 raise CropError("изображение слишком большое")
+            image.load()
     except CropError:
         raise
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
