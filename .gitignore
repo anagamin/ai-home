@@ -27,6 +27,9 @@ media/
 models/
 logs/
 backups/
+# В infra/models/ хранится только манифест моделей (веса по-прежнему игнорируются)
+!infra/models/
+!infra/models/speech-models.json
 
 # Файлы моделей
 *.gguf

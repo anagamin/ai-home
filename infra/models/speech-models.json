@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "description": "Манифест локальных ONNX-моделей голосового ввода (ADR-0014). Веса в git не входят; скачивание/проверка — scripts/fetch_speech_models.sh.",
+  "target_root": "/srv/ai-house/models",
+  "models": {
+    "wake": {
+      "nafanya": {
+        "description": "Community wake word «Нафаня» для openWakeWord (только локальный прототип; позже своя модель «Привет, дом» вне сервера)",
+        "url": "https://raw.githubusercontent.com/fwartner/home-assistant-wakewords-collection/1ec6c2fa3d6e0e87c29605ebdf2d738620bdbf85/ru/nafanya/nafanya.onnx",
+        "source_repo": "https://github.com/fwartner/home-assistant-wakewords-collection",
+        "revision": "1ec6c2fa3d6e0e87c29605ebdf2d738620bdbf85",
+        "path": "wake/nafanya.onnx",
+        "chmod": "0644",
+        "size_bytes": 205430,
+        "sha256": "30691580618e3a31bd8dc4d9f75c7049619d6ddf028ed018bf44850f280c46fe",
+        "license": "Репозиторий MIT; отдельная лицензия модели в LICENSES.md не указана (unclear) — только локальный прототип"
+      },
+      "openwakeword_melspectrogram": {
+        "description": "Mel-спектрограмма openWakeWord v0.5.1 (ONNX)",
+        "url": "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/melspectrogram.onnx",
+        "source_repo": "https://github.com/dscripka/openWakeWord",
+        "revision": "v0.5.1 (commit 1eec2158c5c54150ac5f4c15065adacb1003b1e7)",
+        "path": "wake/melspectrogram.onnx",
+        "chmod": "0644",
+        "size_bytes": 1087958,
+        "sha256": "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f",
+        "license": "Apache-2.0"
+      },
+      "openwakeword_embedding": {
+        "description": "Embedding-модель openWakeWord v0.5.1 (ONNX)",
+        "url": "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/embedding_model.onnx",
+        "source_repo": "https://github.com/dscripka/openWakeWord",
+        "revision": "v0.5.1 (commit 1eec2158c5c54150ac5f4c15065adacb1003b1e7)",
+        "path": "wake/embedding_model.onnx",
+        "chmod": "0644",
+        "size_bytes": 1326578,
+        "sha256": "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f",
+        "license": "Apache-2.0"
+      },
+      "silero_vad": {
+        "description": "Silero VAD ONNX (istupakov/silero-vad-onnx, вариант 16 кГц/8 кГц с состоянием)",
+        "url": "https://huggingface.co/istupakov/silero-vad-onnx/resolve/4eb445749f1adca3812a6a971e870c7d344d733d/silero_vad.onnx",
+        "source_repo": "https://huggingface.co/istupakov/silero-vad-onnx",
+        "revision": "4eb445749f1adca3812a6a971e870c7d344d733d",
+        "path": "wake/silero_vad.onnx",
+        "chmod": "0644",
+        "size_bytes": 2204103,
+        "sha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+        "license": "MIT"
+      }
+    },
+    "stt": {
+      "gigaam_v4_e2e_ctc_int8": {
+        "description": "GigaAM v4 E2E CTC INT8 ONNX (основная модель STT, onnx-asr gigaam-v4-e2e-ctc, quantization=int8)",
+        "repo_id": "istupakov/gigaam-v4-onnx",
+        "revision": "8dc5855a691fb7f77081a46bf74c33980647c137",
+        "base_url": "https://huggingface.co/istupakov/gigaam-v4-onnx/resolve/8dc5855a691fb7f77081a46bf74c33980647c137/",
+        "target_dir": "stt/gigaam-v4-e2e-ctc-int8",
+        "license": "MIT",
+        "files": [
+          {
+            "name": "v4_ctc.int8.onnx",
+            "url": "https://huggingface.co/istupakov/gigaam-v4-onnx/resolve/8dc5855a691fb7f77081a46bf74c33980647c137/v4_ctc.int8.onnx",
+            "size_bytes": 250327515,
+            "sha256": "5e186aac1fdd2e3a0e6e94a7f80d3ba827b1c28f3a4a68d7aad96f0cf6a1fef9"
+          },
+          {
+            "name": "v4_ctc_e2e_vocab.txt",
+            "url": "https://huggingface.co/istupakov/gigaam-v4-onnx/resolve/8dc5855a691fb7f77081a46bf74c33980647c137/v4_ctc_e2e_vocab.txt",
+            "size_bytes": 843,
+            "sha256": "c6a37fab667d53c37e66835c90083808daa116c3993c5e93ce518b5a3896de6e"
+          },
+          {
+            "name": "config.json",
+            "url": "https://huggingface.co/istupakov/gigaam-v4-onnx/resolve/8dc5855a691fb7f77081a46bf74c33980647c137/config.json",
+            "size_bytes": 259,
+            "sha256": "90a6eaf3b2c8de5b64cd42cebd7b7816a0cec6d75cc175b6647b84b1a0649b7d"
+          }
+        ]
+      },
+      "gigaam_v3_e2e_ctc_int8_fallback": {
+        "description": "GigaAM v3 E2E CTC INT8 ONNX (fallback; скачивается опционально SPEECH_MODELS_INCLUDE_V3=1)",
+        "repo_id": "istupakov/gigaam-v3-onnx",
+        "revision": "7f6d12bba540bd0b3bb1c198ad18d7e5b0f043c2",
+        "base_url": "https://huggingface.co/istupakov/gigaam-v3-onnx/resolve/7f6d12bba540bd0b3bb1c198ad18d7e5b0f043c2/",
+        "target_dir": "stt/gigaam-v3-e2e-ctc-int8",
+        "optional": true,
+        "license": "MIT",
+        "files": [
+          {
+            "name": "v3_e2e_ctc.int8.onnx",
+            "url": "https://huggingface.co/istupakov/gigaam-v3-onnx/resolve/7f6d12bba540bd0b3bb1c198ad18d7e5b0f043c2/v3_e2e_ctc.int8.onnx",
+            "size_bytes": 224893347,
+            "sha256": "2e3fcb7a7b66030336fd10c2fcfb033bd1dc7e1bf238fe5cfd83b1d0cfc9d28e"
+          },
+          {
+            "name": "v3_e2e_ctc_vocab.txt",
+            "url": "https://huggingface.co/istupakov/gigaam-v3-onnx/resolve/7f6d12bba540bd0b3bb1c198ad18d7e5b0f043c2/v3_e2e_ctc_vocab.txt",
+            "size_bytes": 2007,
+            "sha256": "142de7570b3de5b3035ce111a89c228e80e6085273731d944093ddf24fa539cd"
+          },
+          {
+            "name": "config.json",
+            "url": "https://huggingface.co/istupakov/gigaam-v3-onnx/resolve/7f6d12bba540bd0b3bb1c198ad18d7e5b0f043c2/config.json",
+            "size_bytes": 169,
+            "sha256": "a1f7fafb2f1c5ebc540390e9236370bbb2cdf38eb3b680c6981f10fd35bd2899"
+          }
+        ]
+      }
+    }
+  }
+}

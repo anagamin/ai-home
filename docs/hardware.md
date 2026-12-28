@@ -35,6 +35,7 @@
 | AI House Core + Web API + воркеры (webchat/telegram-bot/frigate-notifier) | ~0,7 |
 | Frigate (сейчас `mem_limit: 3g`) | ~2–3 |
 | faster-whisper (STT) | ~0,8–1,5 |
+| Локальный голосовой ввод `speech-worker` (openWakeWord + Silero VAD + GigaAM v4 INT8 ONNX; ADR-0014, не задеплоен) | ~0,5–1,0 (оценка; `mem_limit: 1024m`, замер не проводился) |
 | TTS (Silero TTS v5 `v5_6_ru`) + wake word | ~0,5–0,75 (фактический пик `voice-notifier` ~743 МиБ) |
 | Локальная LLM (llama.cpp) | ~2,5–4 |
 | Мониторинг | ~0,5 |
@@ -48,6 +49,8 @@
 **Замер 28.12.2026 (после деплоя блока `LLM_SYSTEM_PROMPT_EXTRA`/общей истории `main`/озвучки чата/ленты уведомлений; `docker stats`):** `voice-notifier` 601,3 MiB / 1,5 GiB (39% после загрузки Silero), `webchat` 43,5/256 MiB, `telegram-bot` 33,8/256 MiB, `frigate-notifier` 34,3/192 MiB, `vision-scenarios` 36,3/192 MiB, `frigate` 2,096 GiB/3 GiB, `postgres` 83,7/512 MiB; 8 сервисов up, restarts=0, логи без traceback/ERROR.
 
 **Голосовой контур (Silero TTS v5, замеры 27–28.12.2026 на фактическом CPU i3-7100U):** модель `v5_6_ru.pt` — **141 МиБ**, SHA-256 `04cc9b1d08ce38bcaa9d02c488d80d3e6806d17f7eaa7c95982f36a3cbf50b2e`; голос `baya`, 48 кГц, 1 поток CPU; синтез реплики ~**0,2–0,6 с**; пик RSS процесса `voice-notifier` (torch CPU + модель) ~**743 МиБ**; в compose `mem_limit: 1536m`, `cpus: 1.0`. Модель в образ не входит, монтируется `/srv/ai-house/models:/models:ro`. Лицензия Silero TTS — **CC BY-NC 4.0** (домашнее некоммерческое использование).
+
+**Локальный голосовой ввод (ADR-0014; код подготовлен в репозитории, на сервер НЕ задеплоен, замеры не проводились):** `speech-worker` — `python:3.13.13-slim-trixie` без torch, `onnxruntime==1.32.0`, `onnx-asr==0.13.0`, `numpy==2.5.5`, `soxr==1.2.0`; модели вне образа (`/srv/ai-house/models`): «Нафаня» ~205 КБ, mel/embedding openWakeWord ~2,4 МБ, Silero VAD ~2,2 МБ, GigaAM v4 E2E CTC INT8 ONNX ~250 МБ (fallback v3 ~225 МБ) — всего ~255 МБ на диске; в compose `mem_limit: 1024m`, `cpus: 1.0`, `tmpfs 64m`. Фактический RSS/CPU и latency (wake/VAD/STT) нужно замерить `speech_benchmark` на сервере после деплоя; GigaAM v4 INT8 ~250 МБ загружается в память процесса и работает на CPU (1 поток по умолчанию). Home Assistant Container подготовлен с `mem_limit: 1024m`, `cpus: 1.0`, `network_mode: host` (тоже не задеплоен и не измерен). На 8 ГБ RAM одновременная работа Frigate (~1,35 GiB) + `voice-notifier` (~0,6 GiB после загрузки Silero) + `speech-worker` (до 1 GiB) + HA (до 1 GiB) требует контроля `docker stats`; при нехватке — включать speech-worker по необходимости (`SPEECH_ENABLED=false` по умолчанию).
 
 Вывод: целевой стек (~10–13,2 ГБ) в фактические 8 ГБ (7,7 GiB, доступно ~5,3 GiB) **не помещается** — одновременная работа Frigate + Whisper + локальной LLM маловероятна без ограничений/выноса (этап 14); локальная LLM (~2,5–4 ГБ) — под вопросом до нагрузочных тестов. При нехватке — приоритеты обработки (аппаратная безопасность → управление домом → критические события → интерактивные запросы → автоматизации → фоновая аналитика → отчёты) и план масштабирования (раздел 18 `docs/architecture.md`).
 

@@ -1,0 +1,29 @@
+# Образ speech-worker: backend + ONNX-модели голосового ввода (без torch).
+# Модели в образ НЕ входят — монтируются /models:ro (см. infra/models/speech-models.json).
+# Пакет openwakeword не ставится: на Linux он требует tflite-runtime без wheel под
+# Python 3.13; используется собственная ONNX-обвязка openWakeWord на onnxruntime.
+FROM python:3.13.13-slim-trixie
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HF_HUB_OFFLINE=1
+
+WORKDIR /app
+
+COPY pyproject.toml README.md ./
+COPY src ./src
+
+RUN pip install --no-cache-dir . \
+    && pip install --no-cache-dir \
+        onnxruntime==1.32.0 \
+        onnx-asr==0.13.0 \
+        numpy==2.5.5 \
+        soxr==1.2.0
+
+RUN groupadd --gid 10001 webchat \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin webchat
+
+USER webchat
+
+CMD ["python", "-m", "ai_house.speech_worker"]

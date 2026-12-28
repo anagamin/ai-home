@@ -262,8 +262,25 @@ def test_plan_applies_package_migrations_in_order() -> None:
         "0010_voice_messages",
         "0011_conversation_messages",
         "0012_notification_events",
+        "0013_voice_command_runs",
     ]
     assert all(migration.checksum == migration_checksum(migration.sql) for migration in plan)
+
+
+def test_load_migrations_includes_voice_command_runs() -> None:
+    migrations = load_migrations()
+    assert "0013_voice_command_runs" in migrations
+    sql = migrations["0013_voice_command_runs"]
+    assert "CREATE TABLE IF NOT EXISTS voice_command_runs" in sql
+    assert "id uuid PRIMARY KEY" in sql
+    assert "source IN ('synthetic','file','microphone')" in sql
+    assert "status IN ('ok','no_wake','no_speech','empty_transcript','error')" in sql
+    assert "char_length(wake_model) BETWEEN 1 AND 128" in sql
+    assert "char_length(stt_model) BETWEEN 1 AND 128" in sql
+    assert "voice_message_id uuid" in sql
+    assert "char_length(error) <= 500" in sql
+    assert "jsonb_typeof(latency_ms) = 'object'" in sql
+    assert "ON voice_command_runs (created_at)" in sql
 
 
 def test_load_migrations_empty_dir(tmp_path) -> None:

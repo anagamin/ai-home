@@ -19,6 +19,7 @@ import httpx
 
 from ai_house.brain import answer_with_ai
 from ai_house.config import Settings
+from ai_house.conversation_service import handle_text_message
 from ai_house.conversations import MAIN_CONVERSATION_KEY, ConversationStore
 from ai_house.frigate import CameraGateway
 from ai_house.llm import AIProvider
@@ -364,18 +365,22 @@ class TelegramBot:
         if stripped.split(None, 1)[0].lower() in ("/start", "/help"):
             await self._send(chat_id, _HELP_REPLY)  # подсказка без LLM и без истории
             return
-        answer = await answer_with_ai(
+        result = await handle_text_message(
             stripped,
-            MAIN_CONVERSATION_KEY,
-            self._settings,
-            self._frigate,
-            self._ai,
-            self._conversations,
-            self._states,
+            settings=self._settings,
+            frigate=self._frigate,
+            ai=self._ai,
+            conversations=self._conversations,
+            states=self._states,
             notifications=self._notifications,
+            voice_messages=None,
+            speak=False,
+            source="telegram",
+            answer_fn=answer_with_ai,
+            conversation_key=MAIN_CONVERSATION_KEY,
         )
         # Статус ok/partial/error не меняет факт отправки: текст ответа уже честный.
-        await self._send(chat_id, answer.reply)
+        await self._send(chat_id, result.answer.reply)
 
     async def _send(self, chat_id: int, text: str) -> None:
         for part in split_message(text):

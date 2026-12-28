@@ -23,6 +23,7 @@
 | История диалогов | 30 дней (`CONVERSATION_RETENTION_DAYS`, 1..365) | PostgreSQL (`conversation_messages`, миграция 0011; общая для webchat и Telegram; задеплоено 28.12.2026) |
 | Очередь голосовых сообщений чата | 30 дней (`VOICE_MESSAGE_RETENTION_DAYS`, 1..365; только терминальные `sent/failed/cancelled`, `pending` разбирает воркер) | PostgreSQL (`voice_messages`, миграция 0010; задеплоено 28.12.2026) |
 | Лента доставленных уведомлений | 30 дней (`NOTIFICATION_EVENTS_RETENTION_DAYS`, 1..365; очистка `webchat` при старте и раз в час, по `delivered_at`) | PostgreSQL (`notification_events`, миграция 0012; сценарии/голос чата/Frigate; задеплоено 28.12.2026) |
+| Запуски голосовых команд (`voice_command_runs`) | 30 дней (`SPEECH_RETENTION_DAYS`, 1..365; очистка `speech-worker` при старте и раз в час, по `created_at`; аудио не хранится) | PostgreSQL (миграция 0013; ADR-0014; код подготовлен, на сервер не задеплоен) |
 | Тепловые карты | 1 год | PostgreSQL (`heatmap_cells`) |
 | Аудит (`audit_log`, `tool_calls`) | 1 год | PostgreSQL |
 | Метаданные медиа | пока жив соответствующий файл | PostgreSQL (`media_files`) |

@@ -6,6 +6,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ai_house.intents import LIVING_ROOM, LIVING_ROOM_CAT, OUTDOOR
@@ -160,6 +161,53 @@ _DEFAULT_VOICE_CHAT_MAX_AGE_SECONDS = 120.0
 _MIN_VOICE_MESSAGE_RETENTION_DAYS = 1
 _MAX_VOICE_MESSAGE_RETENTION_DAYS = 365
 _DEFAULT_VOICE_MESSAGE_RETENTION_DAYS = 30
+# --- Голосовой ввод (speech-worker, ADR-0014) ---
+_DEFAULT_SPEECH_ENABLED = False
+_MIN_SPEECH_POLL_SECONDS = 0.2
+_MAX_SPEECH_POLL_SECONDS = 60.0
+_DEFAULT_SPEECH_POLL_SECONDS = 1.0
+_MIN_SPEECH_THREADS = 1
+_MAX_SPEECH_THREADS = 16
+_DEFAULT_SPEECH_THREADS = 1
+_SPEECH_BRAIN_MODES = frozenset({"deterministic", "normal"})
+_DEFAULT_SPEECH_BRAIN_MODE = "normal"
+_DEFAULT_SPEECH_WAKE_MODEL_NAME = "nafanya"
+_DEFAULT_SPEECH_WAKE_MODEL_PATH = "/models/wake/nafanya.onnx"
+_DEFAULT_SPEECH_WAKE_MEL_MODEL_PATH = "/models/wake/melspectrogram.onnx"
+_DEFAULT_SPEECH_WAKE_EMBEDDING_MODEL_PATH = "/models/wake/embedding_model.onnx"
+_DEFAULT_SPEECH_VAD_MODEL_PATH = "/models/wake/silero_vad.onnx"
+_DEFAULT_SPEECH_STT_MODEL_NAME = "gigaam-v4-e2e-ctc"
+_DEFAULT_SPEECH_STT_MODEL_PATH = "/models/stt/gigaam-v4-e2e-ctc-int8"
+_DEFAULT_SPEECH_STT_MODEL_REVISION = "8dc5855a691fb7f77081a46bf74c33980647c137"
+_DEFAULT_SPEECH_STT_QUANTIZATION = "int8"
+_DEFAULT_SPEECH_WAKE_THRESHOLD = 0.5
+_DEFAULT_SPEECH_VAD_THRESHOLD = 0.5
+_MIN_SPEECH_VAD_PREROLL_MS = 1
+_MAX_SPEECH_VAD_PREROLL_MS = 2000
+_DEFAULT_SPEECH_VAD_PREROLL_MS = 300
+_MIN_SPEECH_VAD_PAUSE_MS = 100
+_MAX_SPEECH_VAD_PAUSE_MS = 5000
+_DEFAULT_SPEECH_VAD_PAUSE_MS = 700
+_MIN_SPEECH_MIN_SPEECH_MS = 1
+_MAX_SPEECH_MIN_SPEECH_MS = 5000
+_DEFAULT_SPEECH_MIN_SPEECH_MS = 200
+_MIN_SPEECH_MAX_COMMAND_SECONDS = 1.0
+_MAX_SPEECH_MAX_COMMAND_SECONDS = 60.0
+_DEFAULT_SPEECH_MAX_COMMAND_SECONDS = 15.0
+_MIN_SPEECH_MAX_AUDIO_SECONDS = 1.0
+_MAX_SPEECH_MAX_AUDIO_SECONDS = 120.0
+_DEFAULT_SPEECH_MAX_AUDIO_SECONDS = 30.0
+_MIN_SPEECH_MAX_AUDIO_BYTES = 1024
+_MAX_SPEECH_MAX_AUDIO_BYTES = 100 * 1024 * 1024
+_DEFAULT_SPEECH_MAX_AUDIO_BYTES = 16 * 1024 * 1024
+_DEFAULT_SPEECH_INBOX_DIR = "/run/speech-worker/inbox"
+_DEFAULT_SPEECH_HEARTBEAT_PATH = "/run/speech-worker/heartbeat"
+_MIN_SPEECH_RETENTION_DAYS = 1
+_MAX_SPEECH_RETENTION_DAYS = 365
+_DEFAULT_SPEECH_RETENTION_DAYS = 30
+_SPEECH_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_SPEECH_REVISION_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SPEECH_QUANTIZATION_RE = re.compile(r"^[a-z0-9]{1,16}$")
 
 
 class SettingsError(ValueError):
@@ -262,6 +310,31 @@ class Settings:
     voice_message_retention_days: int = _DEFAULT_VOICE_MESSAGE_RETENTION_DAYS
     voice_max_wav_bytes: int = _DEFAULT_VOICE_MAX_WAV_BYTES
     voice_max_wav_duration_seconds: float = _DEFAULT_VOICE_MAX_WAV_DURATION_SECONDS
+    # Голосовой ввод (speech-worker, ADR-0014): по умолчанию выключен.
+    speech_enabled: bool = _DEFAULT_SPEECH_ENABLED
+    speech_poll_seconds: float = _DEFAULT_SPEECH_POLL_SECONDS
+    speech_threads: int = _DEFAULT_SPEECH_THREADS
+    speech_brain_mode: Literal["deterministic", "normal"] = _DEFAULT_SPEECH_BRAIN_MODE
+    speech_wake_model_name: str = _DEFAULT_SPEECH_WAKE_MODEL_NAME
+    speech_wake_model_path: str = _DEFAULT_SPEECH_WAKE_MODEL_PATH
+    speech_wake_mel_model_path: str = _DEFAULT_SPEECH_WAKE_MEL_MODEL_PATH
+    speech_wake_embedding_model_path: str = _DEFAULT_SPEECH_WAKE_EMBEDDING_MODEL_PATH
+    speech_vad_model_path: str = _DEFAULT_SPEECH_VAD_MODEL_PATH
+    speech_stt_model_name: str = _DEFAULT_SPEECH_STT_MODEL_NAME
+    speech_stt_model_path: str = _DEFAULT_SPEECH_STT_MODEL_PATH
+    speech_stt_model_revision: str = _DEFAULT_SPEECH_STT_MODEL_REVISION
+    speech_stt_quantization: str = _DEFAULT_SPEECH_STT_QUANTIZATION
+    speech_wake_threshold: float = _DEFAULT_SPEECH_WAKE_THRESHOLD
+    speech_vad_threshold: float = _DEFAULT_SPEECH_VAD_THRESHOLD
+    speech_vad_preroll_ms: int = _DEFAULT_SPEECH_VAD_PREROLL_MS
+    speech_vad_pause_ms: int = _DEFAULT_SPEECH_VAD_PAUSE_MS
+    speech_min_speech_ms: int = _DEFAULT_SPEECH_MIN_SPEECH_MS
+    speech_max_command_seconds: float = _DEFAULT_SPEECH_MAX_COMMAND_SECONDS
+    speech_max_audio_seconds: float = _DEFAULT_SPEECH_MAX_AUDIO_SECONDS
+    speech_max_audio_bytes: int = _DEFAULT_SPEECH_MAX_AUDIO_BYTES
+    speech_inbox_dir: str = _DEFAULT_SPEECH_INBOX_DIR
+    speech_heartbeat_path: str = _DEFAULT_SPEECH_HEARTBEAT_PATH
+    speech_retention_days: int = _DEFAULT_SPEECH_RETENTION_DAYS
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -659,6 +732,149 @@ class Settings:
             _MIN_VOICE_MAX_WAV_DURATION_SECONDS,
             _MAX_VOICE_MAX_WAV_DURATION_SECONDS,
         )
+
+        speech_enabled = _parse_bool(source.get("SPEECH_ENABLED", ""), "SPEECH_ENABLED")
+        speech_poll = _parse_float_range(
+            source.get("SPEECH_POLL_SECONDS", ""),
+            _DEFAULT_SPEECH_POLL_SECONDS,
+            "SPEECH_POLL_SECONDS",
+            _MIN_SPEECH_POLL_SECONDS,
+            _MAX_SPEECH_POLL_SECONDS,
+        )
+        speech_threads = _parse_int_range(
+            source.get("SPEECH_THREADS", ""),
+            _DEFAULT_SPEECH_THREADS,
+            "SPEECH_THREADS",
+            _MIN_SPEECH_THREADS,
+            _MAX_SPEECH_THREADS,
+        )
+        speech_brain_mode_raw = (
+            source.get("SPEECH_BRAIN_MODE", "").strip() or _DEFAULT_SPEECH_BRAIN_MODE
+        )
+        if speech_brain_mode_raw not in _SPEECH_BRAIN_MODES:
+            raise SettingsError("SPEECH_BRAIN_MODE должен быть deterministic или normal")
+        speech_brain_mode: Literal["deterministic", "normal"] = (
+            "deterministic" if speech_brain_mode_raw == "deterministic" else "normal"
+        )
+        speech_wake_model_name = (
+            source.get("SPEECH_WAKE_MODEL_NAME", "").strip() or _DEFAULT_SPEECH_WAKE_MODEL_NAME
+        )
+        if _SPEECH_MODEL_NAME_RE.fullmatch(speech_wake_model_name) is None:
+            raise SettingsError("SPEECH_WAKE_MODEL_NAME: недопустимое имя модели")
+        speech_wake_model_path = _parse_abs_path(
+            source.get("SPEECH_WAKE_MODEL_PATH", ""),
+            _DEFAULT_SPEECH_WAKE_MODEL_PATH,
+            "SPEECH_WAKE_MODEL_PATH",
+        )
+        speech_wake_mel_model_path = _parse_abs_path(
+            source.get("SPEECH_WAKE_MEL_MODEL_PATH", ""),
+            _DEFAULT_SPEECH_WAKE_MEL_MODEL_PATH,
+            "SPEECH_WAKE_MEL_MODEL_PATH",
+        )
+        speech_wake_embedding_model_path = _parse_abs_path(
+            source.get("SPEECH_WAKE_EMBEDDING_MODEL_PATH", ""),
+            _DEFAULT_SPEECH_WAKE_EMBEDDING_MODEL_PATH,
+            "SPEECH_WAKE_EMBEDDING_MODEL_PATH",
+        )
+        speech_vad_model_path = _parse_abs_path(
+            source.get("SPEECH_VAD_MODEL_PATH", ""),
+            _DEFAULT_SPEECH_VAD_MODEL_PATH,
+            "SPEECH_VAD_MODEL_PATH",
+        )
+        speech_stt_model_name = (
+            source.get("SPEECH_STT_MODEL_NAME", "").strip() or _DEFAULT_SPEECH_STT_MODEL_NAME
+        )
+        if _SPEECH_MODEL_NAME_RE.fullmatch(speech_stt_model_name) is None:
+            raise SettingsError("SPEECH_STT_MODEL_NAME: недопустимое имя модели")
+        speech_stt_model_path = _parse_abs_path(
+            source.get("SPEECH_STT_MODEL_PATH", ""),
+            _DEFAULT_SPEECH_STT_MODEL_PATH,
+            "SPEECH_STT_MODEL_PATH",
+        )
+        speech_stt_model_revision = (
+            source.get("SPEECH_STT_MODEL_REVISION", "").strip()
+            or _DEFAULT_SPEECH_STT_MODEL_REVISION
+        )
+        if _SPEECH_REVISION_RE.fullmatch(speech_stt_model_revision) is None:
+            raise SettingsError("SPEECH_STT_MODEL_REVISION: недопустимая ревизия модели")
+        speech_stt_quantization = (
+            source.get("SPEECH_STT_QUANTIZATION", "").strip() or _DEFAULT_SPEECH_STT_QUANTIZATION
+        )
+        if _SPEECH_QUANTIZATION_RE.fullmatch(speech_stt_quantization) is None:
+            raise SettingsError("SPEECH_STT_QUANTIZATION: недопустимая квантизация")
+        speech_wake_threshold = _parse_float_range(
+            source.get("SPEECH_WAKE_THRESHOLD", ""),
+            _DEFAULT_SPEECH_WAKE_THRESHOLD,
+            "SPEECH_WAKE_THRESHOLD",
+            0.0,
+            1.0,
+        )
+        speech_vad_threshold = _parse_float_range(
+            source.get("SPEECH_VAD_THRESHOLD", ""),
+            _DEFAULT_SPEECH_VAD_THRESHOLD,
+            "SPEECH_VAD_THRESHOLD",
+            0.0,
+            1.0,
+        )
+        speech_vad_preroll_ms = _parse_int_range(
+            source.get("SPEECH_VAD_PREROLL_MS", ""),
+            _DEFAULT_SPEECH_VAD_PREROLL_MS,
+            "SPEECH_VAD_PREROLL_MS",
+            _MIN_SPEECH_VAD_PREROLL_MS,
+            _MAX_SPEECH_VAD_PREROLL_MS,
+        )
+        speech_vad_pause_ms = _parse_int_range(
+            source.get("SPEECH_VAD_PAUSE_MS", ""),
+            _DEFAULT_SPEECH_VAD_PAUSE_MS,
+            "SPEECH_VAD_PAUSE_MS",
+            _MIN_SPEECH_VAD_PAUSE_MS,
+            _MAX_SPEECH_VAD_PAUSE_MS,
+        )
+        speech_min_speech_ms = _parse_int_range(
+            source.get("SPEECH_MIN_SPEECH_MS", ""),
+            _DEFAULT_SPEECH_MIN_SPEECH_MS,
+            "SPEECH_MIN_SPEECH_MS",
+            _MIN_SPEECH_MIN_SPEECH_MS,
+            _MAX_SPEECH_MIN_SPEECH_MS,
+        )
+        speech_max_command_seconds = _parse_float_range(
+            source.get("SPEECH_MAX_COMMAND_SECONDS", ""),
+            _DEFAULT_SPEECH_MAX_COMMAND_SECONDS,
+            "SPEECH_MAX_COMMAND_SECONDS",
+            _MIN_SPEECH_MAX_COMMAND_SECONDS,
+            _MAX_SPEECH_MAX_COMMAND_SECONDS,
+        )
+        speech_max_audio_seconds = _parse_float_range(
+            source.get("SPEECH_MAX_AUDIO_SECONDS", ""),
+            _DEFAULT_SPEECH_MAX_AUDIO_SECONDS,
+            "SPEECH_MAX_AUDIO_SECONDS",
+            _MIN_SPEECH_MAX_AUDIO_SECONDS,
+            _MAX_SPEECH_MAX_AUDIO_SECONDS,
+        )
+        speech_max_audio_bytes = _parse_int_range(
+            source.get("SPEECH_MAX_AUDIO_BYTES", ""),
+            _DEFAULT_SPEECH_MAX_AUDIO_BYTES,
+            "SPEECH_MAX_AUDIO_BYTES",
+            _MIN_SPEECH_MAX_AUDIO_BYTES,
+            _MAX_SPEECH_MAX_AUDIO_BYTES,
+        )
+        speech_inbox_dir = _parse_abs_path(
+            source.get("SPEECH_INBOX_DIR", ""),
+            _DEFAULT_SPEECH_INBOX_DIR,
+            "SPEECH_INBOX_DIR",
+        )
+        speech_heartbeat_path = _parse_abs_path(
+            source.get("SPEECH_HEARTBEAT_PATH", ""),
+            _DEFAULT_SPEECH_HEARTBEAT_PATH,
+            "SPEECH_HEARTBEAT_PATH",
+        )
+        speech_retention_days = _parse_int_range(
+            source.get("SPEECH_RETENTION_DAYS", ""),
+            _DEFAULT_SPEECH_RETENTION_DAYS,
+            "SPEECH_RETENTION_DAYS",
+            _MIN_SPEECH_RETENTION_DAYS,
+            _MAX_SPEECH_RETENTION_DAYS,
+        )
         if voice_notify_enabled:
             if not voice_agent_token:
                 raise SettingsError("VOICE_AGENT_TOKEN обязателен при VOICE_NOTIFY_ENABLED=true")
@@ -736,7 +952,39 @@ class Settings:
             voice_message_retention_days=voice_message_retention_days,
             voice_max_wav_bytes=voice_max_wav_bytes,
             voice_max_wav_duration_seconds=voice_max_wav_duration,
+            speech_enabled=speech_enabled,
+            speech_poll_seconds=speech_poll,
+            speech_threads=speech_threads,
+            speech_brain_mode=speech_brain_mode,
+            speech_wake_model_name=speech_wake_model_name,
+            speech_wake_model_path=speech_wake_model_path,
+            speech_wake_mel_model_path=speech_wake_mel_model_path,
+            speech_wake_embedding_model_path=speech_wake_embedding_model_path,
+            speech_vad_model_path=speech_vad_model_path,
+            speech_stt_model_name=speech_stt_model_name,
+            speech_stt_model_path=speech_stt_model_path,
+            speech_stt_model_revision=speech_stt_model_revision,
+            speech_stt_quantization=speech_stt_quantization,
+            speech_wake_threshold=speech_wake_threshold,
+            speech_vad_threshold=speech_vad_threshold,
+            speech_vad_preroll_ms=speech_vad_preroll_ms,
+            speech_vad_pause_ms=speech_vad_pause_ms,
+            speech_min_speech_ms=speech_min_speech_ms,
+            speech_max_command_seconds=speech_max_command_seconds,
+            speech_max_audio_seconds=speech_max_audio_seconds,
+            speech_max_audio_bytes=speech_max_audio_bytes,
+            speech_inbox_dir=speech_inbox_dir,
+            speech_heartbeat_path=speech_heartbeat_path,
+            speech_retention_days=speech_retention_days,
         )
+
+
+def _parse_abs_path(raw: str, default: str, name: str) -> str:
+    """Абсолютный POSIX-путь без пробелов/управляющих символов (дефолт при пустом)."""
+    value = raw.strip() or default
+    if not value.startswith("/") or any(ch.isspace() or not ch.isprintable() for ch in value):
+        raise SettingsError(f"{name} должен быть абсолютным путём без пробелов")
+    return value
 
 
 def _parse_bool(raw: str, name: str) -> bool:

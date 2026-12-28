@@ -1,0 +1,27 @@
+# Пример configuration.yaml для Home Assistant Container (ADR-0014).
+#
+# Фактический конфиг живёт на сервере: /srv/ai-house/app/homeassistant/
+# (том /srv/ai-house/app/homeassistant:/config). Секреты (secrets.yaml,
+# .storage, токены) в репозиторий не входят и здесь не размещаются.
+# На этом этапе интеграции/устройства/MQTT не подключаются: только базовый
+# HA Container с UI, доступный из LAN/VPN (network_mode: host, без privileged).
+
+homeassistant:
+  name: AI House
+  time_zone: Europe/Moscow
+  unit_system: metric
+  country: RU
+  language: ru
+
+http:
+  # Порт 8123 слушается на хосте (network_mode: host), наружу не публикуется.
+  # Доступ — только из доверенной сети/через WireGuard VPN.
+  ip_ban_enabled: true
+  login_attempts_threshold: 5
+
+frontend:
+
+logger:
+  default: info
+  logs:
+    homeassistant.core: warning

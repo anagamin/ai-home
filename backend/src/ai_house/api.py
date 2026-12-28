@@ -29,8 +29,8 @@ from pydantic import (
 
 from ai_house.brain import answer_with_ai
 from ai_house.config import Settings
+from ai_house.conversation_service import handle_text_message
 from ai_house.conversations import (
-    MAIN_CONVERSATION_KEY,
     ConversationStore,
     PostgresConversationStore,
 )
@@ -87,7 +87,6 @@ from ai_house.voice_messages import (
     PostgresVoiceMessageStore,
     VoiceMessageStore,
 )
-from ai_house.voice_tts import normalize_voice_text
 
 logger = logging.getLogger(__name__)
 
@@ -865,62 +864,32 @@ def create_app(
     @app.post("/api/chat")
     async def chat(body: ChatRequest, _: None = Depends(require_auth)) -> ChatResponse:
         # conversation_id оставлен для совместимости и игнорируется: история общая.
-        answer = await answer_with_ai(
+        result = await handle_text_message(
             body.text,
-            MAIN_CONVERSATION_KEY,
-            app_settings,
-            camera_gateway,
-            ai_provider,
-            conversation_store,
-            state_store,
+            settings=app_settings,
+            frigate=camera_gateway,
+            ai=ai_provider,
+            conversations=conversation_store,
+            states=state_store,
             notifications=notification_event_store,
+            voice_messages=voice_message_store,
+            speak=body.speak,
+            source="webchat",
+            debug_log=debug_logger,
+            answer_fn=answer_with_ai,
         )
-        if not body.speak:
+        answer = result.answer
+        if not body.speak or result.voice is None:
             return ChatResponse(reply=answer.reply, status=answer.status)
-        # Озвучиваются только ответы ассистента со статусом ok/partial.
-        if answer.status == "error" or not answer.reply.strip():
-            return ChatResponse(
-                reply=answer.reply,
-                status=answer.status,
-                voice=VoiceResponse(status="not_applicable"),
-            )
-        if not app_settings.voice_notify_enabled:
-            return ChatResponse(
-                reply=answer.reply,
-                status=answer.status,
-                voice=VoiceResponse(status="disabled"),
-            )
-        text, truncated = normalize_voice_text(
-            answer.reply, app_settings.voice_chat_max_text_length
-        )
-        if not text:
-            return ChatResponse(
-                reply=answer.reply,
-                status=answer.status,
-                voice=VoiceResponse(status="not_applicable"),
-            )
-        try:
-            message = await voice_message_store.enqueue("webchat", text, datetime.now(tz=UTC))
-        except DatabaseError as exc:
-            logger.warning("Не удалось поставить озвучку ответа в очередь (%s)", type(exc).__name__)
-            await debug_logger.warning(
-                "chat_voice_enqueue_failed",
-                details={
-                    "voice_status": "enqueue_failed",
-                    "error_type": type(exc).__name__,
-                    "truncated": truncated,
-                },
-                dedup_key=f"chat_voice_enqueue:{type(exc).__name__}",
-            )
-            return ChatResponse(
-                reply=answer.reply,
-                status=answer.status,
-                voice=VoiceResponse(status="enqueue_failed", message_id=None, truncated=truncated),
-            )
+        voice = result.voice
         return ChatResponse(
             reply=answer.reply,
             status=answer.status,
-            voice=VoiceResponse(status="queued", message_id=message.id, truncated=truncated),
+            voice=VoiceResponse(
+                status=voice.status,
+                message_id=voice.message_id,
+                truncated=voice.truncated,
+            ),
         )
 
     @app.get("/api/states")

@@ -34,6 +34,7 @@ ai_house = ["static/*.html", "migrations/*.sql"]
 testpaths = ["tests"]
 markers = [
     "postgres: интеграционные тесты с реальным PostgreSQL (нужен TEST_POSTGRES_DSN)",
+    "models: опциональные тесты с реальными ONNX-моделями (нужен TEST_SPEECH_MODELS_DIR)",
 ]
 
 [tool.ruff]

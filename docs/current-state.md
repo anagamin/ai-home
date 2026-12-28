@@ -1,6 +1,8 @@
 # Текущее состояние проекта (handoff-документ)
 
 > **Дата актуализации: 28 декабря 2026.** Это главный документ для новой сессии OpenCode: краткая сводка фактического состояния системы без чтения истории чата. Читать его **сразу после корневого `AGENTS.md`**, профильные `docs/` — по необходимости. Ничего сверх описанного здесь не считается существующим; спорное помечено как «не проверено/уточнить».
+>
+> **Подготовлено в репозитории 28.12.2026, на сервер НЕ задеплоено (ADR-0014):** локальный голосовой ввод `speech-worker` (openWakeWord ONNX «Нафаня» + Silero VAD + GigaAM v4 E2E CTC INT8 через `onnx-asr`, без torch/ffmpeg; `Dockerfile.speech`; `mem_limit: 1024m`, `cpus: 1.0`), общий `conversation_service` (webchat/Telegram/speech-worker), миграция `0013_voice_command_runs` (retention 30 дней; **на сервере не применена**, схема сервера по-прежнему 0001–0012), `speech_benchmark` (синтетический тест/негативы/синтез фразы Silero TTS), Home Assistant Container `2026.12.3` в `infra/compose.yaml` + пример `infra/homeassistant/configuration.example.yaml` (без секретов), манифест моделей `infra/models/speech-models.json` и `scripts/fetch_speech_models.sh`. Факты о сервере ниже не менялись: сервисов 8, модели не скачаны, реальный прогон/сборка speech-образа/`docker compose config -q` на сервере ещё не проверялись; локально pytest/ruff и синтаксис YAML/JSON проверены.
 
 ## 1. Где что лежит
 

@@ -12,15 +12,27 @@
 
 | Файл | Назначение |
 |---|---|
-| `compose.yaml` | Production-версия compose-проекта `ai-house`: 8 задеплоенных сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier, vision-scenarios и voice-notifier; синхронизирована с серверной версией, задеплоена 28.12.2026) |
+| `compose.yaml` | Production-версия compose-проекта `ai-house`: 8 задеплоенных сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier, vision-scenarios и voice-notifier; синхронизирована с серверной версией, задеплоена 28.12.2026) + подготовленные в репозитории **не задеплоенные** `homeassistant` и `speech-worker` (ADR-0014) |
 | `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input); с 28.12.2026 синхронизирован с сервером: `living_room` — main-поток `subtype=0`, detect 1280×720 (апскейл 2560×1440 и per-camera motion/filters отменены), встроенный `go2rtc` (потоки `living_room_cat_source` и кроп-поток `living_room_cat` через VAAPI) и отдельная камера `living_room_cat` 1620×480 с зонами `cat_await`/`cat_plant` (per-camera `objects.track` `living_room` на сервере в пример не дублируется) |
 | `mosquitto/config/mosquitto.conf` | Точная копия серверного конфига Mosquitto 2.0.23 |
 | `mosquitto/config/acl` | ACL: пользователь `frigate`, `topic readwrite frigate/#` |
 | `voice-agent/ai-house-voice-agent.service` | systemd --user юнит хост-агента (`python3 -m ai_house.voice_agent`, пользователь `house`, Unix-сокет) |
 | `voice-agent/README.md` | Установка хост-агента: общий GID 10002, каталог сокета `2770`, `voice-agent.env`, проверка `curl --unix-socket` |
+| `homeassistant/configuration.example.yaml` | Пример `configuration.yaml` для Home Assistant Container (только базовый UI, без секретов/интеграций/MQTT/устройств; ADR-0014; не задеплоено) |
+| `models/speech-models.json` | Манифест локальных ONNX-моделей голосового ввода (URL, ревизия, размер, SHA-256, целевые пути `/srv/ai-house/models/{wake,stt}`; весов в git нет; ADR-0014) |
+| `../scripts/fetch_speech_models.sh` | Скачивание и SHA-256-проверка моделей из манифеста (fail-fast; `SPEECH_MODELS_TARGET`, `SPEECH_MODELS_INCLUDE_V3=1` для fallback GigaAM v3) |
 
 ## Соотношение с сервером
 
+- **Подготовлено в репозитории (НЕ задеплоено, ADR-0014):** в `compose.yaml` добавлены
+  `homeassistant` (`ghcr.io/home-assistant/home-assistant:2026.12.3`, `network_mode: host`,
+  без privileged, `mem_limit: 1024m`, `cpus: 1.0`, конфиг `/srv/ai-house/app/homeassistant:/config`,
+  healthcheck `:8123/manifest.json`) и `speech-worker` (`Dockerfile.speech`, `python -m
+  ai_house.speech_worker`, `mem_limit: 1024m`, `cpus: 1.0`, `tmpfs /tmp:64m`, тома
+  `/srv/ai-house/models:/models:ro` и `/srv/ai-house/data/speech-worker:/run/speech-worker`,
+  heartbeat-healthcheck). На сервере этих сервисов и миграции `0013_voice_command_runs` ещё нет;
+  порядок деплоя, бэкапы `pre-ha`/`pre-speech`, скачивание моделей и синтетический тест —
+  [../docs/deployment.md](../docs/deployment.md), раздел 0.5.
 - **`compose.yaml`** — production-версия, синхронизированная с сервером: 8 сервисов
   (`mosquitto`, `frigate`, `postgres`, `webchat`, `telegram-bot`, `frigate-notifier`,
   `vision-scenarios` — сценарии камер, ADR-0010, и `voice-notifier` — голосовые
