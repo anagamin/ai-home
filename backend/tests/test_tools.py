@@ -212,6 +212,13 @@ def test_describe_camera_enum_only_allowed_cameras() -> None:
     assert enum == ["living_room"]
 
 
+def test_describe_camera_spec_includes_cat_zoom_camera() -> None:
+    allowed = frozenset({"living_room", "living_room_cat", "outdoor"})
+    spec = tool_specs(allowed)[1]
+    enum = spec["function"]["parameters"]["properties"]["camera"]["enum"]
+    assert enum == ["living_room", "living_room_cat", "outdoor"]
+
+
 # --- Состояния дома (get_home_states / set_watch_home) ---
 
 

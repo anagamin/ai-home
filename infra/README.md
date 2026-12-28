@@ -13,7 +13,7 @@
 | Файл | Назначение |
 |---|---|
 | `compose.yaml` | Production-версия compose-проекта `ai-house`: 8 задеплоенных сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier, vision-scenarios и voice-notifier; синхронизирована с серверной версией, задеплоена 28.12.2026) |
-| `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input); с 28.12.2026 синхронизирован с сервером: `living_room` — main-поток `subtype=0`, detect 2560×1440, per-camera `motion` и `objects.filters` cat/dog (зоны/переопределение `objects.track` на сервере в пример не дублируются) |
+| `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input); с 28.12.2026 синхронизирован с сервером: `living_room` — main-поток `subtype=0`, detect 1280×720 (апскейл 2560×1440 и per-camera motion/filters отменены), встроенный `go2rtc` (потоки `living_room_cat_source` и кроп-поток `living_room_cat` через VAAPI) и отдельная камера `living_room_cat` 1620×480 с зонами `cat_await`/`cat_plant` (per-camera `objects.track` `living_room` на сервере в пример не дублируется) |
 | `mosquitto/config/mosquitto.conf` | Точная копия серверного конфига Mosquitto 2.0.23 |
 | `mosquitto/config/acl` | ACL: пользователь `frigate`, `topic readwrite frigate/#` |
 | `voice-agent/ai-house-voice-agent.service` | systemd --user юнит хост-агента (`python3 -m ai_house.voice_agent`, пользователь `house`, Unix-сокет) |
@@ -45,7 +45,14 @@
   и `error`-путь без озвучки вживую.
   27.12.2026 `living_room` переключён на main-поток `subtype=0`
   (1280×720; с 28.12.2026 detect 2560×1440, per-camera `motion` и `objects.filters`
-  cat/dog, бэкап `pre-catdetect-20261227T230914Z`, перезапущен только `frigate`);
+  cat/dog — бэкап `pre-catdetect-20261227T230914Z`; в тот же день 28.12.2026
+  detect возвращён на 1280×720 без per-camera motion/фильтров, добавлена
+  зум-камера окна `living_room_cat` через встроенный `go2rtc` (кроп 810×240+330×180 → 1620×480 @5fps,
+  VAAPI, track cat/dog, зоны `cat_await`/`cat_plant`, только detect), бэкап
+  `pre-catzoom-20261228T125039Z`, перезапущен только `frigate`; сценарии переведены
+  на `living_room_cat` через API, обновлён `CLOUD_VISION_CAMERAS` и пересобраны/пересозданы
+  5 backend-сервисов; живое срабатывание с котом ещё не проверено — см.
+  [../docs/current-state.md](../docs/current-state.md), разделы 3, 7);
   бэкап переключения — `pre-main-stream-20261227T160141Z`. 27.12.2026 RTSP-медиа
   камеры были нестабильны, 28.12.2026 после рестарта поток работает — см.
   [../docs/current-state.md](../docs/current-state.md), раздел 3.
@@ -87,10 +94,15 @@
   Фактический `config.yml` с секретами живёт только на сервере. Пороги фильтров — стартовые,
   подбираются по реальным кадрам (см. комментарии в файле); motion masks не заданы.
   С 28.12.2026 пример синхронизирован с сервером: `living_room` использует main-поток
-  (`subtype=0`, 1280×720), detect 2560×1440, per-camera `motion` (frame_height 200,
-  threshold 25, contour_area 10, improve_contrast true) и `objects.filters` cat/dog
-  (min_score 0.35, threshold 0.4, min_area 0.0008); серверные зоны `cat_await`/`cat_plant`
-  и per-camera `objects.track` `living_room` (22 метки) в пример не дублируются.
+  (`subtype=0`, 1280×720), detect 1280×720 (апскейл 2560×1440 и per-camera `motion`/
+  `objects.filters` cat/dog удалены тем же днём после неудачной дневной детекции кота),
+  встроенный `go2rtc` (ffmpeg-шаблон `h264_vaapi_t`, потоки `living_room_cat_source` и
+  `living_room_cat` с crop 810:240:330:180, fps=5, scale 1620×480 через VAAPI) и камера
+  `living_room_cat` (input `rtsp://127.0.0.1:8554/living_room_cat`, detect 1620×480 @5fps,
+  track cat/dog, фильтры cat/dog 0.35/0.4/0.0008, motion frame_height 100/threshold 25/
+  contour_area 10/improve_contrast false, зоны `cat_await`/`cat_plant` в координатах кропа,
+  snapshots включены, record выключен). Per-camera `objects.track` `living_room` (22 метки)
+  и зоны `living_room` на сервере в пример не дублируются.
   Запись видео (`record.enabled: true`, роли `record`+`detect` на одном input) нужна
   видео-уведомлениям за эпизоды событий; включена на сервере 26.12.2026 (проверено:
   `record.enabled: true` в `/api/config`, записи в `/srv/ai-house/media/frigate/recordings`
@@ -132,10 +144,11 @@ vision-модель (только для камер из `CLOUD_VISION_CAMERAS`,
 срабатывание не проверено; на 27.12.2026 камера `living_room` не отдавала поток, с
 28.12.2026 поток работает (detect 2560×1440), проверка на коте предстоит). В
 `infra/frigate/config/config.example.yml` зоны `cat_await`/`cat_plant` и per-camera
-`objects.track` `living_room` (есть на сервере) не синхронизированы; main-поток
-`living_room` (`subtype=0`, detect 2560×1440 с 28.12.2026) и per-camera `motion`/
-`objects.filters` cat/dog в примере синхронизированы (см. `docs/current-state.md`,
-раздел 3).
+`objects.track` `living_room` (есть на сервере) на `living_room` не синхронизированы;
+main-поток `living_room` (`subtype=0`, detect 1280×720), встроенный `go2rtc` и камера
+`living_room_cat` (1620×480, зоны в координатах кропа) в примере синхронизированы
+(см. `docs/current-state.md`, раздел 3). С 28.12.2026 оба сценария владельца переведены
+через API на камеру `living_room_cat` (`config_version` 6 и 5).
 
 ## Голосовой контур: хост-агент и voice-notifier (задеплоено 28.12.2026)
 

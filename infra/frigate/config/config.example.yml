@@ -17,24 +17,30 @@
 #   - record.enabled: true — запись detect-потока для видео-уведомлений
 #     (эпизоды frigate-notifier; подробный комментарий в секции record ниже).
 #   - living_room с 27.12.2026 использует main-поток (subtype=0, 1280×720
-#     HEVC 20 fps); с 28.12.2026 задан detect 2560×1440 @5fps (апскейл
-#     detect-кадра для мелких объектов, например кота в окне), а также
-#     per-camera motion и objects.filters cat/dog; outdoor — 640×720 @5fps.
+#     HEVC 20 fps), detect 1280×720 @5fps (возвращено 28.12.2026 после того,
+#     как дневной статичный кот в окне перестал детектироваться при апскейле
+#     2560×1440; per-camera motion и objects.filters cat/dog удалены);
+#     outdoor — 640×720 @5fps.
+#   - living_room_cat (с 28.12.2026) — отдельная зум-камера окна: go2rtc берёт
+#     main-поток living_room, вырезает окно (crop 810×240+330+180), масштабирует
+#     до 1620×480 @5fps и кодирует h264_vaapi; detect 1620×480, track только
+#     cat/dog, фильтры cat/dog 0.35/0.4/0.0008, motion frame_height 100,
+#     improve_contrast false, зоны cat_await/cat_plant в координатах кропа,
+#     snapshots включены, record выключен. ВАЖНО: go2rtc-поток
+#     living_room_cat ссылается на поток living_room_cat_source (один RTSP
+#     к камере); при необходимости restream всего main-потока для living_room
+#     можно указать input rtsp://127.0.0.1:8554/living_room_cat_source.
 #
 # ВАЖНО: per-camera objects.track полностью ЗАМЕНЯЕТ глобальный список
-# (а не дополняет), поэтому в этом примере список задан только глобально.
+# (а не дополняет), поэтому в этом примере список задан только глобально
+# (на сервере у living_room остаётся свой список из 22 меток).
 # Фильтры (maps), наоборот, сливаются: camera-уровень дополняет глобальные
 # (совпадающие ключи для того же лейбла переопределяются для этой камеры).
-# На сервере у living_room дополнительно есть собственный objects.track
-# (22 метки, включая potted plant, cell phone, mouse) — в этом примере
-# переопределение не дублируется; при переносе конфига синхронизируйте его
-# с серверного config.yml.
 #
-# Motion masks пока не настроены (подбираются позже по реальным кадрам камер);
-# у living_room с 28.12.2026 настроены per-camera параметры motion без маски.
-# На сервере в living_room созданы зоны cat_await и cat_plant; в этом примере
-# они НЕ синхронизированы (координаты в репозиторий не дублируются,
-# синхронизация конфига — при деплое).
+# Motion masks не настроены (подбираются позже по реальным кадрам камер).
+# На сервере в living_room созданы зоны cat_await и cat_plant (сохранены, но
+# сценарии переведены на living_room_cat); зоны living_room в этом примере не
+# дублируются, зоны living_room_cat синхронизированы (координаты не секретные).
 
 mqtt:
   enabled: true
@@ -208,8 +214,8 @@ review:
 # Пишется detect-поток: роль record назначена на тот же (единственный)
 # input каждой камеры, что и detect — отдельный поток/inputs не заводится.
 # У living_room с 27.12.2026 это main-поток 1280×720 (subtype=0), у outdoor —
-# 640×720; запись living_room 1280×720, detect/снапшоты с 28.12.2026 —
-# 2560×1440 (пока камера отдаёт поток — см. docs/current-state.md, раздел 7).
+# 640×720; detect/снапшоты living_room с 28.12.2026 снова 1280×720;
+# living_room_cat — только detect, record выключен.
 # Схема 0.18: по умолчанию continuous.days=0 и motion.days=0 — круглосуточная
 # и motion-запись не хранится; остаются только сегменты вокруг событий
 # (record.alerts/detections.retain.days=10, mode=motion по умолчанию).
@@ -226,6 +232,19 @@ snapshots:
   retain:
     default: 7
 
+# go2rtc (встроен в Frigate 0.18.4): источник main-потока living_room и
+# кроп-поток окна для отдельной detect-камеры living_room_cat. Шаблон
+# h264_vaapi_t — VAAPI-энкод на /dev/dri/renderD128; raw — входные параметры
+# ffmpeg перед шаблоном кодека (crop 810×240 в точке 330,180, fps=5,
+# scale 1620×480). ffmpeg:<имя_потока>#... читает поток через внутренний RTSP
+# go2rtc (127.0.0.1:8554), поэтому камера получает одно RTSP-подключение.
+go2rtc:
+  ffmpeg:
+    h264_vaapi_t: "-c:v h264_vaapi -g 50 -bf 0 -profile:v high -level:v 4.1"
+  streams:
+    living_room_cat_source: "rtsp://<RTSP_USER>:<RTSP_PASSWORD>@192.168.1.111:554/ch=1&subtype=0"
+    living_room_cat: "ffmpeg:living_room_cat_source#video=h264_vaapi_t#raw=-vaapi_device /dev/dri/renderD128 -vf crop=810:240:330:180,fps=5,scale=1620:480,format=nv12,hwupload"
+
 cameras:
   living_room:
     # Зал, IP 192.168.1.111; с 27.12.2026 detect и record идут по main-потоку
@@ -233,10 +252,9 @@ cameras:
     # ~640×368). Роль record назначена на тот же input (main-поток): пишутся
     # сегменты вокруг событий для видео-уведомлений (record.enabled: true выше),
     # запись 1280×720.
-    # С 28.12.2026 detect 2560×1440 @5fps (апскейл detect-кадра для мелких
-    # объектов — кот 27×62 px в окне не детектировался при 1280×720), motion и
-    # objects.filters cat/dog заданы per-camera (синхронизировано с сервером).
-    # Зоны cat_await/cat_plant созданы на сервере (в примере не дублируются).
+    # С 28.12.2026 detect снова 1280×720 @5fps (апскейл 2560×1440 и per-camera
+    # motion/фильтры cat/dog убраны — дневной статичный кот в окне не ловился;
+    # мониторинг окна вынесен в living_room_cat). Действуют глобальные фильтры.
     ffmpeg:
       inputs:
         - path: "rtsp://<RTSP_USER>:<RTSP_PASSWORD>@192.168.1.111:554/ch=1&subtype=0"
@@ -246,11 +264,27 @@ cameras:
     detect:
       enabled: true
       fps: 5
-      width: 2560
-      height: 1440
+      width: 1280
+      height: 720
+
+  living_room_cat:
+    # Зум-камера окна (кроп go2rtc-потока living_room_cat, 1620×480 @5fps).
+    # Только detect; snapshots включены, record выключен. Зоны — в координатах
+    # кропа; track ограничен cat/dog.
+    ffmpeg:
+      inputs:
+        - path: "rtsp://127.0.0.1:8554/living_room_cat"
+          roles:
+            - detect
+    detect:
+      enabled: true
+      fps: 5
+      width: 1620
+      height: 480
     objects:
-      # Per-camera фильтры для мелких животных (кота в окне): сливаются с
-      # глобальными, совпадающие ключи лейблов переопределяются для камеры.
+      track:
+        - cat
+        - dog
       filters:
         cat:
           min_score: 0.35
@@ -261,11 +295,27 @@ cameras:
           threshold: 0.4
           min_area: 0.0008
     motion:
-      # Per-camera motion для living_room (с 28.12.2026), без маски.
-      frame_height: 200
+      frame_height: 100
       threshold: 25
       contour_area: 10
-      improve_contrast: true
+      improve_contrast: false
+    zones:
+      cat_await:
+        coordinates: "0.02716,0.141,0.78252,0.087,0.77304,0.582,0.0319,0.618"
+        inertia: 3
+        objects:
+          - cat
+          - dog
+      cat_plant:
+        coordinates: "0.83467,0.105,0.82519,0.522,0.8884,0.837,0.97215,0.732,0.97373,0.306"
+        inertia: 3
+        objects:
+          - cat
+          - dog
+    snapshots:
+      enabled: true
+    record:
+      enabled: false
 
   outdoor:
     # Улица, IP 192.168.1.46; detect-поток 640x720 @5fps (вертикальная ориентация).

@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
 
 from ai_house.frigate import CameraGateway, FrigateError
-from ai_house.intents import LIVING_ROOM, OUTDOOR
+from ai_house.intents import LIVING_ROOM, LIVING_ROOM_CAT, OUTDOOR
 from ai_house.llm import AIError, AIProvider
 from ai_house.notification_events import NotificationEvent, NotificationEventStore
 from ai_house.states import STATE_DEFINITIONS, WATCH_HOME, StateError, StateStore
@@ -24,9 +24,14 @@ from ai_house.states import STATE_DEFINITIONS, WATCH_HOME, StateError, StateStor
 logger = logging.getLogger(__name__)
 
 CAMERAS = (LIVING_ROOM, OUTDOOR)
+DESCRIBE_CAMERAS = (LIVING_ROOM, LIVING_ROOM_CAT, OUTDOOR)
 _QUESTION_MAX_LENGTH = 500
 
-_CAMERA_HINTS = {"living_room": "зал/гостиная", "outdoor": "улица/двор"}
+_CAMERA_HINTS = {
+    "living_room": "зал/гостиная",
+    "living_room_cat": "окно (зона кота)",
+    "outdoor": "улица/двор",
+}
 
 COUNT_PEOPLE_NAME = "count_people"
 DESCRIBE_CAMERA_NAME = "describe_camera"
@@ -69,7 +74,7 @@ COUNT_PEOPLE_SPEC: dict[str, object] = {
 
 def describe_camera_spec(allowed_cameras: frozenset[str]) -> dict[str, object]:
     """Спецификация describe_camera; enum — только камеры из allowlist."""
-    ordered = [camera for camera in CAMERAS if camera in allowed_cameras]
+    ordered = [camera for camera in DESCRIBE_CAMERAS if camera in allowed_cameras]
     hints = ", ".join(f"{camera} — {_CAMERA_HINTS[camera]}" for camera in ordered)
     return {
         "type": "function",
@@ -77,7 +82,7 @@ def describe_camera_spec(allowed_cameras: frozenset[str]) -> dict[str, object]:
             "name": DESCRIBE_CAMERA_NAME,
             "description": (
                 "Описывает по текущему кадру камеры, что происходит в кадре. Используйте "
-                "для вопросов вида «что сейчас в зале / на улице», когда важно увидеть "
+                "для вопросов вида «что сейчас в зале / на улице / в окне», когда важно увидеть "
                 "подробности, а не только количество людей."
             ),
             "parameters": {

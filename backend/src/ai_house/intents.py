@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 LIVING_ROOM = "living_room"
+LIVING_ROOM_CAT = "living_room_cat"
 OUTDOOR = "outdoor"
 
 DEFAULT_CAMERAS = (LIVING_ROOM, OUTDOOR)
@@ -14,6 +15,7 @@ DEFAULT_CAMERAS = (LIVING_ROOM, OUTDOOR)
 # Названия известных камер для сообщений и Web UI; неизвестная — как есть.
 CAMERA_TITLES: dict[str, str] = {
     LIVING_ROOM: "Зал",
+    LIVING_ROOM_CAT: "Окно",
     OUTDOOR: "Улица",
 }
 
