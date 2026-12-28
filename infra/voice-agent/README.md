@@ -45,9 +45,11 @@ sudo -u house head -c 0 /srv/ai-house/app/backend/voice-agent.env && echo OK
 VOICE_AGENT_SOCKET=/srv/ai-house/data/voice-agent/agent.sock
 VOICE_AGENT_TOKEN=<тот же токен, что VOICE_AGENT_TOKEN в .env контейнеров>
 VOICE_BLUETOOTH_MAC=AA:BB:CC:DD:EE:FF
-# опционально: имя sink PipeWire; пусто — поиск bluez_output по MAC
-# (default sink не используется)
-VOICE_AUDIO_SINK=
+# опционально: имя sink PipeWire; по умолчанию не задано — поиск
+# bluez_output.<MAC> с любым суффиксом (.1/.2) по VOICE_BLUETOOTH_MAC
+# (точное имя предпочтительнее, при нескольких — первое по списку);
+# default sink не используется
+# VOICE_AUDIO_SINK=
 # опционально: таймауты и лимиты (значения по умолчанию; TMP_DIR — tmpfs)
 # VOICE_AGENT_TMP_DIR=/dev/shm
 # bluetoothctl connect/disconnect и ожидание sink (каждый этап ограничен этим
@@ -66,8 +68,10 @@ VOICE_AUDIO_SINK=
 ```
 
 В `.env` compose-проекта нужны те же `VOICE_AGENT_SOCKET=/run/voice-agent/agent.sock`
-(путь внутри контейнера), `VOICE_AGENT_TOKEN`, `VOICE_BLUETOOTH_MAC` (и
-`VOICE_AUDIO_SINK`, если задан) — см. `backend/.env.example`.
+(путь внутри контейнера), `VOICE_AGENT_TOKEN`, `VOICE_BLUETOOTH_MAC`;
+`VOICE_AUDIO_SINK` опционален — если не задан (или пуст), агент находит sink
+по MAC с любым суффиксом `.1`/`.2`; default sink не используется —
+см. `backend/.env.example`.
 
 **Порядок для контейнерной части (миграции 0008/0009):** текущий старый образ
 `webchat` не содержит новых миграций, поэтому сначала соберите свежий образ
@@ -127,7 +131,8 @@ curl --unix-socket /srv/ai-house/data/voice-agent/agent.sock \
 
 Без заголовка/с неверным токеном — 401. `POST /v1/connection` всегда возвращает
 фактическое состояние (`connected` из `bluetoothctl info`, `sink_available` —
-найден ли явно заданный sink или `bluez_output` нужного MAC). `POST /v1/play`
+найден ли явно заданный sink или `bluez_output` нужного MAC с любым суффиксом
+`.1`/`.2`). `POST /v1/play`
 повторно с тем же `Idempotency-Key` после успеха возвращает `duplicate=true` без
 повторного звука. Кэш идемпотентности **in-memory**: после перезапуска агента
 повторный запрос с тем же ключом может воспроизвести звук снова (доставка

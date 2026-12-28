@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -30,6 +31,16 @@ def test_index_page_scenario_action_checkboxes() -> None:
     assert "AIHouseScenarioActionsLogic" in html
     assert "Уведомления: " in html
     assert ".innerHTML" not in html
+
+
+def test_index_page_scenario_form_hidden_by_default() -> None:
+    html = make_client().get("/").text
+    # Правило формы сценария должно скрывать её с классом hidden (раньше
+    # .scenario-form-card { display: flex } перекрывал .hidden).
+    assert re.search(r"\.scenario-form-card\.hidden\s*\{[^}]*display\s*:\s*none", html)
+    assert re.search(r'<form[^>]*id="scenario-form"[^>]*class="[^"]*\bhidden\b', html)
+    assert 'scenarioForm.classList.add("hidden")' in html
+    assert 'scenarioForm.classList.remove("hidden")' in html
 
 
 def test_scenarios_ui_logic_js() -> None:

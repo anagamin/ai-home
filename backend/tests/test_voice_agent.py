@@ -413,6 +413,55 @@ def test_status_sink_matching_rules() -> None:
     assert explicit.status().sink_available is True
 
 
+def test_status_sink_found_by_mac_without_explicit_sink_and_any_suffix() -> None:
+    for sink in (
+        "bluez_output.AA_BB_CC_DD_EE_FF",
+        "bluez_output.AA_BB_CC_DD_EE_FF.1",
+        "bluez_output.AA_BB_CC_DD_EE_FF.2",
+        "bluez_output.aa_bb_cc_dd_ee_ff.3",
+    ):
+        agent, runner, _ = make_agent(audio_sink="")
+        runner.connected = True
+        runner.sinks = [sink]
+        assert agent.status().sink_available is True
+        assert agent._find_sink() == sink
+
+
+def test_find_sink_prefers_exact_mac_name_over_suffixed() -> None:
+    agent, runner, _ = make_agent(audio_sink="")
+    runner.sinks = [
+        "bluez_output.AA_BB_CC_DD_EE_FF.1",
+        "bluez_output.AA_BB_CC_DD_EE_FF",
+        "bluez_output.AA_BB_CC_DD_EE_FF.2",
+    ]
+    assert agent._find_sink() == "bluez_output.AA_BB_CC_DD_EE_FF"
+
+
+def test_find_sink_returns_first_suffixed_match_in_pactl_order() -> None:
+    agent, runner, _ = make_agent(audio_sink="")
+    runner.sinks = [
+        "alsa_output.default",
+        "bluez_output.11_22_33_44_55_66.1",
+        "bluez_output.AA_BB_CC_DD_EE_FF.2",
+        "bluez_output.AA_BB_CC_DD_EE_FF.1",
+    ]
+    assert agent._find_sink() == "bluez_output.AA_BB_CC_DD_EE_FF.2"
+
+
+def test_find_sink_does_not_match_partial_mac_or_foreign_bluez_names() -> None:
+    agent, runner, _ = make_agent(audio_sink="")
+    runner.sinks = [
+        "bluez_output.AA_BB_CC_DD_EE_FF_extra",
+        "bluez_output.AA_BB_CC_DD_EE_FFX.1",
+        "my_bluez_output.AA_BB_CC_DD_EE_FF.1",
+        "bluez_output.11_22_33_44_55_66.1",
+    ]
+    assert agent._find_sink() is None
+    runner.connected = True
+    runner.default_sink = "bluez_output.AA_BB_CC_DD_EE_FF.1"
+    assert agent.status().sink_available is False
+
+
 def test_status_ignores_other_bluez_mac_and_requires_configured_sink() -> None:
     agent, runner, _ = make_agent()
     runner.connected = True
@@ -540,6 +589,39 @@ def test_play_connects_before_play_and_removes_temp_file(tmp_path: Path) -> None
     pw_play_call = next(call[0] for call in runner.calls if call[0][0] == "pw-play")
     assert pw_play_call == ("pw-play", f"--target={BLUEZ_SINK}", runner.play_paths[0])
     assert list(tmp_path.iterdir()) == []  # временный файл удалён
+
+
+def test_play_finds_sink_by_mac_with_any_suffix(tmp_path: Path) -> None:
+    for suffix in ("", ".1", ".2"):
+        agent, runner, _ = make_agent(tmp_path, audio_sink="")
+        sink = f"bluez_output.AA_BB_CC_DD_EE_FF{suffix}"
+        runner.connected = True
+        runner.sinks = [sink]
+        result = agent.play_wav(make_wav(0.05), f"key-{suffix or 'exact'}")
+        assert result.played is True
+        assert runner.play_targets == [sink]
+
+
+def test_play_explicit_audio_sink_has_priority_over_mac_sink(tmp_path: Path) -> None:
+    agent, runner, _ = make_agent(tmp_path, audio_sink="my_sink")
+    runner.connected = True
+    runner.sinks = [BLUEZ_SINK, "my_sink"]
+    runner.default_sink = BLUEZ_SINK
+    result = agent.play_wav(make_wav(0.05), "delivery-1")
+    assert result.played is True
+    assert runner.play_targets == ["my_sink"]
+
+
+def test_play_fails_when_only_other_bluez_mac_sink_and_default_present(tmp_path: Path) -> None:
+    agent, runner, _ = make_agent(tmp_path, connect_timeout_seconds=0.05)
+    runner.connected = True
+    runner.sinks = ["bluez_output.11_22_33_44_55_66.1", "alsa_output.default"]
+    runner.default_sink = "bluez_output.AA_BB_CC_DD_EE_FF.1"
+    with pytest.raises(AgentError) as exc_info:
+        agent.play_wav(make_wav(0.05), "delivery-1")
+    assert exc_info.value.code == "bluetooth_unavailable"
+    assert runner.play_paths == []
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_play_uses_configured_audio_sink_as_target(tmp_path: Path) -> None:

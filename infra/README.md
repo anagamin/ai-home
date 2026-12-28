@@ -125,7 +125,8 @@ vision-модель (только для камер из `CLOUD_VISION_CAMERAS`,
   группа `voice-agent` GID `10002`), управляет Bluetooth-колонкой (`bluetoothctl
   connect/disconnect/info <MAC>`) и воспроизведением WAV
   (`pw-play --target=<sink> <tmpfile>` через PipeWire; sink — явно заданный
-  `VOICE_AUDIO_SINK` или `bluez_output` нужного MAC; default sink не используется).
+  `VOICE_AUDIO_SINK` или, если он не задан, `bluez_output` нужного MAC с любым
+  суффиксом `.1`/`.2`; default sink не используется).
   Токен — `VOICE_AGENT_TOKEN` в `/srv/ai-house/app/backend/voice-agent.env`
   (владелец `house`, права `600`; не в git); TCP-порта, D-Bus, `/dev/snd`,
   `network_mode: host` и docker.sock нет.
@@ -223,7 +224,8 @@ Telegram теперь не обязателен для запуска `vision-sc
   `VOICE_AGENT_TIMEOUT_SECONDS` (`45.0` — больше суммы connect 15 с + ожидания
   sink 15 с агента), `VOICE_AGENT_PLAY_TIMEOUT_SECONDS` (`120.0`)
 - `VOICE_BLUETOOTH_MAC` (обязателен при включении), `VOICE_AUDIO_SINK` (опционально;
-  пусто — поиск `bluez_output` по MAC, default sink не используется)
+  пусто — поиск `bluez_output.<MAC>` с любым суффиксом `.1`/`.2` по MAC, default
+  sink не используется)
 - `VOICE_TTS_MODEL_ID` (`v5_6_ru`), `VOICE_TTS_MODEL_PATH`
   (`/models/silero/v5_6_ru.pt`), `VOICE_TTS_SPEAKER` (`baya`),
   `VOICE_TTS_SAMPLE_RATE` (`48000`), `VOICE_TTS_THREADS` (`1`),
@@ -232,7 +234,7 @@ Telegram теперь не обязателен для запуска `vision-sc
 - `VOICE_MAX_WAV_BYTES` (`10485760`), `VOICE_MAX_WAV_DURATION_SECONDS` (`60.0`) —
   лимиты WAV воркера
 - на хосте в `voice-agent.env` дополнительно: `VOICE_AGENT_SOCKET=/srv/ai-house/data/voice-agent/agent.sock`,
-  те же `VOICE_AGENT_TOKEN`/`VOICE_BLUETOOTH_MAC`/`VOICE_AUDIO_SINK`, опциональные
+  те же `VOICE_AGENT_TOKEN`/`VOICE_BLUETOOTH_MAC` и опциональный `VOICE_AUDIO_SINK`, опциональные
   таймауты/лимиты агента (`VOICE_AGENT_CONNECT_TIMEOUT_SECONDS` — 15 с на
   `bluetoothctl connect/disconnect` и до 15 с на ожидание sink; его сумма должна
   быть меньше клиентского `VOICE_AGENT_TIMEOUT_SECONDS`; `VOICE_AGENT_MAX_WAV_BYTES`/

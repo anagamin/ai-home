@@ -681,6 +681,13 @@ def test_voice_notify_requires_token_and_mac_when_enabled() -> None:
     assert settings_from(VOICE_ENABLED_ENV).voice_notify_enabled is True
 
 
+def test_voice_notify_enabled_without_audio_sink_is_allowed() -> None:
+    for extra in ({}, {"VOICE_AUDIO_SINK": ""}):
+        settings = settings_from({**VOICE_ENABLED_ENV, **extra})
+        assert settings.voice_notify_enabled is True
+        assert settings.voice_audio_sink == ""
+
+
 def test_voice_notify_validation_ranges_and_formats() -> None:
     for raw in ("maybe", "2"):
         with pytest.raises(SettingsError, match="VOICE_NOTIFY_ENABLED"):

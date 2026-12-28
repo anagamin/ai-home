@@ -11,7 +11,8 @@
 сравнение). Команды только фиксированные, через subprocess без shell:
 `bluetoothctl connect|disconnect|info <MAC>`, `pactl ...`, и воспроизведение
 `pw-play --target=<sink> <tmpfile>` (sink — явно заданный `VOICE_AUDIO_SINK`
-или `bluez_output` нужного MAC; default sink не используется). Операции
+или, если он не задан, `bluez_output.<MAC>` с любым суффиксом `.N`; default
+sink не используется). Операции
 connect/disconnect/play сериализуются глобальной блокировкой; второй запрос
 ждёт завершения первого (статус при этом показывает `busy=true`). Запрос
 `POST /v1/connection {"connected": false}` и остановка агента по SIGTERM/SIGINT
@@ -454,6 +455,10 @@ class VoiceAgent:
     def _find_sink(self) -> str | None:
         """Sink доступен только если найден явно заданный или bluez_output нужного MAC.
 
+        Без явного `VOICE_AUDIO_SINK` ищется имя вида
+        `bluez_output.<MAC с '_'>` с любым суффиксом (например, `.1`, `.2`) без
+        учёта регистра. Точное имя без суффикса предпочтительнее; при нескольких
+        совпадениях с суффиксом берётся первое по списку `pactl`.
         Default sink не используется: звук должен идти только на нужную колонку.
         """
         names = self._list_sink_names()
@@ -461,11 +466,15 @@ class VoiceAgent:
         if configured:
             return configured if configured in names else None
         mac_token = self._config.bluetooth_mac.upper().replace(":", "_")
+        exact = f"bluez_output.{mac_token}".lower()
+        fallback: str | None = None
         for name in names:
-            upper = name.upper()
-            if "BLUEZ_OUTPUT" in upper and mac_token in upper:
+            lower = name.lower()
+            if lower == exact:
                 return name
-        return None
+            if fallback is None and lower.startswith(exact + "."):
+                fallback = name
+        return fallback
 
     def status(self) -> AgentStatus:
         """`GET /v1/status`: фактическое состояние без ожидания блокировки операций."""
