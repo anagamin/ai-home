@@ -1,6 +1,6 @@
 # Разработка
 
-> **Статус: правил зафиксированы; backend-срез реализован, протестирован (683 passed, 5 skipped) и развёрнут на сервере.** Команды проверок — в разделе 5а; для остального (frontend, integration-окружения) команды будут добавлены при появлении каркасов. Фактическое состояние системы — `docs/current-state.md`.
+> **Статус: правил зафиксированы; backend-срез реализован, протестирован (1114 passed, 19 skipped) и развёрнут на сервере.** Команды проверок — в разделе 5а; для остального (frontend, integration-окружения) команды будут добавлены при появлении каркасов. Фактическое состояние системы — `docs/current-state.md`.
 
 ## 1. Структура репозитория
 
@@ -56,7 +56,7 @@ AI_House/
 
 После каждого изменения:
 
-1. Релевантные тесты (в `backend/`: pytest — 683 passed + 5 skipped (postgres-интеграционные, запускаются только с `TEST_POSTGRES_DSN`); integration/scenario-уровни появятся с эмуляторами).
+1. Релевантные тесты (в `backend/`: pytest — 1114 passed + 19 skipped (14 postgres-интеграционных, запускаются только с `TEST_POSTGRES_DSN`, + 5 POSIX-тестов агента на Windows); integration/scenario-уровни появятся с эмуляторами).
 2. Линтер и форматирование (в `backend/`: ruff); typecheck не настроен — честно указывать в отчёте.
 3. Обновить документацию, если изменились поведение/архитектура/интерфейсы: при изменениях, влияющих на состояние системы, — обязательно `docs/current-state.md`.
 
@@ -65,7 +65,7 @@ AI_House/
 Команды запускаются из `backend/` в venv с установленным `pip install -e ".[dev]"` (локальный venv в репозитории не хранится; локальные тесты шли на Python 3.14, в Docker — Python 3.13.13-slim-trixie):
 
 ```bash
-python -m pytest          # 683 passed, 5 skipped (postgres-интеграционные — только с TEST_POSTGRES_DSN), без сети, без реального Frigate/LLM (fake-провайдеры, httpx.MockTransport)
+python -m pytest          # 1114 passed, 19 skipped (14 postgres-интеграционных — только с TEST_POSTGRES_DSN, 5 POSIX-тестов агента на Windows), без сети, без реального Frigate/LLM (fake-провайдеры, httpx.MockTransport)
 ruff check .              # линтер (чистый)
 ruff format --check .     # форматирование
 ```

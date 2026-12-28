@@ -2,7 +2,7 @@
 
 ## Статус
 
-Принято (временное; декабрь 2026). **Заменено ADR-0013** (персистентная общая история диалогов в PostgreSQL: таблица `conversation_messages`, миграция `0011_conversation_messages`, единый ключ `main` для webchat и Telegram; см. [0013-shared-conversation-history.md](0013-shared-conversation-history.md), `docs/architecture.md`, `docs/data-retention.md`). Реализовано в репозитории, на сервер не задеплоено.
+Принято (временное; декабрь 2026). **Заменено ADR-0013** (персистентная общая история диалогов в PostgreSQL: таблица `conversation_messages`, миграция `0011_conversation_messages`, единый ключ `main` для webchat и Telegram; см. [0013-shared-conversation-history.md](0013-shared-conversation-history.md), `docs/architecture.md`, `docs/data-retention.md`). Задеплоено на сервер 28.12.2026 (миграция `0011_conversation_messages` применена, 5 сервисов пересобраны).
 
 ## Контекст
 

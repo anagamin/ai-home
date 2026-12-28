@@ -28,6 +28,21 @@
   `pre-scenarios-20261227T150758Z`, `docker compose config -q` — OK), **`voice-notifier`
   задеплоен 28.12.2026** (бэкап `pre-voice-20261228T000318Z`, миграции 0008/0009,
   все 8 сервисов up, `webchat` healthy, хост-агент `ai-house-voice-agent` active).
+  **28.12.2026 задеплоен блок `LLM_SYSTEM_PROMPT_EXTRA` / общей истории `main` / озвучки чата /
+  ленты уведомлений** (`get_recent_notifications`): `compose.yaml` не менялся, собраны 5 образов,
+  пересозданы 5 сервисов, 8 сервисов up, `webchat` healthy, restarts=0, `frigate`/`postgres`/`mosquitto`
+  не перезапускались; бэкап `pre-chatvoice-20261228T093753Z` (compose.yaml, `.env`, `voice-agent.env`,
+  `frigate/config/config.yml`, `backend.tar.gz`, `postgres.sql`); в серверном `.env` заданы
+  `LLM_SYSTEM_PROMPT_EXTRA` (текст только на сервере, в репозиторий/доки не входит) и
+  `VOICE_CHAT_MAX_TEXT_LENGTH=1000`, подняты лимиты длинной озвучки (180 с / 120 с / 16 МиБ);
+  `voice-agent.env` без изменений (3 ключа), агент перезапущен на новых дефолтах,
+  `/v1/status` 200 (`connected=true`, `sink_available=true`), без токена 401; проверены стиль «хозяин»,
+  сохранение истории `main` после рестарта `webchat` (18 сообщений, 24 ч), озвучка чата
+  `queued` → `sent` за 13 с (агент 4,65 с, запись `chat_voice`/`voice` в `notification_events`),
+  отмена при `alice_connected=false` (`cancelled/voice_disabled` без события), `get_recent_notifications`
+  (`ok, count=2, Europe/Moscow`), UI-чекбокс «Озвучивать ответ голосом», `pageErrors=0`;
+  не проверялись слышимость двух тестовых фраз (12:50:17/12:51:33 MSK), живой обмен Telegram↔webchat
+  и `error`-путь без озвучки вживую.
   27.12.2026 `living_room` переключён на main-поток `subtype=0`
   (1280×720; с 28.12.2026 detect 2560×1440, per-camera `motion` и `objects.filters`
   cat/dog, бэкап `pre-catdetect-20261227T230914Z`, перезапущен только `frigate`);
@@ -51,14 +66,19 @@
   **0007 `debug_logs`** (журнал отладки) — 27.12.2026; **0008 `voice_delivery_channels`**
   (каналы доставки сценариев, `camera_scenario_deliveries`: `id` PK, nullable `chat_id`,
   `UNIQUE NULLS NOT DISTINCT`, канал `voice`) и **0009 `alice_connection_state`**
-  (ключ `alice_connected`) — 28.12.2026; всего применены 0001–0009, повторный `migrate` —
-  «новых миграций нет». **Миграции forward-only; откат кода зависит от
+  (ключ `alice_connected`) — 28.12.2026; **0010 `voice_messages`** (очередь озвучки ответов
+  веб-чата), **0011 `conversation_messages`** (общая история диалога webchat/Telegram, ключ `main`),
+  **0012 `notification_events`** (лента доставленных уведомлений) — 28.12.2026; всего применены
+  0001–0012, повторный `migrate` — «новых миграций нет». **Миграции forward-only; откат кода зависит от
   целевого образа**: (i) откат на образ, собранный после 0004, но до 0005,
   совместим со схемой 0005, но запускать `python -m ai_house.migrate` из такого
   кода нельзя — мигратор упадёт с ошибкой unknown_in_db (в `schema_migrations`
   есть запись 0005, которой нет в старом коде); (ii) откат на образ до 0004
   (со старой таблицей доставок) требует восстановления БД из бэкапа —
-  старый воркер ожидает удалённую таблицу `frigate_notification_deliveries`.
+  старый воркер ожидает удалённую таблицу `frigate_notification_deliveries`;
+  (iii) откат кода с 0010–0012 совместим со схемой (только новые таблицы), но старый `migrate`
+  упадёт с `unknown_in_db`; откат схемы 0010–0012 — восстановлением БД из
+  `pre-chatvoice-20261228T093753Z/postgres.sql`.
 - **Доставка Telegram-уведомлений frigate-notifier проверена вживую 26.12.2026**,
   включая модель эпизодов: фото в начале каждого 60-с эпизода + видео за эпизод
   (sendPhoto/sendVideo; детали — `docs/current-state.md`, раздел 7).
@@ -168,7 +188,10 @@ vision-модель (только для камер из `CLOUD_VISION_CAMERAS`,
   **Задеплоено на сервер 28.12.2026:** бэкап `pre-voice-20261228T000318Z`, миграции 0008/0009
   применены, образ `ai-house-voice-notifier` 1,65 ГБ (сборка 6m40s), 8 сервисов up,
   `VOICE_NOTIFY_ENABLED=true`, тестовая фраза синтезирована и воспроизведена (владелец
-  подтвердил слышимость), реальный сценарий с голосом ещё не проверялся. Локально в
+  подтвердил слышимость), реальный сценарий с голосом ещё не проверялся. С 28.12.2026
+  `voice-notifier` обрабатывает также очередь озвучки ответов веб-чата (`voice_messages`,
+  миграция 0010, `VOICE_CHAT_MAX_TEXT_LENGTH=1000`, общий пайплайн `chat → scenario`),
+  лимиты WAV подняты до 120 с / 16 МиБ, таймаут воспроизведения — 180 с. Локально в
   окружении разработки docker/torch нет — проверяйте `docker compose config -q` и сборку
   на сервере.
 
@@ -223,7 +246,7 @@ Telegram теперь не обязателен для запуска `vision-sc
   `VOICE_AGENT_TOKEN` (секрет, обязателен при `VOICE_NOTIFY_ENABLED=true`),
   `VOICE_AGENT_TIMEOUT_SECONDS` (`45.0` — больше суммы connect 15 с + ожидания
   sink 15 с агента), `VOICE_AGENT_PLAY_TIMEOUT_SECONDS` (`180.0` в коде/примере;
-  на сервере 28.12.2026 — `120.0`, поднять при деплое 0.4)
+  на сервере с 28.12.2026 — `180.0`, было 120.0)
 - `VOICE_BLUETOOTH_MAC` (обязателен при включении), `VOICE_AUDIO_SINK` (опционально;
   пусто — поиск `bluez_output.<MAC>` с любым суффиксом `.1`/`.2` по MAC, default
   sink не используется)
@@ -232,12 +255,16 @@ Telegram теперь не обязателен для запуска `vision-sc
   `VOICE_TTS_SAMPLE_RATE` (`48000`), `VOICE_TTS_THREADS` (`1`),
   `VOICE_TTS_MAX_TEXT_LENGTH` (`500` — лимит текста сценариев),
   `VOICE_CHAT_MAX_TEXT_LENGTH` (`1000` — отдельный лимит озвучки чата;
-  в репозитории, на сервере ещё не задан)
+  на сервере задан `1000` 28.12.2026)
 - `VOICE_DELIVERY_MAX_ATTEMPTS` (`5`), `VOICE_DELIVERY_MAX_AGE_SECONDS` (`300`)
 - `VOICE_MAX_WAV_BYTES` (`16777216`, 16 МиБ — PCM16 mono 48 кГц × 120 с ≈ 11,5 МБ >
-  10 МиБ; на сервере 28.12.2026 — `10485760`, поднять при деплое 0.4),
-  `VOICE_MAX_WAV_DURATION_SECONDS` (`120.0`; на сервере 28.12.2026 — `60.0`,
-  поднять при деплое 0.4) — лимиты WAV воркера
+  10 МиБ; на сервере с 28.12.2026 — `16777216`, было 10485760),
+  `VOICE_MAX_WAV_DURATION_SECONDS` (`120.0`; на сервере с 28.12.2026 — `120.0`,
+  было 60.0) — лимиты WAV воркера
+- `LLM_SYSTEM_PROMPT_EXTRA` (задан на сервере 28.12.2026; персонализация системного промпта,
+  текст только на сервере, в репозиторий/доки не входит, ≤4000 символов; многострочный формат —
+  `docs/deployment.md`, раздел 0.4); `CONVERSATION_RETENTION_DAYS` и `NOTIFICATION_EVENTS_RETENTION_DAYS` —
+  дефолты `30` (очистка `webchat` при старте и раз в час)
 - на хосте в `voice-agent.env` дополнительно: `VOICE_AGENT_SOCKET=/srv/ai-house/data/voice-agent/agent.sock`,
   те же `VOICE_AGENT_TOKEN`/`VOICE_BLUETOOTH_MAC` и опциональный `VOICE_AUDIO_SINK`, опциональные
   таймауты/лимиты агента (`VOICE_AGENT_CONNECT_TIMEOUT_SECONDS` — 15 с на
