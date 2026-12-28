@@ -12,33 +12,50 @@
 
 | Файл | Назначение |
 |---|---|
-| `compose.yaml` | Production-версия compose-проекта `ai-house`: 8 задеплоенных сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier, vision-scenarios и voice-notifier; синхронизирована с серверной версией, задеплоена 28.12.2026) + подготовленные в репозитории **не задеплоенные** `homeassistant` и `speech-worker` (ADR-0014) |
+| `compose.yaml` | Production-версия compose-проекта `ai-house`: 10 задеплоенных сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier, vision-scenarios, voice-notifier, homeassistant и speech-worker; синхронизирована с серверной версией, задеплоена 28.12.2026) |
 | `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input); с 28.12.2026 синхронизирован с сервером: `living_room` — main-поток `subtype=0`, detect 1280×720 (апскейл 2560×1440 и per-camera motion/filters отменены), встроенный `go2rtc` (потоки `living_room_cat_source` и кроп-поток `living_room_cat` через VAAPI) и отдельная камера `living_room_cat` 1620×480 с зонами `cat_await`/`cat_plant` (per-camera `objects.track` `living_room` на сервере в пример не дублируется) |
 | `mosquitto/config/mosquitto.conf` | Точная копия серверного конфига Mosquitto 2.0.23 |
 | `mosquitto/config/acl` | ACL: пользователь `frigate`, `topic readwrite frigate/#` |
 | `voice-agent/ai-house-voice-agent.service` | systemd --user юнит хост-агента (`python3 -m ai_house.voice_agent`, пользователь `house`, Unix-сокет) |
 | `voice-agent/README.md` | Установка хост-агента: общий GID 10002, каталог сокета `2770`, `voice-agent.env`, проверка `curl --unix-socket` |
-| `homeassistant/configuration.example.yaml` | Пример `configuration.yaml` для Home Assistant Container (только базовый UI, без секретов/интеграций/MQTT/устройств; ADR-0014; не задеплоено) |
-| `models/speech-models.json` | Манифест локальных ONNX-моделей голосового ввода (URL, ревизия, размер, SHA-256, целевые пути `/srv/ai-house/models/{wake,stt}`; весов в git нет; ADR-0014) |
-| `../scripts/fetch_speech_models.sh` | Скачивание и SHA-256-проверка моделей из манифеста (fail-fast; `SPEECH_MODELS_TARGET`, `SPEECH_MODELS_INCLUDE_V3=1` для fallback GigaAM v3) |
+| `homeassistant/configuration.example.yaml` | Пример `configuration.yaml` для Home Assistant Container (только базовый UI, без секретов/интеграций/MQTT/устройств; ADR-0014); на сервере с 28.12.2026 развёрнут как `/srv/ai-house/app/homeassistant/configuration.yaml`, онбординг владельца не выполнен |
+| `models/speech-models.json` | Манифест локальных ONNX-моделей голосового ввода (URL, ревизия, размер, SHA-256, целевые пути `/srv/ai-house/models/{wake,stt}`; весов в git нет; ADR-0014); модели скачаны на сервер 28.12.2026 (~255 МБ) и проверены SHA-256 |
+| `../scripts/fetch_speech_models.sh` | Скачивание и SHA-256-проверка моделей из манифеста (fail-fast; `SPEECH_MODELS_TARGET`, `SPEECH_MODELS_INCLUDE_V3=1` для fallback GigaAM v3); использован на сервере 28.12.2026 |
 
 ## Соотношение с сервером
 
-- **Подготовлено в репозитории (НЕ задеплоено, ADR-0014):** в `compose.yaml` добавлены
-  `homeassistant` (`ghcr.io/home-assistant/home-assistant:2026.12.3`, `network_mode: host` —
+- **Задеплоено на сервер 28.12.2026 (ADR-0014; бэкапы `pre-ha-20261228T141614Z`, `pre-speech-20261228T144524Z`):** в `compose.yaml` добавлены
+  `homeassistant` (`ghcr.io/home-assistant/home-assistant:2026.12.3`, digest
+  `sha256:fa89e5dd48140095bf5294949a4c8fdf5fd1bcf25bd2ef5b94638a68a140bbae`, `network_mode: host` —
   8123 на всех интерфейсах хоста, ограничивать файрволом/NAT/сетью, без privileged,
   `mem_limit: 1024m`, `cpus: 1.0`, конфиг `/srv/ai-house/app/homeassistant:/config`,
   healthcheck `:8123/manifest.json`) и `speech-worker` (`Dockerfile.speech`, `python -m
   ai_house.speech_worker`, `mem_limit: 1024m`, `cpus: 1.0`, `tmpfs /tmp:64m`, тома
   `/srv/ai-house/models:/models:ro` и `/srv/ai-house/data/speech-worker:/run/speech-worker`,
-  heartbeat-healthcheck; по умолчанию `SPEECH_ENABLED=false`, `SPEECH_BRAIN_MODE=deterministic`,
-  `SPEECH_ENQUEUE_VOICE=false` — без LLM и без озвучки). На сервере этих сервисов и миграции
-  `0013_voice_command_runs` ещё нет; порядок деплоя, бэкапы `pre-ha`/`pre-speech`, скачивание
-  моделей и синтетический тест — [../docs/deployment.md](../docs/deployment.md), раздел 0.5.
-- **`compose.yaml`** — production-версия, синхронизированная с сервером: 8 сервисов
+  heartbeat-healthcheck; `SPEECH_ENABLED=false`, `SPEECH_BRAIN_MODE=deterministic`,
+  `SPEECH_ENQUEUE_VOICE=false` — без LLM и без озвучки, переменных `SPEECH_*` в `.env` нет).
+  Оба сервиса работают: HA running/healthy, restarts=0, RAM ~256–290 MiB, `/manifest.json` 200,
+  UI 302 на `/onboarding.html`, **онбординг не выполнен** (владелец создаёт owner сам; LAN
+  `http://192.168.1.89:8123`, VPN `http://10.77.0.2:8123`), интеграции/MQTT/устройства не
+  настраивались; `speech-worker` healthy, restarts=0, idle ~31,7 MiB, CPU 0,1%, heartbeat
+  `disabled`. Миграция `0013_voice_command_runs` применена (`schema_migrations` 0001–0013,
+  повторно — «новых миграций нет»); модели в `/srv/ai-house/models/{wake,stt}` (~255 МБ)
+  скачаны и проверены SHA-256; синтетический benchmark/негативы пройдены (тёплые 10/10 ok,
+  e2e median ~619 мс, STT median ~504 мс, `ru_maxrss` ~528 MiB; `silence`/`no_wake`/`wake_only`
+  → `no_wake`/`no_wake`/`no_speech`), записи в БД не создавались, `watch_home=false`,
+  `alice_connected=true`, `voice_messages=0` не менялись. **Обязательно заранее создавать
+  `/srv/ai-house/data/speech-worker` и `inbox` с владельцем `10001:10001`** — иначе Docker
+  создаст каталог от root, и heartbeat получит `PermissionError` (инцидент 28.12.2026
+  14:55–14:56:38 UTC, 76 warning; исправлено владельцем, heartbeat пишется). Не проверялись:
+  `SPEECH_ENABLED=true`, реальный микрофон/PipeWire/wake word на живой речи/шуме, реальное
+  воспроизведение ответа на колонке, онбординг HA; открытые minor-замечания —
+  [../docs/current-state.md](../docs/current-state.md), раздел 7. Порядок деплоя, бэкапы,
+  скачивание моделей и синтетический тест — [../docs/deployment.md](../docs/deployment.md),
+  раздел 0.5.
+- **`compose.yaml`** — production-версия, синхронизированная с сервером: 10 сервисов
   (`mosquitto`, `frigate`, `postgres`, `webchat`, `telegram-bot`, `frigate-notifier`,
-  `vision-scenarios` — сценарии камер, ADR-0010, и `voice-notifier` — голосовые
-  уведомления, ADR-0011). **`vision-scenarios` задеплоен 27.12.2026** (бэкап
+  `vision-scenarios` — сценарии камер, ADR-0010, `voice-notifier` — голосовые
+  уведомления, ADR-0011, `homeassistant` и `speech-worker` — ADR-0014). **`vision-scenarios` задеплоен 27.12.2026** (бэкап
   `pre-scenarios-20261227T150758Z`, `docker compose config -q` — OK), **`voice-notifier`
   задеплоен 28.12.2026** (бэкап `pre-voice-20261228T000318Z`, миграции 0008/0009,
   все 8 сервисов up, `webchat` healthy, хост-агент `ai-house-voice-agent` active).
@@ -89,8 +106,9 @@
   `UNIQUE NULLS NOT DISTINCT`, канал `voice`) и **0009 `alice_connection_state`**
   (ключ `alice_connected`) — 28.12.2026; **0010 `voice_messages`** (очередь озвучки ответов
   веб-чата), **0011 `conversation_messages`** (общая история диалога webchat/Telegram, ключ `main`),
-  **0012 `notification_events`** (лента доставленных уведомлений) — 28.12.2026; всего применены
-  0001–0012, повторный `migrate` — «новых миграций нет». **Миграции forward-only; откат кода зависит от
+  **0012 `notification_events`** (лента доставленных уведомлений), **0013 `voice_command_runs`**
+  (учёт запусков голосового ввода, retention 30 дней) — 28.12.2026; всего применены
+  0001–0013, повторный `migrate` — «новых миграций нет». **Миграции forward-only; откат кода зависит от
   целевого образа**: (i) откат на образ, собранный после 0004, но до 0005,
   совместим со схемой 0005, но запускать `python -m ai_house.migrate` из такого
   кода нельзя — мигратор упадёт с ошибкой unknown_in_db (в `schema_migrations`
@@ -99,7 +117,9 @@
   старый воркер ожидает удалённую таблицу `frigate_notification_deliveries`;
   (iii) откат кода с 0010–0012 совместим со схемой (только новые таблицы), но старый `migrate`
   упадёт с `unknown_in_db`; откат схемы 0010–0012 — восстановлением БД из
-  `pre-chatvoice-20261228T093753Z/postgres.sql`.
+  `pre-chatvoice-20261228T093753Z/postgres.sql`; (iv) откат кода с 0013 совместим со схемой
+  (таблица `voice_command_runs` только новая), но старый `migrate` упадёт с `unknown_in_db`;
+  откат схемы 0013 — восстановлением БД из `pre-speech-20261228T144524Z/postgres.sql`.
 - **Доставка Telegram-уведомлений frigate-notifier проверена вживую 26.12.2026**,
   включая модель эпизодов: фото в начале каждого 60-с эпизода + видео за эпизод
   (sendPhoto/sendVideo; детали — `docs/current-state.md`, раздел 7).
@@ -223,6 +243,33 @@ main-поток `living_room` (`subtype=0`, detect 1280×720), встроенн�
   лимиты WAV подняты до 120 с / 16 МиБ, таймаут воспроизведения — 180 с. Локально в
   окружении разработки docker/torch нет — проверяйте `docker compose config -q` и сборку
   на сервере.
+
+## Home Assistant и локальный голосовой ввод (задеплоено 28.12.2026)
+
+- **`homeassistant`** (в `compose.yaml`): образ `ghcr.io/home-assistant/home-assistant:2026.12.3`,
+  `network_mode: host` (8123 на всех интерфейсах хоста; наружу не публиковать, ограничивать
+  файрволом/NAT/сетью), без privileged и Docker socket, `mem_limit: 1024m`, `cpus: 1.0`,
+  `stop_grace_period: 60s`, `TZ=Europe/Moscow`, тома `/etc/localtime:ro` и
+  `/srv/ai-house/app/homeassistant:/config`, healthcheck `GET :8123/manifest.json`.
+  Конфиг на сервере — `/srv/ai-house/app/homeassistant/configuration.yaml` из
+  `homeassistant/configuration.example.yaml` (без секретов). Running/healthy, restarts=0,
+  RAM ~256–290 MiB; онбординг владельца не выполнен, интеграции/MQTT/устройства не подключены.
+- **`speech-worker`** (в `compose.yaml`): сборка `./backend` с `Dockerfile.speech`,
+  `command: python -m ai_house.speech_worker`, без портов; Python 3.13, `onnxruntime==1.32.0`,
+  `onnx-asr==0.13.0`, `numpy==2.5.5`, `soxr==1.2.0`, без torch/ffmpeg; `mem_limit: 1024m`,
+  `cpus: 1.0`, `tmpfs /tmp:64m`, тома `/srv/ai-house/models:/models:ro` и
+  `/srv/ai-house/data/speech-worker:/run/speech-worker`, heartbeat-healthcheck (start_period 120s).
+  Задеплоен выключенным: `SPEECH_ENABLED=false` (heartbeat `disabled`), `SPEECH_BRAIN_MODE=deterministic`,
+  `SPEECH_ENQUEUE_VOICE=false`; переменных `SPEECH_*` в серверном `.env` нет (дефолты кода/примера).
+  Код возвращает `healthcheck`; модели — `wake/nafanya.onnx`, `wake/melspectrogram.onnx`,
+  `wake/embedding_model.onnx`, `wake/silero_vad.onnx`, `stt/gigaam-v4-e2e-ctc-int8/{config.json,v4_ctc.int8.onnx,v4_ctc_e2e_vocab.txt}`
+  (~255 МБ, SHA-256 проверены `scripts/fetch_speech_models.sh`).
+  **Каталоги `/srv/ai-house/data/speech-worker` и `/srv/ai-house/data/speech-worker/inbox`
+  обязательно создать заранее с владельцем `10001:10001`** — иначе Docker создаст точку
+  монтирования от root, и heartbeat получит `PermissionError` (было 28.12.2026). После
+  исправления прав heartbeat пишется, контейнер healthy. Модели и globals — по
+  `infra/models/speech-models.json`; порядок включения и синтетический тест — `docs/deployment.md`,
+  раздел 0.5, замеры — `docs/hardware.md`.
 
 ## Новые переменные окружения (в `.env` на сервере)
 
