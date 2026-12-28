@@ -12,7 +12,7 @@
 
 | Файл | Назначение |
 |---|---|
-| `compose.yaml` | Production-версия compose-проекта `ai-house`: 7 задеплоенных сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier и vision-scenarios; синхронизирована с серверной версией, задеплоена 27.12.2026) + подготовленный в репозитории `voice-notifier` (ADR-0011, не задеплоен) |
+| `compose.yaml` | Production-версия compose-проекта `ai-house`: 8 задеплоенных сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier, vision-scenarios и voice-notifier; синхронизирована с серверной версией, задеплоена 28.12.2026) |
 | `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input); с 28.12.2026 синхронизирован с сервером: `living_room` — main-поток `subtype=0`, detect 2560×1440, per-camera `motion` и `objects.filters` cat/dog (зоны/переопределение `objects.track` на сервере в пример не дублируются) |
 | `mosquitto/config/mosquitto.conf` | Точная копия серверного конфига Mosquitto 2.0.23 |
 | `mosquitto/config/acl` | ACL: пользователь `frigate`, `topic readwrite frigate/#` |
@@ -21,11 +21,14 @@
 
 ## Соотношение с сервером
 
-- **`compose.yaml`** — production-версия, синхронизированная с сервером: 7 сервисов
-  (`mosquitto`, `frigate`, `postgres`, `webchat`, `telegram-bot`, `frigate-notifier` и
-  `vision-scenarios` — сценарии камер, ADR-0010). **`vision-scenarios` задеплоен
-  27.12.2026** (бэкап `pre-scenarios-20261227T150758Z`, `docker compose config -q` — OK,
-  все 7 сервисов up). 27.12.2026 `living_room` переключён на main-поток `subtype=0`
+- **`compose.yaml`** — production-версия, синхронизированная с сервером: 8 сервисов
+  (`mosquitto`, `frigate`, `postgres`, `webchat`, `telegram-bot`, `frigate-notifier`,
+  `vision-scenarios` — сценарии камер, ADR-0010, и `voice-notifier` — голосовые
+  уведомления, ADR-0011). **`vision-scenarios` задеплоен 27.12.2026** (бэкап
+  `pre-scenarios-20261227T150758Z`, `docker compose config -q` — OK), **`voice-notifier`
+  задеплоен 28.12.2026** (бэкап `pre-voice-20261228T000318Z`, миграции 0008/0009,
+  все 8 сервисов up, `webchat` healthy, хост-агент `ai-house-voice-agent` active).
+  27.12.2026 `living_room` переключён на main-поток `subtype=0`
   (1280×720; с 28.12.2026 detect 2560×1440, per-camera `motion` и `objects.filters`
   cat/dog, бэкап `pre-catdetect-20261227T230914Z`, перезапущен только `frigate`);
   бэкап переключения — `pre-main-stream-20261227T160141Z`. 27.12.2026 RTSP-медиа
@@ -45,7 +48,11 @@
   независимому ревью 26.12.2026). **Миграция `0006_camera_scenarios`** (таблицы
   `camera_scenarios`, `camera_scenario_incidents`, `camera_scenario_deliveries` для
   сценариев камер) применена на сервере 27.12.2026 (повторный `migrate` идемпотентен).
-  **Миграции forward-only; откат кода зависит от
+  **0007 `debug_logs`** (журнал отладки) — 27.12.2026; **0008 `voice_delivery_channels`**
+  (каналы доставки сценариев, `camera_scenario_deliveries`: `id` PK, nullable `chat_id`,
+  `UNIQUE NULLS NOT DISTINCT`, канал `voice`) и **0009 `alice_connection_state`**
+  (ключ `alice_connected`) — 28.12.2026; всего применены 0001–0009, повторный `migrate` —
+  «новых миграций нет». **Миграции forward-only; откат кода зависит от
   целевого образа**: (i) откат на образ, собранный после 0004, но до 0005,
   совместим со схемой 0005, но запускать `python -m ai_house.migrate` из такого
   кода нельзя — мигратор упадёт с ошибкой unknown_in_db (в `schema_migrations`
@@ -110,7 +117,7 @@ vision-модель (только для камер из `CLOUD_VISION_CAMERAS`,
 `objects.filters` cat/dog в примере синхронизированы (см. `docs/current-state.md`,
 раздел 3).
 
-## Голосовой контур: хост-агент и voice-notifier (в репозитории, НЕ задеплоено)
+## Голосовой контур: хост-агент и voice-notifier (задеплоено 28.12.2026)
 
 - **Хост-агент** `infra/voice-agent/ai-house-voice-agent.service` — systemd --user
   юнит пользователя `house`: `python3 -m ai_house.voice_agent` (stdlib-only) слушает
@@ -157,8 +164,12 @@ vision-модель (только для камер из `CLOUD_VISION_CAMERAS`,
      общим backend-кодом — `telegram-bot`/`frigate-notifier`/`vision-scenarios` —
      пересобрать/пересоздать при необходимости, если менялся их код;
      образы у сервисов отдельные `ai-house-*`).
-  **Локально Docker-сборка не проверялась** (в окружении разработки нет docker/torch) —
-  проверьте `docker compose config -q` и сборку на сервере.
+  **Задеплоено на сервер 28.12.2026:** бэкап `pre-voice-20261228T000318Z`, миграции 0008/0009
+  применены, образ `ai-house-voice-notifier` 1,65 ГБ (сборка 6m40s), 8 сервисов up,
+  `VOICE_NOTIFY_ENABLED=true`, тестовая фраза синтезирована и воспроизведена (владелец
+  подтвердил слышимость), реальный сценарий с голосом ещё не проверялся. Локально в
+  окружении разработки docker/torch нет — проверяйте `docker compose config -q` и сборку
+  на сервере.
 
 ## Новые переменные окружения (в `.env` на сервере)
 
