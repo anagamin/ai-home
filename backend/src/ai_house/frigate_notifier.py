@@ -1068,6 +1068,7 @@ class FrigateNotifier:
                 "photo",
                 delivery.chat_id,
                 datetime.fromtimestamp(self._clock(), tz=UTC),
+                caption=caption,
             )
             await self._dlog(
                 "info",
@@ -1258,6 +1259,7 @@ class FrigateNotifier:
                 "video",
                 delivery.chat_id,
                 datetime.fromtimestamp(self._clock(), tz=UTC),
+                caption=caption,
             )
             await self._dlog(
                 "info",

@@ -6,9 +6,14 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from scenario_store_contract import CONTRACT_CHECKS, ContractClock
+from scenario_store_contract import (
+    CONTRACT_CHECKS,
+    ContractClock,
+    check_delivery_notification_events,
+)
 
-from ai_house.db import DatabaseUnavailableError
+from ai_house.db import DatabaseError, DatabaseUnavailableError
+from ai_house.notification_events import InMemoryNotificationEventStore
 from ai_house.scenarios import (
     InMemoryScenarioStore,
     ScenarioDraft,
@@ -524,5 +529,45 @@ def test_inmemory_store_contract(name: str, check) -> None:
         clock = ContractClock()
         store = InMemoryScenarioStore(clock=clock)
         await check(store, clock)
+
+    run(scenario())
+
+
+def test_inmemory_delivery_notification_events_contract() -> None:
+    async def scenario() -> None:
+        clock = ContractClock()
+        events = InMemoryNotificationEventStore(clock=clock)
+        store = InMemoryScenarioStore(clock=clock, notification_events=events)
+        await check_delivery_notification_events(store, events, clock)
+
+    run(scenario())
+
+
+def test_mark_delivery_sent_event_failure_keeps_pending() -> None:
+    async def scenario() -> None:
+        event_error = DatabaseError("секрет БД")
+        events = InMemoryNotificationEventStore()
+        events._failure = event_error
+        store = InMemoryScenarioStore(clock=Clock(), notification_events=events)
+        created = await store.create_scenario(draft(actions=("telegram",)))
+        inc = await store.observe_candidate(
+            created.id, 1, "evt-1", "living_room", "indoor", "person", None, T0, 10.0
+        )
+        assert inc is not None
+        await store.mark_confirmed_with_deliveries(inc.id, "Текст", [111], T0)
+        delivery = (await store.due_deliveries(T0))[0]
+        with pytest.raises(DatabaseError):
+            await store.mark_delivery_sent(delivery.id, T0 + timedelta(seconds=1))
+        assert store._deliveries[delivery.id].status == "pending"
+        assert store._deliveries[delivery.id].sent_at is None
+        # Повтор после восстановления ленты — успешен, событие появляется.
+        events._failure = None
+        assert await events.list_recent(T0 + timedelta(seconds=1), 1, 10) == []
+        assert await store.mark_delivery_sent(
+            delivery.id, T0 + timedelta(seconds=2), delivered_text="Подпись"
+        )
+        stored = await events.list_recent(T0 + timedelta(seconds=2), 1, 10)
+        assert len(stored) == 1
+        assert stored[0].text == "Подпись"
 
     run(scenario())

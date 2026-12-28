@@ -16,6 +16,7 @@ from ai_house.voice_tts import (
     TTSTextError,
     WavTooLargeError,
     inspect_wav,
+    normalize_voice_text,
 )
 
 
@@ -266,6 +267,54 @@ def test_synthesize_save_wav_value_error_maps_to_tts_error(tmp_path: Path) -> No
     with pytest.raises(TTSError, match="ValueError"):
         synth.synthesize("Привет")
     assert list(p for p in tmp_path.iterdir() if p.name.startswith("aihouse-tts-")) == []
+
+
+def test_synthesize_default_max_text_length_is_1000(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    model = FakeSileroModel()
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=lambda path: model,
+        temp_dir=str(tmp_path),
+    )
+    text = "а" * 1000
+    wav = synth.synthesize(text)
+    assert wav[:4] == b"RIFF"
+    assert model.calls[0]["text"] == text
+    with pytest.raises(TTSTextError):
+        synth.synthesize("а" * 1001)
+
+
+# --- normalize_voice_text ---
+
+
+def test_normalize_voice_text_trims_and_keeps_short_text() -> None:
+    assert normalize_voice_text("  Привет  ", 1000) == ("Привет", False)
+    assert normalize_voice_text("Привет", 6) == ("Привет", False)
+    assert normalize_voice_text("   \n ", 1000) == ("", False)
+    assert normalize_voice_text(None, 1000) == ("", False)
+
+
+def test_normalize_voice_text_truncates_by_word_sentence_or_hard_cut() -> None:
+    # Существующий сценарий: лимит 5 без пробелов внутри окна — жёсткий срез.
+    assert normalize_voice_text("Очень длинный текст уведомления", 5) == ("Очень", True)
+    # Граница слова: последний пробел в окне.
+    assert normalize_voice_text("Очень длинный текст", 12) == ("Очень", True)
+    assert normalize_voice_text("Очень длинный текст", 13) == ("Очень длинный", True)
+    # Граница предложения приоритетнее границы слова.
+    assert normalize_voice_text("Привет. Это длинное предложение", 15) == ("Привет.", True)
+    assert normalize_voice_text("Привет! Дальше текст", 12) == ("Привет!", True)
+    # Знак без пробела после него — не граница предложения.
+    assert normalize_voice_text("версия 1.2 очень длинный текст", 12) == ("версия 1.2", True)
+    # Лимит 1000: длинный текст обрезается до <=1000 символов.
+    long_text = "Слово " * 300
+    truncated, flag = normalize_voice_text(long_text, 1000)
+    assert flag is True
+    assert len(truncated) <= 1000
+    assert long_text.startswith(truncated)
+    assert normalize_voice_text("а" * 1500, 1000) == ("а" * 1000, True)
+    with pytest.raises(ValueError):
+        normalize_voice_text("Текст", 0)
 
 
 def test_synthesize_empty_and_too_long_text(tmp_path: Path) -> None:

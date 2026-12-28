@@ -17,6 +17,7 @@ from conftest import make_settings
 from ai_house import migrate as migrate_module
 from ai_house.db import Database, DatabaseError, DatabaseNotConfiguredError
 from ai_house.migrate import apply_migrations
+from ai_house.notification_events import InMemoryNotificationEventStore
 from ai_house.notifications import (
     InMemoryNotificationStore,
     PostgresNotificationStore,
@@ -676,6 +677,88 @@ def test_failure_injection_raises_database_error() -> None:
         run(state_store.cleanup(30))
 
 
+# --- Запись в ленту уведомлений при mark_sent ---
+
+
+def test_mark_sent_records_feed_event_and_dedups_recipients() -> None:
+    events = InMemoryNotificationEventStore()
+    state_store = InMemoryNotificationStore(clock=lambda: NOW, notification_events=events)
+    started_at = 1_800_000_000.0
+    episode = run(
+        state_store.start_episode_with_photo(
+            "evt-feed", 0, "living_room", "person", started_at, (111, 222), NOW
+        )
+    )
+    caption = "Обнаружено: человек\nКамера: Зал\nВремя: 15.01.2027 08:00:00"
+    assert run(state_store.mark_sent(episode.episode_id, "photo", 111, NOW, caption=caption))
+    assert run(state_store.mark_sent(episode.episode_id, "photo", 222, NOW, caption=caption))
+    assert not run(state_store.mark_sent(episode.episode_id, "photo", 111, NOW, caption=caption))
+
+    listed = run(events.list_recent(NOW + timedelta(hours=1), 24, 10))
+    assert len(listed) == 1
+    event = listed[0]
+    assert event.dedup_key == f"frigate:{episode.episode_id}:photo:telegram"
+    assert event.source == "frigate"
+    assert event.channel == "telegram"
+    assert event.text == caption
+    assert event.camera == "living_room"
+    assert event.label == "person"
+    assert event.zone is None
+    assert event.media_kind == "photo"
+    assert event.occurred_at == datetime.fromtimestamp(started_at, tz=UTC)
+    assert event.delivered_at == NOW
+
+    run(
+        state_store.finish_episode_with_media(
+            episode.episode_id,
+            started_at + 10.0,
+            "event_ended",
+            video=True,
+            chat_ids=(111,),
+            video_next_attempt_at=NOW,
+        )
+    )
+    video_caption = "Видео: человек"
+    assert run(
+        state_store.mark_sent(episode.episode_id, "video", 111, LATER, caption=video_caption)
+    )
+    assert not run(
+        state_store.mark_sent(episode.episode_id, "video", 111, LATER, caption=video_caption)
+    )
+    listed = run(events.list_recent(LATER + timedelta(hours=1), 24, 10))
+    assert len(listed) == 2
+    assert listed[0].media_kind == "video"
+    assert listed[0].text == video_caption
+    assert listed[0].delivered_at == LATER
+    assert listed[0].dedup_key == f"frigate:{episode.episode_id}:video:telegram"
+
+
+def test_failed_retry_cancelled_do_not_write_feed_events() -> None:
+    events = InMemoryNotificationEventStore()
+    state_store = InMemoryNotificationStore(clock=lambda: NOW, notification_events=events)
+    run(state_store.start_episode_with_photo("evt-err", 0, "outdoor", "cat", 1.0, (111, 222), NOW))
+    assert run(state_store.mark_retry("evt-err:0", "photo", 111, 1, LATER, "сбой"))
+    assert run(state_store.mark_failed("evt-err:0", "photo", 222, "ошибка", 2))
+    assert run(state_store.cancel_pending_deliveries()) == 1
+    assert run(events.list_recent(NOW + timedelta(hours=1), 24, 10)) == []
+
+
+def test_mark_sent_feed_failure_keeps_delivery_pending() -> None:
+    events = InMemoryNotificationEventStore()
+    events._failure = DatabaseError("секрет БД")
+    state_store = InMemoryNotificationStore(clock=lambda: NOW, notification_events=events)
+    run(state_store.start_episode_with_photo("evt-fail", 0, "outdoor", "cat", 1.0, (111,), NOW))
+    with pytest.raises(DatabaseError):
+        run(state_store.mark_sent("evt-fail:0", "photo", 111, NOW, caption="Подпись"))
+    pending = state_store._deliveries[("evt-fail:0", "photo", 111)]
+    assert pending.status == "pending"
+    assert [item.kind for item in run(state_store.due_deliveries(NOW))] == ["photo"]
+    events._failure = None
+    assert run(state_store.mark_sent("evt-fail:0", "photo", 111, NOW, caption="Подпись"))
+    listed = run(events.list_recent(NOW + timedelta(hours=1), 24, 10))
+    assert len(listed) == 1 and listed[0].text == "Подпись"
+
+
 # --- PostgresNotificationStore без реальной БД: путь «БД не настроена» ---
 
 
@@ -772,6 +855,9 @@ async def _drop_tables(database: Database) -> None:
         await connection.execute("DROP TABLE IF EXISTS frigate_notification_deliveries")
         await connection.execute("DROP TABLE IF EXISTS frigate_notification_cursor")
         await connection.execute("DROP TABLE IF EXISTS frigate_event_receipts")
+        await connection.execute("DROP TABLE IF EXISTS voice_messages")
+        await connection.execute("DROP TABLE IF EXISTS conversation_messages")
+        await connection.execute("DROP TABLE IF EXISTS notification_events")
         await connection.execute("DROP TABLE IF EXISTS app_states")
         await connection.execute("DROP TABLE IF EXISTS schema_migrations")
 
@@ -854,12 +940,28 @@ async def _scenario(dsn: str) -> None:
         later = now + timedelta(hours=1)
         assert await state_store.mark_retry("evt-1:0", "photo", 111, 1, later, "сбой") is True
         assert await state_store.due_deliveries(now) == []
-        assert await state_store.mark_sent("evt-1:0", "photo", 222, now) is True
+        assert (
+            await state_store.mark_sent("evt-1:0", "photo", 222, now, caption="Фото кота") is True
+        )
         assert (
             await state_store.mark_failed("evt-1:0", "photo", 111, "исчерпаны попытки", 2) is True
         )
         assert await state_store.mark_sent("evt-1:0", "photo", 111, now) is False
         pool = await database.get_pool()
+        feed_row = await pool.fetchrow(
+            "SELECT dedup_key, source, channel, text, camera, label, media_kind, "
+            "occurred_at, delivered_at FROM notification_events "
+            "WHERE dedup_key = 'frigate:evt-1:0:photo:telegram'"
+        )
+        assert feed_row is not None
+        assert feed_row["source"] == "frigate"
+        assert feed_row["channel"] == "telegram"
+        assert feed_row["text"] == "Фото кота"
+        assert feed_row["camera"] == "outdoor"
+        assert feed_row["label"] == "cat"
+        assert feed_row["media_kind"] == "photo"
+        assert feed_row["occurred_at"] == datetime.fromtimestamp(1_800_000_060.0, tz=UTC)
+        assert feed_row["delivered_at"] == now
         row = await pool.fetchrow(
             "SELECT status, attempts FROM frigate_media_deliveries "
             "WHERE episode_id = 'evt-1:0' AND kind = 'photo' AND chat_id = 111"

@@ -1735,6 +1735,7 @@ class VisionScenarioWorker:
             await self._store.mark_delivery_sent(
                 delivery.id,
                 datetime.fromtimestamp(self._clock(), tz=UTC),
+                delivered_text=caption,
             )
             await self._dlog(
                 "info",

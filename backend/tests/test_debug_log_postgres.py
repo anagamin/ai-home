@@ -49,6 +49,9 @@ def _settings_from_dsn(dsn: str):
 async def _drop_debug_tables(database: Database) -> None:
     pool = await database.get_pool()
     async with pool.acquire() as connection:
+        await connection.execute("DROP TABLE IF EXISTS voice_messages")
+        await connection.execute("DROP TABLE IF EXISTS conversation_messages")
+        await connection.execute("DROP TABLE IF EXISTS notification_events")
         await connection.execute("DROP TABLE IF EXISTS debug_logs")
         await connection.execute("DROP TABLE IF EXISTS schema_migrations")
 

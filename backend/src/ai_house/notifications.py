@@ -29,6 +29,10 @@ from typing import Literal, Protocol
 import asyncpg
 
 from ai_house.db import Database, DatabaseError, db_operation
+from ai_house.notification_events import (
+    InMemoryNotificationEventStore,
+    insert_notification_event,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +140,12 @@ class NotificationStore(Protocol):
     ) -> None: ...
     async def due_deliveries(self, now: datetime, limit: int = 50) -> list[MediaDelivery]: ...
     async def mark_sent(
-        self, episode_id: str, kind: MediaKind, chat_id: int, now: datetime
+        self,
+        episode_id: str,
+        kind: MediaKind,
+        chat_id: int,
+        now: datetime,
+        caption: str | None = None,
     ) -> bool: ...
     async def mark_failed(
         self, episode_id: str, kind: MediaKind, chat_id: int, error: str, attempts: int
@@ -256,6 +265,11 @@ _MARK_SENT_SQL = """
 UPDATE frigate_media_deliveries
 SET status = 'sent', sent_at = $4, last_error = NULL
 WHERE episode_id = $1 AND kind = $2 AND chat_id = $3 AND status = 'pending'
+"""
+_SELECT_EPISODE_EVENT_DATA_SQL = """
+SELECT camera, label, to_timestamp(started_at) AS started_at
+FROM frigate_event_episodes
+WHERE episode_id = $1
 """
 _MARK_FAILED_SQL = """
 UPDATE frigate_media_deliveries
@@ -540,12 +554,40 @@ class PostgresNotificationStore:
         return [_row_to_delivery(row) for row in rows]
 
     async def mark_sent(
-        self, episode_id: str, kind: MediaKind, chat_id: int, now: datetime
+        self,
+        episode_id: str,
+        kind: MediaKind,
+        chat_id: int,
+        now: datetime,
+        caption: str | None = None,
     ) -> bool:
         async with db_operation("отметка доставки sent"):
             pool = await self._database.get_pool()
-            status = await pool.execute(_MARK_SENT_SQL, episode_id, kind, chat_id, now)
-        return _rowcount(status) > 0
+            async with pool.acquire() as connection:
+                async with connection.transaction():
+                    status = await connection.execute(
+                        _MARK_SENT_SQL, episode_id, kind, chat_id, now
+                    )
+                    if _rowcount(status) == 0:
+                        return False
+                    episode = await connection.fetchrow(_SELECT_EPISODE_EVENT_DATA_SQL, episode_id)
+                    if episode is None:  # pragma: no cover - FK гарантирует строку
+                        raise DatabaseError(f"эпизод {episode_id} не найден для события доставки")
+                    text = caption if caption else f"{episode['label']} — {episode['camera']}"
+                    await insert_notification_event(
+                        connection,
+                        dedup_key=f"frigate:{episode_id}:{kind}:telegram",
+                        source="frigate",
+                        channel="telegram",
+                        text=text,
+                        camera=episode["camera"],
+                        zone=None,
+                        label=episode["label"],
+                        media_kind=kind,
+                        occurred_at=episode["started_at"],
+                        delivered_at=now,
+                    )
+        return True
 
     async def mark_failed(
         self, episode_id: str, kind: MediaKind, chat_id: int, error: str, attempts: int
@@ -684,6 +726,7 @@ class InMemoryNotificationStore:
         *,
         failure: DatabaseError | None = None,
         clock: Callable[[], datetime] | None = None,
+        notification_events: InMemoryNotificationEventStore | None = None,
     ) -> None:
         self._cursor: float | None = None
         self._receipts: dict[str, _ReceiptRow] = {}
@@ -691,6 +734,13 @@ class InMemoryNotificationStore:
         self._deliveries: dict[tuple[str, MediaKind, int], MediaDelivery] = {}
         self._failure = failure
         self._clock = clock or (lambda: datetime.now(tz=UTC))
+        self._notification_events = notification_events or InMemoryNotificationEventStore(
+            clock=self._clock
+        )
+
+    @property
+    def notification_events(self) -> InMemoryNotificationEventStore:
+        return self._notification_events
 
     def _raise_failure(self) -> None:
         if self._failure is not None:
@@ -966,13 +1016,35 @@ class InMemoryNotificationStore:
         return due[:limit]
 
     async def mark_sent(
-        self, episode_id: str, kind: MediaKind, chat_id: int, now: datetime
+        self,
+        episode_id: str,
+        kind: MediaKind,
+        chat_id: int,
+        now: datetime,
+        caption: str | None = None,
     ) -> bool:
         self._raise_failure()
         key = (episode_id, kind, chat_id)
         delivery = self._deliveries.get(key)
         if delivery is None or delivery.status != "pending":
             return False
+        episode = self._episodes.get(episode_id)
+        if episode is None:
+            raise DatabaseError(f"эпизод {episode_id} не найден для события доставки")
+        text = caption if caption else f"{episode.label} — {episode.camera}"
+        # Запись в ленту идёт до смены статуса: сбой ленты оставляет pending.
+        self._notification_events.record_event(
+            dedup_key=f"frigate:{episode_id}:{kind}:telegram",
+            source="frigate",
+            channel="telegram",
+            text=text,
+            camera=episode.camera,
+            zone=None,
+            label=episode.label,
+            media_kind=kind,
+            occurred_at=datetime.fromtimestamp(episode.started_at, tz=UTC),
+            delivered_at=now,
+        )
         self._deliveries[key] = replace(delivery, status="sent", sent_at=now, last_error=None)
         return True
 

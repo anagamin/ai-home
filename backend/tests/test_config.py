@@ -79,6 +79,49 @@ def test_llm_max_tokens_validation() -> None:
         assert settings_from({"LLM_MAX_TOKENS": raw}).llm_max_tokens == int(raw)
 
 
+def test_llm_system_prompt_extra_defaults_empty() -> None:
+    assert settings_from({}).llm_system_prompt_extra == ""
+    assert settings_from({"LLM_SYSTEM_PROMPT_EXTRA": ""}).llm_system_prompt_extra == ""
+    assert settings_from({"LLM_SYSTEM_PROMPT_EXTRA": "  \n\t  "}).llm_system_prompt_extra == ""
+
+
+def test_llm_system_prompt_extra_trims_edges_keeps_inner_whitespace() -> None:
+    settings = settings_from({"LLM_SYSTEM_PROMPT_EXTRA": "  Первая строка\n\tВторая строка  \n"})
+    assert settings.llm_system_prompt_extra == "Первая строка\n\tВторая строка"
+
+
+def test_llm_system_prompt_extra_length_limit() -> None:
+    value = "а" * 4000
+    assert settings_from({"LLM_SYSTEM_PROMPT_EXTRA": f" {value} "}).llm_system_prompt_extra == value
+    too_long = "б" * 4001
+    with pytest.raises(SettingsError, match="LLM_SYSTEM_PROMPT_EXTRA") as exc_info:
+        settings_from({"LLM_SYSTEM_PROMPT_EXTRA": too_long})
+    assert too_long not in str(exc_info.value)
+    assert "б" * 20 not in str(exc_info.value)
+
+
+def test_llm_system_prompt_extra_forbids_control_chars_without_leak() -> None:
+    for raw in (
+        "секретный\x00-текст",
+        "секретный\r-текст",
+        "секретный\x0b-текст",
+        "секретный\x1b-текст",
+        "секретный\x7f-текст",
+        "секретный-текст\r",
+    ):
+        with pytest.raises(SettingsError, match="LLM_SYSTEM_PROMPT_EXTRA") as exc_info:
+            settings_from({"LLM_SYSTEM_PROMPT_EXTRA": raw})
+        assert "секретный-текст" not in str(exc_info.value)
+
+
+def test_llm_system_prompt_extra_crlf_error_is_clear_without_leak() -> None:
+    raw = "секретная строка\r\nвторая"
+    with pytest.raises(SettingsError, match="управляющие символы") as exc_info:
+        settings_from({"LLM_SYSTEM_PROMPT_EXTRA": raw})
+    assert "секретная строка" not in str(exc_info.value)
+    assert "вторая" not in str(exc_info.value)
+
+
 def test_cloud_vision_cameras_parse() -> None:
     settings = settings_from({"CLOUD_VISION_CAMERAS": "living_room,outdoor"})
     assert settings.cloud_vision_cameras == frozenset({"living_room", "outdoor"})
@@ -549,6 +592,34 @@ def test_debug_log_retention_validation() -> None:
             settings_from({"DEBUG_LOG_RETENTION_DAYS": raw})
 
 
+def test_conversation_retention_defaults_and_validation() -> None:
+    assert settings_from({}).conversation_retention_days == 30
+    assert settings_from({"CONVERSATION_RETENTION_DAYS": "1"}).conversation_retention_days == 1
+    assert settings_from({"CONVERSATION_RETENTION_DAYS": "365"}).conversation_retention_days == 365
+    for raw in ("abc", "0", "-1", "366", "1.5"):
+        with pytest.raises(SettingsError, match="CONVERSATION_RETENTION_DAYS"):
+            settings_from({"CONVERSATION_RETENTION_DAYS": raw})
+
+
+def test_notification_events_retention_defaults_and_validation() -> None:
+    assert settings_from({}).notification_events_retention_days == 30
+    assert (
+        settings_from(
+            {"NOTIFICATION_EVENTS_RETENTION_DAYS": "1"}
+        ).notification_events_retention_days
+        == 1
+    )
+    assert (
+        settings_from(
+            {"NOTIFICATION_EVENTS_RETENTION_DAYS": "365"}
+        ).notification_events_retention_days
+        == 365
+    )
+    for raw in ("abc", "0", "-1", "366", "1.5"):
+        with pytest.raises(SettingsError, match="NOTIFICATION_EVENTS_RETENTION_DAYS"):
+            settings_from({"NOTIFICATION_EVENTS_RETENTION_DAYS": raw})
+
+
 # --- Голосовой хост-агент (voice_client) ---
 
 
@@ -557,7 +628,7 @@ def test_voice_agent_defaults() -> None:
     assert settings.voice_agent_socket == "/run/voice-agent/agent.sock"
     assert settings.voice_agent_token == ""
     assert settings.voice_agent_timeout_seconds == 45.0
-    assert settings.voice_agent_play_timeout_seconds == 120.0
+    assert settings.voice_agent_play_timeout_seconds == 180.0
 
 
 def test_voice_agent_custom_values() -> None:
@@ -631,10 +702,13 @@ def test_voice_notify_defaults() -> None:
     assert settings.voice_tts_sample_rate == 48000
     assert settings.voice_tts_threads == 1
     assert settings.voice_tts_max_text_length == 500
+    assert settings.voice_chat_max_text_length == 1000
     assert settings.voice_delivery_max_attempts == 5
     assert settings.voice_delivery_max_age_seconds == 300.0
+    assert settings.voice_chat_max_age_seconds == 120.0
+    assert settings.voice_message_retention_days == 30
     assert settings.voice_max_wav_bytes == 10 * 1024 * 1024
-    assert settings.voice_max_wav_duration_seconds == 60.0
+    assert settings.voice_max_wav_duration_seconds == 120.0
 
 
 def test_voice_notify_custom_values_and_mac_normalized() -> None:
@@ -650,8 +724,11 @@ def test_voice_notify_custom_values_and_mac_normalized() -> None:
             "VOICE_TTS_SAMPLE_RATE": "24000",
             "VOICE_TTS_THREADS": "4",
             "VOICE_TTS_MAX_TEXT_LENGTH": "200",
+            "VOICE_CHAT_MAX_TEXT_LENGTH": "750",
             "VOICE_DELIVERY_MAX_ATTEMPTS": "3",
             "VOICE_DELIVERY_MAX_AGE_SECONDS": "60",
+            "VOICE_CHAT_MAX_AGE_SECONDS": "90",
+            "VOICE_MESSAGE_RETENTION_DAYS": "14",
             "VOICE_MAX_WAV_BYTES": "2048",
             "VOICE_MAX_WAV_DURATION_SECONDS": "5.5",
         }
@@ -665,8 +742,11 @@ def test_voice_notify_custom_values_and_mac_normalized() -> None:
     assert settings.voice_tts_sample_rate == 24000
     assert settings.voice_tts_threads == 4
     assert settings.voice_tts_max_text_length == 200
+    assert settings.voice_chat_max_text_length == 750
     assert settings.voice_delivery_max_attempts == 3
     assert settings.voice_delivery_max_age_seconds == 60.0
+    assert settings.voice_chat_max_age_seconds == 90.0
+    assert settings.voice_message_retention_days == 14
     assert settings.voice_max_wav_bytes == 2048
     assert settings.voice_max_wav_duration_seconds == 5.5
 
@@ -721,12 +801,38 @@ def test_voice_notify_validation_ranges_and_formats() -> None:
     for raw in ("0", "5001", "abc"):
         with pytest.raises(SettingsError, match="VOICE_TTS_MAX_TEXT_LENGTH"):
             settings_from({"VOICE_TTS_MAX_TEXT_LENGTH": raw})
+    for raw in ("0", "5001", "abc"):
+        with pytest.raises(SettingsError, match="VOICE_CHAT_MAX_TEXT_LENGTH"):
+            settings_from({"VOICE_CHAT_MAX_TEXT_LENGTH": raw})
+    for raw in ("1", "5000"):
+        assert settings_from({"VOICE_CHAT_MAX_TEXT_LENGTH": raw}).voice_chat_max_text_length == int(
+            raw
+        )
+    # Серверный .env с VOICE_TTS_MAX_TEXT_LENGTH=500 валиден: лимит чата отдельный
+    # и не требует voice_tts_max_text_length >= voice_chat_max_text_length.
+    server_like = settings_from({"VOICE_TTS_MAX_TEXT_LENGTH": "500"})
+    assert server_like.voice_tts_max_text_length == 500
+    assert server_like.voice_chat_max_text_length == 1000
     for raw in ("0", "21", "abc"):
         with pytest.raises(SettingsError, match="VOICE_DELIVERY_MAX_ATTEMPTS"):
             settings_from({"VOICE_DELIVERY_MAX_ATTEMPTS": raw})
     for raw in ("9", "86401", "abc", "nan"):
         with pytest.raises(SettingsError, match="VOICE_DELIVERY_MAX_AGE_SECONDS"):
             settings_from({"VOICE_DELIVERY_MAX_AGE_SECONDS": raw})
+    for raw in ("9", "601", "abc", "nan"):
+        with pytest.raises(SettingsError, match="VOICE_CHAT_MAX_AGE_SECONDS"):
+            settings_from({"VOICE_CHAT_MAX_AGE_SECONDS": raw})
+    for raw in ("0", "366", "abc"):
+        with pytest.raises(SettingsError, match="VOICE_MESSAGE_RETENTION_DAYS"):
+            settings_from({"VOICE_MESSAGE_RETENTION_DAYS": raw})
+    for raw in ("10", "600"):
+        assert settings_from(
+            {"VOICE_CHAT_MAX_AGE_SECONDS": raw}
+        ).voice_chat_max_age_seconds == float(raw)
+    for raw in ("1", "365"):
+        assert settings_from(
+            {"VOICE_MESSAGE_RETENTION_DAYS": raw}
+        ).voice_message_retention_days == int(raw)
     for raw in ("1023", "104857601", "0", "abc"):
         with pytest.raises(SettingsError, match="VOICE_MAX_WAV_BYTES"):
             settings_from({"VOICE_MAX_WAV_BYTES": raw})
@@ -756,6 +862,9 @@ def test_env_example_is_valid_for_webchat_vision_and_migrate() -> None:
         key, value = stripped.split("=", 1)
         env[key.strip()] = value.strip()
     assert env["VOICE_NOTIFY_ENABLED"] == "false"
+    assert env["LLM_SYSTEM_PROMPT_EXTRA"] == ""
+    assert env["VOICE_TTS_MAX_TEXT_LENGTH"] == "500"
+    assert env["VOICE_CHAT_MAX_TEXT_LENGTH"] == "1000"
     settings = Settings.from_env(env)
     assert settings.voice_notify_enabled is False
     assert settings.voice_agent_token == ""
@@ -763,6 +872,12 @@ def test_env_example_is_valid_for_webchat_vision_and_migrate() -> None:
     # Общие настройки (webchat/vision/migrate) загружаются без ошибок.
     assert settings.house_timezone == ZoneInfo("Europe/Moscow")
     assert settings.postgres_password == ""
+    assert settings.llm_system_prompt_extra == ""
+    assert settings.conversation_retention_days == 30
+    assert settings.voice_tts_max_text_length == 500
+    assert settings.voice_chat_max_text_length == 1000
+    assert settings.voice_chat_max_age_seconds == 120.0
+    assert settings.voice_message_retention_days == 30
 
 
 def test_voice_enabled_missing_token_error_does_not_leak_value() -> None:

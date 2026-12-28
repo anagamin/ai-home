@@ -10,8 +10,15 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
-from ai_house.scenarios import ScenarioDraft, ScenarioStore
+from ai_house.notification_events import NotificationEventStore
+from ai_house.scenarios import (
+    ScenarioDelivery,
+    ScenarioDraft,
+    ScenarioIncident,
+    ScenarioStore,
+)
 
 BASE = datetime(2026, 12, 27, 10, 0, 0, tzinfo=UTC)
 
@@ -450,6 +457,171 @@ async def check_delete_parallel_reach_dwell(store: ScenarioStore, clock: Contrac
             assert reach_result.status in ("dwelling", "cancelled")
         assert await store.get_scenario(created.id) is None
         assert await store.get_incident(inc.id) is None
+
+
+async def _confirm_and_due(
+    store: ScenarioStore,
+    *,
+    scenario_name: str,
+    actions: tuple[Literal["telegram", "voice"], ...],
+    event_id: str,
+    message: str,
+    chat_ids: list[int],
+    at: datetime,
+) -> tuple[ScenarioIncident, list[ScenarioDelivery]]:
+    scenario = await store.create_scenario(
+        draft(name=scenario_name, actions=actions, cooldown_seconds=0.0)
+    )
+    inc = await store.observe_candidate(
+        scenario.id,
+        1,
+        event_id,
+        "living_room",
+        "indoor",
+        "person",
+        None,
+        BASE,
+        10.0,
+    )
+    assert inc is not None
+    confirmed = await store.mark_confirmed_with_deliveries(inc.id, message, chat_ids, at)
+    assert confirmed is not None and confirmed.status == "confirmed"
+    due = [
+        delivery for delivery in await store.due_deliveries(at) if delivery.incident_id == inc.id
+    ]
+    return inc, due
+
+
+async def check_delivery_notification_events(
+    store: ScenarioStore,
+    events: NotificationEventStore,
+    clock: ContractClock,
+) -> None:
+    # Оба канала + несколько Telegram-получателей → одна запись на инцидент;
+    # канал и текст фиксируются первой успешной доставкой.
+    inc, due = await _confirm_and_due(
+        store,
+        scenario_name="События ленты",
+        actions=("telegram", "voice"),
+        event_id="evt-feed-1",
+        message="Исходный текст",
+        chat_ids=[111, 222],
+        at=BASE + timedelta(seconds=1),
+    )
+    telegram = [delivery for delivery in due if delivery.channel == "telegram"]
+    voice = next(delivery for delivery in due if delivery.channel == "voice")
+    assert len(telegram) == 2
+    for delivery in telegram:
+        assert (
+            await store.mark_delivery_sent(
+                delivery.id,
+                BASE + timedelta(seconds=3),
+                delivered_text="Подпись Telegram",
+            )
+            is True
+        )
+    assert (
+        await store.mark_delivery_sent(
+            voice.id,
+            BASE + timedelta(seconds=4),
+            delivered_text="Озвученный текст",
+        )
+        is True
+    )
+    assert await store.mark_delivery_sent(voice.id, BASE + timedelta(seconds=5), "Повтор") is False
+
+    listed = await events.list_recent(BASE + timedelta(hours=1), 24, 20)
+    incident_events = [event for event in listed if event.dedup_key == f"scenario:{inc.id}"]
+    assert len(incident_events) == 1
+    event = incident_events[0]
+    assert event.source == "scenario"
+    assert event.channel == "telegram"  # канал первой успешной доставки
+    assert event.text == "Подпись Telegram"
+    assert (event.camera, event.zone, event.label) == ("living_room", "indoor", "person")
+    assert event.media_kind is None
+    assert event.occurred_at == inc.first_seen_at
+    assert event.delivered_at == BASE + timedelta(seconds=3)
+    # Записей по второму каналу/другим получателям нет.
+    assert not [ev for ev in listed if ev.dedup_key.startswith(f"scenario:{inc.id}:")]
+
+    # Только voice → одна запись с channel=voice и озвученным текстом.
+    inc_voice, due_voice = await _confirm_and_due(
+        store,
+        scenario_name="Только голос",
+        actions=("voice",),
+        event_id="evt-feed-voice",
+        message="Только голос",
+        chat_ids=[],
+        at=BASE + timedelta(seconds=1),
+    )
+    assert [delivery.channel for delivery in due_voice] == ["voice"]
+    assert (
+        await store.mark_delivery_sent(due_voice[0].id, BASE + timedelta(seconds=6), "Озвучено")
+        is True
+    )
+    listed = await events.list_recent(BASE + timedelta(hours=1), 24, 20)
+    voice_events = [event for event in listed if event.dedup_key == f"scenario:{inc_voice.id}"]
+    assert len(voice_events) == 1
+    assert voice_events[0].channel == "voice"
+    assert voice_events[0].text == "Озвучено"
+    assert voice_events[0].delivered_at == BASE + timedelta(seconds=6)
+
+    # Только telegram + несколько получателей → одна запись с channel=telegram.
+    inc_tg, due_tg = await _confirm_and_due(
+        store,
+        scenario_name="Только Telegram",
+        actions=("telegram",),
+        event_id="evt-feed-tg",
+        message="Только Telegram",
+        chat_ids=[333, 444],
+        at=BASE + timedelta(seconds=1),
+    )
+    assert [delivery.channel for delivery in due_tg] == ["telegram", "telegram"]
+    for delivery in due_tg:
+        assert (
+            await store.mark_delivery_sent(
+                delivery.id,
+                BASE + timedelta(seconds=7),
+                delivered_text="Подпись всем",
+            )
+            is True
+        )
+    listed = await events.list_recent(BASE + timedelta(hours=1), 24, 20)
+    tg_events = [event for event in listed if event.dedup_key == f"scenario:{inc_tg.id}"]
+    assert len(tg_events) == 1
+    assert tg_events[0].channel == "telegram"
+    assert tg_events[0].text == "Подпись всем"
+
+    # failed/cancelled/retry событий не создают.
+    failed_scenario = await store.create_scenario(
+        draft(name="Ошибки", actions=("telegram",), cooldown_seconds=0.0)
+    )
+    inc_failed = await store.observe_candidate(
+        failed_scenario.id,
+        1,
+        "evt-feed-2",
+        "living_room",
+        "indoor",
+        "person",
+        None,
+        BASE,
+        10.0,
+    )
+    assert inc_failed is not None
+    await store.mark_confirmed_with_deliveries(
+        inc_failed.id, "Ошибка", [111], BASE + timedelta(seconds=1)
+    )
+    failed_due = [
+        delivery
+        for delivery in await store.due_deliveries(BASE + timedelta(seconds=1))
+        if delivery.incident_id == inc_failed.id
+    ]
+    assert len(failed_due) == 1
+    assert await store.mark_delivery_retry(failed_due[0].id, 1, BASE + timedelta(seconds=2), "x")
+    assert await store.mark_delivery_failed(failed_due[0].id, "x", 2)
+    assert await store.mark_delivery_sent(failed_due[0].id, BASE + timedelta(seconds=8)) is False
+    after = await events.list_recent(BASE + timedelta(hours=1), 24, 20)
+    assert not [event for event in after if event.dedup_key == f"scenario:{inc_failed.id}"]
 
 
 CONTRACT_CHECKS = (

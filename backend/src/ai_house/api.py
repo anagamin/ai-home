@@ -9,18 +9,31 @@ import secrets
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    StrictBool,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from ai_house.brain import answer_with_ai
 from ai_house.config import Settings
-from ai_house.conversations import ConversationStore
+from ai_house.conversations import (
+    MAIN_CONVERSATION_KEY,
+    ConversationStore,
+    PostgresConversationStore,
+)
 from ai_house.db import Database, DatabaseError
 from ai_house.debug_log import (
     DEBUG_LOG_SOURCE_PATTERN,
@@ -41,6 +54,10 @@ from ai_house.frigate import (
 )
 from ai_house.intents import CAMERA_TITLES
 from ai_house.llm import AIProvider, DeepSeekProvider
+from ai_house.notification_events import (
+    NotificationEventStore,
+    PostgresNotificationEventStore,
+)
 from ai_house.scenarios import (
     DELIVERY_CHANNELS,
     CameraScenario,
@@ -66,6 +83,11 @@ from ai_house.voice_client import (
     VoiceAgentProtocolError,
     VoiceAgentUnavailableError,
 )
+from ai_house.voice_messages import (
+    PostgresVoiceMessageStore,
+    VoiceMessageStore,
+)
+from ai_house.voice_tts import normalize_voice_text
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +109,10 @@ _ACTION_UNSUPPORTED_MESSAGE = "Пока поддерживается тольк�
 _DEBUG_LOG_UNAVAILABLE_DETAIL = "Журнал отладки недоступен"
 _DEBUG_LOG_CLEANUP_INTERVAL_SECONDS = 3600.0
 _DEBUG_LOG_CLEANUP_TIMEOUT_SECONDS = 10.0
+_CONVERSATION_CLEANUP_INTERVAL_SECONDS = 3600.0
+_CONVERSATION_CLEANUP_TIMEOUT_SECONDS = 10.0
+_NOTIFICATION_EVENTS_CLEANUP_INTERVAL_SECONDS = 3600.0
+_NOTIFICATION_EVENTS_CLEANUP_TIMEOUT_SECONDS = 10.0
 _DEBUG_LOG_DEFAULT_LIMIT = 100
 _DEBUG_LOG_MAX_LIMIT = 200
 _VOICE_AGENT_UNAVAILABLE_DETAIL = "Голосовой агент недоступен"
@@ -111,13 +137,32 @@ class ChatRequest(BaseModel):
         default=None,
         max_length=64,
         pattern=r"^[A-Za-z0-9_-]+$",
-        description="Идентификатор диалога для истории (опционально).",
+        description="Устаревшее поле (валидируется для совместимости, игнорируется): "
+        "история общая для webchat и Telegram.",
     )
+    speak: StrictBool = False
+
+
+class VoiceResponse(BaseModel):
+    """Результат постановки ответа ассистента в очередь озвучки."""
+
+    status: Literal["queued", "enqueue_failed", "disabled", "not_applicable"]
+    message_id: UUID | None = None
+    truncated: bool | None = None
 
 
 class ChatResponse(BaseModel):
     reply: str
     status: Literal["ok", "partial", "error"]
+    voice: VoiceResponse | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        # Без speak=true поле voice в JSON не попадает (прежний формат ответа).
+        data = handler(self)
+        if data.get("voice") is None:
+            data.pop("voice", None)
+        return data
 
 
 class StateItem(BaseModel):
@@ -348,6 +393,57 @@ async def _debug_log_cleanup_loop(store: DebugLogStore, retention_days: int) -> 
         await asyncio.sleep(_DEBUG_LOG_CLEANUP_INTERVAL_SECONDS)
 
 
+async def _conversation_cleanup_loop(store: ConversationStore, retention_days: int) -> None:
+    """Фоновая очистка истории диалогов при старте и раз в час; ошибки в stdout."""
+    while True:
+        try:
+            removed = await asyncio.wait_for(
+                store.cleanup(retention_days, datetime.now(tz=UTC)),
+                timeout=_CONVERSATION_CLEANUP_TIMEOUT_SECONDS,
+            )
+            if removed:
+                logger.info(
+                    "История диалогов: удалено сообщений старше %s дней: %s",
+                    retention_days,
+                    removed,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # очистка не должна ломать API
+            print(
+                f"[conversations] очистка истории диалогов не удалась ({type(exc).__name__})",
+                flush=True,
+            )
+        await asyncio.sleep(_CONVERSATION_CLEANUP_INTERVAL_SECONDS)
+
+
+async def _notification_events_cleanup_loop(
+    store: NotificationEventStore, retention_days: int
+) -> None:
+    """Фоновая очистка ленты уведомлений при старте и раз в час; ошибки в stdout."""
+    while True:
+        try:
+            removed = await asyncio.wait_for(
+                store.cleanup(retention_days, datetime.now(tz=UTC)),
+                timeout=_NOTIFICATION_EVENTS_CLEANUP_TIMEOUT_SECONDS,
+            )
+            if removed:
+                logger.info(
+                    "Лента уведомлений: удалено записей старше %s дней: %s",
+                    retention_days,
+                    removed,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # очистка не должна ломать API
+            print(
+                f"[notification_events] очистка ленты уведомлений не удалась "
+                f"({type(exc).__name__})",
+                flush=True,
+            )
+        await asyncio.sleep(_NOTIFICATION_EVENTS_CLEANUP_INTERVAL_SECONDS)
+
+
 def _iso_or_none(value: datetime | None) -> str | None:
     return None if value is None else value.isoformat()
 
@@ -433,16 +529,20 @@ def create_app(
     scenarios: ScenarioStore | None = None,
     debug_logs: DebugLogStore | None = None,
     voice_agent: VoiceAgentGateway | None = None,
+    voice_messages: VoiceMessageStore | None = None,
+    notification_events: NotificationEventStore | None = None,
 ) -> FastAPI:
     """Создаёт приложение веб-чата.
 
-    settings, frigate, ai, conversations, states, scenarios, debug_logs и
-    voice_agent можно подставить явно (тесты). По умолчанию: настройки из
-    окружения; FrigateClient, VoiceAgentClient (UDS) и — при непустом
-    LLM_API_KEY — DeepSeekProvider (закрываются в lifespan); история — новый
-    ConversationStore в памяти; состояния, сценарии и журнал отладки —
-    Postgres-хранилища с ленивым подключением (пул по первому обращению,
-    закрывается в lifespan).
+    settings, frigate, ai, conversations, states, scenarios, debug_logs,
+    voice_agent, voice_messages и notification_events можно подставить явно
+    (тесты). По умолчанию: настройки из окружения; FrigateClient,
+    VoiceAgentClient (UDS) и — при непустом LLM_API_KEY — DeepSeekProvider
+    (закрываются в lifespan); история, состояния, сценарии, журнал отладки,
+    очередь голосовых сообщений и лента уведомлений — Postgres-хранилища с
+    ленивым подключением (пул по первому обращению, закрывается в lifespan).
+    Скрытого fallback на InMemory нет: InMemory-хранилище — только явная
+    инъекция в тестах.
     """
     app_settings = settings if settings is not None else Settings.from_env()
     own_frigate: FrigateClient | None = None
@@ -465,11 +565,23 @@ def create_app(
         )
         ai_provider = own_ai
 
-    store = ConversationStore() if conversations is None else conversations
-
     own_database: Database | None = None
-    if states is None or scenarios is None or debug_logs is None:
+    if (
+        states is None
+        or scenarios is None
+        or debug_logs is None
+        or conversations is None
+        or voice_messages is None
+        or notification_events is None
+    ):
         own_database = Database(app_settings)
+    conversation_store: ConversationStore
+    if conversations is None:
+        if own_database is None:  # pragma: no cover - защита инварианта
+            raise RuntimeError("хранилище истории диалогов недоступно")
+        conversation_store = PostgresConversationStore(own_database)
+    else:
+        conversation_store = conversations
     state_store: StateStore
     if states is None:
         if own_database is None:  # pragma: no cover - защита инварианта
@@ -491,6 +603,20 @@ def create_app(
         debug_log_store = PostgresDebugLogStore(own_database)
     else:
         debug_log_store = debug_logs
+    voice_message_store: VoiceMessageStore
+    if voice_messages is None:
+        if own_database is None:  # pragma: no cover - защита инварианта
+            raise RuntimeError("хранилище голосовых сообщений недоступно")
+        voice_message_store = PostgresVoiceMessageStore(own_database)
+    else:
+        voice_message_store = voice_messages
+    notification_event_store: NotificationEventStore
+    if notification_events is None:
+        if own_database is None:  # pragma: no cover - защита инварианта
+            raise RuntimeError("хранилище ленты уведомлений недоступно")
+        notification_event_store = PostgresNotificationEventStore(own_database)
+    else:
+        notification_event_store = notification_events
     debug_logger = DebugLogger(debug_log_store, "webchat")
     own_voice_agent: VoiceAgentClient | None = None
     if voice_agent is None:
@@ -521,15 +647,32 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        cleanup_task: asyncio.Task[None] | None = None
+        cleanup_tasks: list[asyncio.Task[None]] = []
         if debug_log_store is not None:
-            cleanup_task = asyncio.create_task(
-                _debug_log_cleanup_loop(debug_log_store, app_settings.debug_log_retention_days)
+            cleanup_tasks.append(
+                asyncio.create_task(
+                    _debug_log_cleanup_loop(debug_log_store, app_settings.debug_log_retention_days)
+                )
             )
+        cleanup_tasks.append(
+            asyncio.create_task(
+                _conversation_cleanup_loop(
+                    conversation_store, app_settings.conversation_retention_days
+                )
+            )
+        )
+        cleanup_tasks.append(
+            asyncio.create_task(
+                _notification_events_cleanup_loop(
+                    notification_event_store,
+                    app_settings.notification_events_retention_days,
+                )
+            )
+        )
         try:
             yield
         finally:
-            if cleanup_task is not None:
+            for cleanup_task in cleanup_tasks:
                 cleanup_task.cancel()
                 try:
                     await cleanup_task
@@ -721,16 +864,64 @@ def create_app(
 
     @app.post("/api/chat")
     async def chat(body: ChatRequest, _: None = Depends(require_auth)) -> ChatResponse:
+        # conversation_id оставлен для совместимости и игнорируется: история общая.
         answer = await answer_with_ai(
             body.text,
-            body.conversation_id,
+            MAIN_CONVERSATION_KEY,
             app_settings,
             camera_gateway,
             ai_provider,
-            store,
+            conversation_store,
             state_store,
+            notifications=notification_event_store,
         )
-        return ChatResponse(reply=answer.reply, status=answer.status)
+        if not body.speak:
+            return ChatResponse(reply=answer.reply, status=answer.status)
+        # Озвучиваются только ответы ассистента со статусом ok/partial.
+        if answer.status == "error" or not answer.reply.strip():
+            return ChatResponse(
+                reply=answer.reply,
+                status=answer.status,
+                voice=VoiceResponse(status="not_applicable"),
+            )
+        if not app_settings.voice_notify_enabled:
+            return ChatResponse(
+                reply=answer.reply,
+                status=answer.status,
+                voice=VoiceResponse(status="disabled"),
+            )
+        text, truncated = normalize_voice_text(
+            answer.reply, app_settings.voice_chat_max_text_length
+        )
+        if not text:
+            return ChatResponse(
+                reply=answer.reply,
+                status=answer.status,
+                voice=VoiceResponse(status="not_applicable"),
+            )
+        try:
+            message = await voice_message_store.enqueue("webchat", text, datetime.now(tz=UTC))
+        except DatabaseError as exc:
+            logger.warning("Не удалось поставить озвучку ответа в очередь (%s)", type(exc).__name__)
+            await debug_logger.warning(
+                "chat_voice_enqueue_failed",
+                details={
+                    "voice_status": "enqueue_failed",
+                    "error_type": type(exc).__name__,
+                    "truncated": truncated,
+                },
+                dedup_key=f"chat_voice_enqueue:{type(exc).__name__}",
+            )
+            return ChatResponse(
+                reply=answer.reply,
+                status=answer.status,
+                voice=VoiceResponse(status="enqueue_failed", message_id=None, truncated=truncated),
+            )
+        return ChatResponse(
+            reply=answer.reply,
+            status=answer.status,
+            voice=VoiceResponse(status="queued", message_id=message.id, truncated=truncated),
+        )
 
     @app.get("/api/states")
     async def list_states(_: None = Depends(require_auth)) -> StatesResponse:

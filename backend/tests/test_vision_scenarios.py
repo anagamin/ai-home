@@ -1157,6 +1157,32 @@ def test_worker_delivery_caption_truncated_to_telegram_limit() -> None:
     assert all(caption.endswith("...") for _, _, caption in env.telegram.sent_photos)
 
 
+def test_worker_delivery_event_uses_actual_truncated_caption() -> None:
+    env = Env(events=[scenario_event()])
+    scenario = env.scenario(
+        name="и" * 100,
+        dwell_seconds=1.0,
+        notification_template="я" * 1000 + " {name}",
+    )
+    env.run_cycle()
+    env.clock.advance(1)
+    env.run_cycle()
+    assert len(env.telegram.sent_photos) == 2
+    caption = env.telegram.sent_photos[0][2]
+    listed = asyncio.run(
+        env.store.notification_events.list_recent(env.clock.dt() + timedelta(hours=1), 24, 10)
+    )
+    assert len(listed) == 1
+    event = listed[0]
+    assert event.source == "scenario"
+    assert event.channel == "telegram"
+    assert event.text == caption
+    assert event.text.endswith("...")
+    incident = env.incident(scenario.id)
+    assert event.dedup_key == f"scenario:{incident.id}"
+    assert (event.camera, event.zone, event.label) == ("living_room", "indoor", "person")
+
+
 def test_worker_delivery_one_recipient_failure_does_not_block_other_and_retries() -> None:
     telegram = FakeTelegram(failures={CHAT_A: TelegramUnavailableError("временный сбой")})
     env = Env(events=[scenario_event()], telegram=telegram)

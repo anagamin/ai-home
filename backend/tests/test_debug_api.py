@@ -28,6 +28,7 @@ from ai_house.frigate import (
     FrigateResponseError,
     FrigateUnavailableError,
 )
+from ai_house.notification_events import InMemoryNotificationEventStore
 from ai_house.scenarios import InMemoryScenarioStore
 from ai_house.states import InMemoryStateStore
 
@@ -473,6 +474,7 @@ def test_lifespan_cleanup_runs_at_start_and_cancels_on_shutdown() -> None:
         states=InMemoryStateStore(dict(DEFAULT_TEST_STATES)),
         scenarios=InMemoryScenarioStore(),
         debug_logs=store,
+        notification_events=InMemoryNotificationEventStore(),
     )
     with TestClient(app) as client:
         assert client.get("/api/health").status_code == 200
@@ -499,6 +501,7 @@ def test_lifespan_cleanup_error_goes_to_stdout_and_api_works(
         states=InMemoryStateStore(dict(DEFAULT_TEST_STATES)),
         scenarios=InMemoryScenarioStore(),
         debug_logs=FailingStore(),
+        notification_events=InMemoryNotificationEventStore(),
     )
     with TestClient(app) as client:
         deadline = time.time() + 1.0

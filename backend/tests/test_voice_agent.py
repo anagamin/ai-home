@@ -241,9 +241,9 @@ def test_config_from_env_defaults_and_normalization() -> None:
     assert config.audio_sink == ""
     assert config.connect_timeout_seconds == 15.0
     assert config.command_timeout_seconds == 5.0
-    assert config.play_timeout_seconds == 120.0
+    assert config.play_timeout_seconds == 180.0
     assert config.max_wav_bytes == 10 * 1024 * 1024
-    assert config.max_duration_seconds == 60.0
+    assert config.max_duration_seconds == 120.0
     assert config.idempotency_ttl_seconds == 600.0
     assert config.idempotency_max_entries == 512
     assert config.poll_interval_seconds == 0.5

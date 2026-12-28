@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
+from datetime import datetime
 
 from fastapi.testclient import TestClient
 
 from ai_house.api import create_app
 from ai_house.config import Settings
-from ai_house.conversations import ConversationStore
+from ai_house.conversations import ConversationStore, InMemoryConversationStore
+from ai_house.db import DatabaseUnavailableError
 from ai_house.debug_log import DebugLogStore, InMemoryDebugLogStore
 from ai_house.frigate import CameraFrame, CameraInfo, FrigateCameraConfig, FrigateConfig
 from ai_house.llm import AssistantTurn, ToolCall
+from ai_house.notification_events import (
+    InMemoryNotificationEventStore,
+    NotificationEventStore,
+)
 from ai_house.scenarios import InMemoryScenarioStore
 from ai_house.security import COOKIE_NAME
 from ai_house.states import InMemoryStateStore
@@ -21,6 +27,7 @@ from ai_house.voice_client import (
     VoiceAgentPlayResult,
     VoiceAgentStatus,
 )
+from ai_house.voice_messages import InMemoryVoiceMessageStore, VoiceMessageStore
 
 TEST_PASSWORD = "test-password-123"
 TEST_SECRET = "test-session-secret-0123456789abcdef0123"  # 39 символов, >= 32
@@ -217,6 +224,26 @@ class FakeVoiceAgentGateway:
         return VoiceAgentPlayResult(played=True, duplicate=False, duration_seconds=0.5)
 
 
+class FailingReadConversationStore(InMemoryConversationStore):
+    """Имитация сбоя чтения истории диалога (БД недоступна)."""
+
+    async def get(self, conversation_key: str, now: datetime) -> list[dict[str, str]]:
+        raise DatabaseUnavailableError("БД недоступна")
+
+
+class FailingWriteConversationStore(InMemoryConversationStore):
+    """Имитация сбоя записи истории диалога (БД недоступна)."""
+
+    async def append_exchange(
+        self,
+        conversation_key: str,
+        user_text: str,
+        assistant_reply: str,
+        now: datetime,
+    ) -> None:
+        raise DatabaseUnavailableError("БД недоступна")
+
+
 def text_turn(content: str) -> AssistantTurn:
     """Ответ модели обычным текстом."""
     return AssistantTurn(content=content, tool_calls=())
@@ -240,18 +267,26 @@ def make_client(
     scenarios: InMemoryScenarioStore | None = None,
     debug_logs: DebugLogStore | None = None,
     voice_agent: FakeVoiceAgentGateway | None = None,
+    voice_messages: VoiceMessageStore | None = None,
+    notification_events: NotificationEventStore | None = None,
 ) -> TestClient:
+    events = notification_events or InMemoryNotificationEventStore()
+    shared_events = events if isinstance(events, InMemoryNotificationEventStore) else None
+    scenario_store = scenarios or InMemoryScenarioStore(notification_events=shared_events)
+    voice_store = voice_messages or InMemoryVoiceMessageStore(notification_events=shared_events)
     return TestClient(
         create_app(
             settings or make_settings(),
             frigate or FakeCameraGateway(),
             ai=ai,
-            conversations=conversations,
+            conversations=conversations or InMemoryConversationStore(),
             # InMemory-хранилища по умолчанию — тесты не ходят в реальную БД.
             states=states or InMemoryStateStore(dict(DEFAULT_TEST_STATES)),
-            scenarios=scenarios or InMemoryScenarioStore(),
+            scenarios=scenario_store,
             debug_logs=debug_logs or InMemoryDebugLogStore(),
             voice_agent=voice_agent or FakeVoiceAgentGateway(),
+            voice_messages=voice_store,
+            notification_events=events,
         )
     )
 

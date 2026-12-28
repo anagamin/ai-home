@@ -31,6 +31,7 @@ _DEFAULT_LLM_MAX_TOOL_ROUNDS = 4
 _MIN_LLM_MAX_TOKENS = 1
 _MAX_LLM_MAX_TOKENS = 8192
 _DEFAULT_LLM_MAX_TOKENS = 1024
+_MAX_LLM_SYSTEM_PROMPT_EXTRA_LENGTH = 4000
 _KNOWN_CAMERAS = frozenset({LIVING_ROOM, OUTDOOR})
 _DEFAULT_HOUSE_TIMEZONE = "Europe/Moscow"
 _DEFAULT_TELEGRAM_API_BASE_URL = "https://api.telegram.org"
@@ -100,10 +101,17 @@ _DEFAULT_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS = 300.0
 _MIN_DEBUG_LOG_RETENTION_DAYS = 1
 _MAX_DEBUG_LOG_RETENTION_DAYS = 365
 _DEFAULT_DEBUG_LOG_RETENTION_DAYS = 30
+_MIN_CONVERSATION_RETENTION_DAYS = 1
+_MAX_CONVERSATION_RETENTION_DAYS = 365
+_DEFAULT_CONVERSATION_RETENTION_DAYS = 30
+_MIN_NOTIFICATION_EVENTS_RETENTION_DAYS = 1
+_MAX_NOTIFICATION_EVENTS_RETENTION_DAYS = 365
+_DEFAULT_NOTIFICATION_EVENTS_RETENTION_DAYS = 30
 _DEFAULT_VOICE_AGENT_SOCKET = "/run/voice-agent/agent.sock"
 # Клиентский таймаут должен покрывать connect (15 с) + ожидание sink (15 с) агента.
 _DEFAULT_VOICE_AGENT_TIMEOUT_SECONDS = 45.0
-_DEFAULT_VOICE_AGENT_PLAY_TIMEOUT_SECONDS = 120.0
+# Таймаут воспроизведения: запас на connect/sink (до 30 с) + длинный WAV (до 120 с).
+_DEFAULT_VOICE_AGENT_PLAY_TIMEOUT_SECONDS = 180.0
 _MIN_VOICE_AGENT_TIMEOUT_SECONDS = 0.1
 _MAX_VOICE_AGENT_TIMEOUT_SECONDS = 300.0
 _MIN_VOICE_AGENT_PLAY_TIMEOUT_SECONDS = 0.1
@@ -111,7 +119,8 @@ _MAX_VOICE_AGENT_PLAY_TIMEOUT_SECONDS = 600.0
 _DEFAULT_VOICE_MAX_WAV_BYTES = 10 * 1024 * 1024
 _MIN_VOICE_MAX_WAV_BYTES = 1024
 _MAX_VOICE_MAX_WAV_BYTES = 100 * 1024 * 1024
-_DEFAULT_VOICE_MAX_WAV_DURATION_SECONDS = 60.0
+# Запас под длинную озвучку чата (до 1000 символов ≈ 70–90 с).
+_DEFAULT_VOICE_MAX_WAV_DURATION_SECONDS = 120.0
 _MIN_VOICE_MAX_WAV_DURATION_SECONDS = 0.5
 _MAX_VOICE_MAX_WAV_DURATION_SECONDS = 600.0
 _DEFAULT_VOICE_NOTIFY_ENABLED = False
@@ -132,13 +141,24 @@ _MAX_VOICE_TTS_THREADS = 16
 _DEFAULT_VOICE_TTS_THREADS = 1
 _MIN_VOICE_TTS_MAX_TEXT_LENGTH = 1
 _MAX_VOICE_TTS_MAX_TEXT_LENGTH = 5000
+# Лимит текста сценариев (голосовых уведомлений сценариев).
 _DEFAULT_VOICE_TTS_MAX_TEXT_LENGTH = 500
+_MIN_VOICE_CHAT_MAX_TEXT_LENGTH = 1
+_MAX_VOICE_CHAT_MAX_TEXT_LENGTH = 5000
+# Отдельный лимит озвучки ответов чата: не зависит от лимита сценариев.
+_DEFAULT_VOICE_CHAT_MAX_TEXT_LENGTH = 1000
 _MIN_VOICE_DELIVERY_MAX_ATTEMPTS = 1
 _MAX_VOICE_DELIVERY_MAX_ATTEMPTS = 20
 _DEFAULT_VOICE_DELIVERY_MAX_ATTEMPTS = 5
 _MIN_VOICE_DELIVERY_MAX_AGE_SECONDS = 10.0
 _MAX_VOICE_DELIVERY_MAX_AGE_SECONDS = 86400.0
 _DEFAULT_VOICE_DELIVERY_MAX_AGE_SECONDS = 300.0
+_MIN_VOICE_CHAT_MAX_AGE_SECONDS = 10.0
+_MAX_VOICE_CHAT_MAX_AGE_SECONDS = 600.0
+_DEFAULT_VOICE_CHAT_MAX_AGE_SECONDS = 120.0
+_MIN_VOICE_MESSAGE_RETENTION_DAYS = 1
+_MAX_VOICE_MESSAGE_RETENTION_DAYS = 365
+_DEFAULT_VOICE_MESSAGE_RETENTION_DAYS = 30
 
 
 class SettingsError(ValueError):
@@ -161,6 +181,7 @@ class Settings:
     llm_timeout_seconds: float = _DEFAULT_LLM_TIMEOUT_SECONDS
     llm_max_tool_rounds: int = _DEFAULT_LLM_MAX_TOOL_ROUNDS
     llm_max_tokens: int = _DEFAULT_LLM_MAX_TOKENS
+    llm_system_prompt_extra: str = ""  # дополнение к базовому промпту (только серверный .env)
     cloud_vision_cameras: frozenset[str] = frozenset()  # пусто — кадры в облако не уходят
     house_timezone: ZoneInfo = field(default_factory=lambda: ZoneInfo(_DEFAULT_HOUSE_TIMEZONE))
     telegram_bot_token: str = ""  # пусто — Telegram-бот выключен
@@ -217,6 +238,8 @@ class Settings:
     vision_scenarios_dwell_gap_seconds: float = _DEFAULT_VISION_SCENARIOS_DWELL_GAP_SECONDS
     vision_scenarios_snapshot_wait_seconds: float = _DEFAULT_VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS
     debug_log_retention_days: int = _DEFAULT_DEBUG_LOG_RETENTION_DAYS
+    conversation_retention_days: int = _DEFAULT_CONVERSATION_RETENTION_DAYS
+    notification_events_retention_days: int = _DEFAULT_NOTIFICATION_EVENTS_RETENTION_DAYS
     voice_agent_socket: str = _DEFAULT_VOICE_AGENT_SOCKET
     voice_agent_token: str = ""  # секрет: не логируется, пусто — без заголовка
     voice_agent_timeout_seconds: float = _DEFAULT_VOICE_AGENT_TIMEOUT_SECONDS
@@ -231,8 +254,11 @@ class Settings:
     voice_tts_sample_rate: int = _DEFAULT_VOICE_TTS_SAMPLE_RATE
     voice_tts_threads: int = _DEFAULT_VOICE_TTS_THREADS
     voice_tts_max_text_length: int = _DEFAULT_VOICE_TTS_MAX_TEXT_LENGTH
+    voice_chat_max_text_length: int = _DEFAULT_VOICE_CHAT_MAX_TEXT_LENGTH
     voice_delivery_max_attempts: int = _DEFAULT_VOICE_DELIVERY_MAX_ATTEMPTS
     voice_delivery_max_age_seconds: float = _DEFAULT_VOICE_DELIVERY_MAX_AGE_SECONDS
+    voice_chat_max_age_seconds: float = _DEFAULT_VOICE_CHAT_MAX_AGE_SECONDS
+    voice_message_retention_days: int = _DEFAULT_VOICE_MESSAGE_RETENTION_DAYS
     voice_max_wav_bytes: int = _DEFAULT_VOICE_MAX_WAV_BYTES
     voice_max_wav_duration_seconds: float = _DEFAULT_VOICE_MAX_WAV_DURATION_SECONDS
 
@@ -300,6 +326,9 @@ class Settings:
             "LLM_MAX_TOKENS",
             _MIN_LLM_MAX_TOKENS,
             _MAX_LLM_MAX_TOKENS,
+        )
+        llm_system_prompt_extra = _parse_system_prompt_extra(
+            source.get("LLM_SYSTEM_PROMPT_EXTRA", "")
         )
         cloud_vision_cameras = _parse_cameras(source.get("CLOUD_VISION_CAMERAS", ""))
         house_timezone = _parse_timezone(source.get("HOUSE_TIMEZONE", ""))
@@ -480,6 +509,20 @@ class Settings:
             _MIN_DEBUG_LOG_RETENTION_DAYS,
             _MAX_DEBUG_LOG_RETENTION_DAYS,
         )
+        conversation_retention_days = _parse_int_range(
+            source.get("CONVERSATION_RETENTION_DAYS", ""),
+            _DEFAULT_CONVERSATION_RETENTION_DAYS,
+            "CONVERSATION_RETENTION_DAYS",
+            _MIN_CONVERSATION_RETENTION_DAYS,
+            _MAX_CONVERSATION_RETENTION_DAYS,
+        )
+        notification_events_retention_days = _parse_int_range(
+            source.get("NOTIFICATION_EVENTS_RETENTION_DAYS", ""),
+            _DEFAULT_NOTIFICATION_EVENTS_RETENTION_DAYS,
+            "NOTIFICATION_EVENTS_RETENTION_DAYS",
+            _MIN_NOTIFICATION_EVENTS_RETENTION_DAYS,
+            _MAX_NOTIFICATION_EVENTS_RETENTION_DAYS,
+        )
 
         voice_agent_socket = (
             source.get("VOICE_AGENT_SOCKET", "").strip() or _DEFAULT_VOICE_AGENT_SOCKET
@@ -566,6 +609,13 @@ class Settings:
             _MIN_VOICE_TTS_MAX_TEXT_LENGTH,
             _MAX_VOICE_TTS_MAX_TEXT_LENGTH,
         )
+        voice_chat_max_text_length = _parse_int_range(
+            source.get("VOICE_CHAT_MAX_TEXT_LENGTH", ""),
+            _DEFAULT_VOICE_CHAT_MAX_TEXT_LENGTH,
+            "VOICE_CHAT_MAX_TEXT_LENGTH",
+            _MIN_VOICE_CHAT_MAX_TEXT_LENGTH,
+            _MAX_VOICE_CHAT_MAX_TEXT_LENGTH,
+        )
         voice_delivery_max_attempts = _parse_int_range(
             source.get("VOICE_DELIVERY_MAX_ATTEMPTS", ""),
             _DEFAULT_VOICE_DELIVERY_MAX_ATTEMPTS,
@@ -579,6 +629,20 @@ class Settings:
             "VOICE_DELIVERY_MAX_AGE_SECONDS",
             _MIN_VOICE_DELIVERY_MAX_AGE_SECONDS,
             _MAX_VOICE_DELIVERY_MAX_AGE_SECONDS,
+        )
+        voice_chat_max_age = _parse_float_range(
+            source.get("VOICE_CHAT_MAX_AGE_SECONDS", ""),
+            _DEFAULT_VOICE_CHAT_MAX_AGE_SECONDS,
+            "VOICE_CHAT_MAX_AGE_SECONDS",
+            _MIN_VOICE_CHAT_MAX_AGE_SECONDS,
+            _MAX_VOICE_CHAT_MAX_AGE_SECONDS,
+        )
+        voice_message_retention_days = _parse_int_range(
+            source.get("VOICE_MESSAGE_RETENTION_DAYS", ""),
+            _DEFAULT_VOICE_MESSAGE_RETENTION_DAYS,
+            "VOICE_MESSAGE_RETENTION_DAYS",
+            _MIN_VOICE_MESSAGE_RETENTION_DAYS,
+            _MAX_VOICE_MESSAGE_RETENTION_DAYS,
         )
         voice_max_wav_bytes = _parse_int_range(
             source.get("VOICE_MAX_WAV_BYTES", ""),
@@ -613,6 +677,7 @@ class Settings:
             llm_timeout_seconds=llm_timeout,
             llm_max_tool_rounds=llm_max_tool_rounds,
             llm_max_tokens=llm_max_tokens,
+            llm_system_prompt_extra=llm_system_prompt_extra,
             cloud_vision_cameras=cloud_vision_cameras,
             house_timezone=house_timezone,
             telegram_bot_token=telegram_bot_token,
@@ -647,6 +712,8 @@ class Settings:
             vision_scenarios_dwell_gap_seconds=vision_scenarios_dwell_gap,
             vision_scenarios_snapshot_wait_seconds=vision_scenarios_snapshot_wait,
             debug_log_retention_days=debug_log_retention_days,
+            conversation_retention_days=conversation_retention_days,
+            notification_events_retention_days=notification_events_retention_days,
             voice_agent_socket=voice_agent_socket,
             voice_agent_token=voice_agent_token,
             voice_agent_timeout_seconds=voice_agent_timeout,
@@ -661,8 +728,11 @@ class Settings:
             voice_tts_sample_rate=voice_tts_sample_rate,
             voice_tts_threads=voice_tts_threads,
             voice_tts_max_text_length=voice_tts_max_text_length,
+            voice_chat_max_text_length=voice_chat_max_text_length,
             voice_delivery_max_attempts=voice_delivery_max_attempts,
             voice_delivery_max_age_seconds=voice_delivery_max_age,
+            voice_chat_max_age_seconds=voice_chat_max_age,
+            voice_message_retention_days=voice_message_retention_days,
             voice_max_wav_bytes=voice_max_wav_bytes,
             voice_max_wav_duration_seconds=voice_max_wav_duration,
         )
@@ -701,6 +771,26 @@ def _parse_int_range(raw: str, default: int, name: str, minimum: int, maximum: i
     value = _parse_int(raw, default, name)
     if not minimum <= value <= maximum:
         raise SettingsError(f"{name} должен быть в диапазоне от {minimum} до {maximum}")
+    return value
+
+
+def _parse_system_prompt_extra(raw: str) -> str:
+    """Дополнение к системному промпту: trim по краям, внутренние \\n/\\t сохраняются.
+
+    Пусто — без дополнения. Текст значения в сообщение об ошибке не попадает.
+    """
+    if any(ch == "\x00" or (ch not in ("\n", "\t") and not ch.isprintable()) for ch in raw):
+        raise SettingsError(
+            "LLM_SYSTEM_PROMPT_EXTRA: недопустимые управляющие символы "
+            "(кроме переводов строки и табуляции)"
+        )
+    value = raw.strip()
+    if not value:
+        return ""
+    if len(value) > _MAX_LLM_SYSTEM_PROMPT_EXTRA_LENGTH:
+        raise SettingsError(
+            f"LLM_SYSTEM_PROMPT_EXTRA: не более {_MAX_LLM_SYSTEM_PROMPT_EXTRA_LENGTH} символов"
+        )
     return value
 
 

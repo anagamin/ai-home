@@ -57,11 +57,11 @@ VOICE_BLUETOOTH_MAC=AA:BB:CC:DD:EE:FF
 # (в .env контейнеров, по умолчанию 45 с) должен быть больше суммы.
 # VOICE_AGENT_CONNECT_TIMEOUT_SECONDS=15.0
 # VOICE_AGENT_COMMAND_TIMEOUT_SECONDS=5.0
-# VOICE_AGENT_PLAY_TIMEOUT_SECONDS=120.0
+# VOICE_AGENT_PLAY_TIMEOUT_SECONDS=180.0
 # Лимиты WAV агента должны быть >= лимитов воркера
 # (VOICE_MAX_WAV_BYTES/VOICE_MAX_WAV_DURATION_SECONDS в .env контейнеров).
 # VOICE_AGENT_MAX_WAV_BYTES=10485760
-# VOICE_AGENT_MAX_DURATION_SECONDS=60.0
+# VOICE_AGENT_MAX_DURATION_SECONDS=120.0
 # VOICE_AGENT_IDEMPOTENCY_TTL_SECONDS=600.0
 # VOICE_AGENT_IDEMPOTENCY_MAX_ENTRIES=512
 # VOICE_AGENT_POLL_INTERVAL_SECONDS=0.5
@@ -83,8 +83,10 @@ VOICE_BLUETOOTH_MAC=AA:BB:CC:DD:EE:FF
 и монтируется в контейнер только для чтения.
 Таймауты: клиентский `VOICE_AGENT_TIMEOUT_SECONDS` (по умолчанию 45 с) должен
 быть больше суммы `connect` + ожидания sink агента (по умолчанию 15 + 15 = 30 с);
-`VOICE_AGENT_PLAY_TIMEOUT_SECONDS` клиента (120 с) — больше connect/ожидания sink
-плюс максимальной длительности WAV (60 с).
+`VOICE_AGENT_PLAY_TIMEOUT_SECONDS` (по умолчанию 180 с, общий для клиента и агента)
+— больше connect/ожидания sink плюс максимальной длительности WAV (120 с; запас
+под длинную озвучку чата — до 1000 символов). Если на сервере в `voice-agent.env`
+или `.env` остались старые значения 60/120, при обновлении их нужно поднять.
 
 ## 3. Установка user-юнита
 

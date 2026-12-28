@@ -36,6 +36,45 @@ class TTSError(Exception):
     """Ошибка синтеза речи (сообщение без путей и секретов)."""
 
 
+_SENTENCE_END_CHARS = frozenset(".!?…")
+
+
+def normalize_voice_text(text: str | None, max_length: int) -> tuple[str, bool]:
+    """Нормализует текст для TTS: trim по краям и обрезка до лимита.
+
+    При обрезке по возможности сохраняет границу предложения (знак конца
+    предложения внутри лимита), иначе — границу слова (последний пробел),
+    иначе — жёсткий срез. Возвращает ``(текст, truncated)``; пустой текст
+    (или только пробелы) возвращается как ``("", False)``.
+    """
+    if max_length < 1:
+        raise ValueError("max_length должен быть положительным")
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return "", False
+    if len(cleaned) <= max_length:
+        return cleaned, False
+    window = cleaned[:max_length]
+    for index in range(len(window) - 1, -1, -1):
+        if window[index] in _SENTENCE_END_CHARS:
+            after = index + 1
+            if after < len(cleaned) and cleaned[after].isspace():
+                candidate = window[:after].rstrip()
+                if candidate:
+                    return candidate, True
+    if cleaned[max_length].isspace():
+        return window.rstrip(), True
+    last_space = -1
+    for index, char in enumerate(window):
+        if char.isspace():
+            last_space = index
+    candidate = window[:last_space] if last_space > 0 else window
+    candidate = candidate.rstrip()
+    if not candidate:
+        candidate = window.rstrip()
+    return candidate, True
+
+
 class TTSConfigurationError(TTSError):
     """Постоянная ошибка конфигурации TTS: нет модели, неизвестный голос и т.п."""
 
@@ -155,7 +194,7 @@ class SileroSynthesizer:
         speaker: str = "baya",
         sample_rate: int = 48000,
         threads: int = 1,
-        max_text_length: int = 500,
+        max_text_length: int = 1000,
         temp_dir: str | None = None,
         loader: ModelLoader | None = None,
     ) -> None:

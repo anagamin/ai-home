@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+import json
+import time
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import (
     DEFAULT_TEST_STATES,
     TEST_PASSWORD,
+    FailingReadConversationStore,
+    FailingWriteConversationStore,
     FakeAIProvider,
     FakeCameraGateway,
     FakeVoiceAgentGateway,
@@ -19,8 +24,10 @@ from conftest import (
     text_turn,
     tool_call,
 )
+from fastapi.testclient import TestClient
 
-from ai_house.conversations import ConversationStore
+from ai_house.api import create_app
+from ai_house.conversations import MAIN_CONVERSATION_KEY, InMemoryConversationStore
 from ai_house.debug_log import InMemoryDebugLogStore
 from ai_house.frigate import (
     CameraFrame,
@@ -28,6 +35,8 @@ from ai_house.frigate import (
     FrigateResponseError,
     FrigateUnavailableError,
 )
+from ai_house.notification_events import InMemoryNotificationEventStore
+from ai_house.scenarios import InMemoryScenarioStore
 from ai_house.security import COOKIE_NAME
 from ai_house.states import InMemoryStateStore, StatesUnavailableError
 from ai_house.voice_client import (
@@ -194,7 +203,7 @@ def test_chat_general_question_with_ai_ok() -> None:
 
 
 def test_chat_history_between_requests() -> None:
-    conversations = ConversationStore()
+    conversations = InMemoryConversationStore()
     ai = FakeAIProvider([text_turn("Привет!"), text_turn("Ещё раз привет.")])
     client = make_client(ai=ai, conversations=conversations)
     login(client)
@@ -206,6 +215,109 @@ def test_chat_history_between_requests() -> None:
     assert response.json()["status"] == "ok"
     roles = [m["role"] for m in ai.chat_calls[1][0]]
     assert roles == ["system", "user", "assistant", "user"]
+
+
+def test_chat_history_shared_across_conversation_ids_and_absent_id() -> None:
+    conversations = InMemoryConversationStore()
+    ai = FakeAIProvider(
+        [
+            text_turn("Ответ 1"),
+            text_turn("Ответ 2"),
+            text_turn("Ответ 3"),
+        ]
+    )
+    client = make_client(ai=ai, conversations=conversations)
+    login(client)
+    assert (
+        client.post("/api/chat", json={"text": "Первое", "conversation_id": "conv-1"}).status_code
+        == 200
+    )
+    assert (
+        client.post("/api/chat", json={"text": "Второе", "conversation_id": "conv-2"}).status_code
+        == 200
+    )
+    response = client.post("/api/chat", json={"text": "Третье"})
+    assert response.status_code == 200
+    third_messages = ai.chat_calls[2][0]
+    assert [message["role"] for message in third_messages] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert third_messages[1]["content"] == "Первое"
+    assert third_messages[3]["content"] == "Второе"
+    assert third_messages[5]["content"] == "Третье"
+    stored = asyncio.run(conversations.get(MAIN_CONVERSATION_KEY, datetime.now(tz=UTC)))
+    assert len(stored) == 6
+    assert stored[0] == {"role": "user", "content": "Первое"}
+
+
+def test_chat_history_without_conversation_id_shared() -> None:
+    conversations = InMemoryConversationStore()
+    ai = FakeAIProvider([text_turn("Ответ 1"), text_turn("Ответ 2")])
+    client = make_client(ai=ai, conversations=conversations)
+    login(client)
+    client.post("/api/chat", json={"text": "Без id"})
+    client.post("/api/chat", json={"text": "Снова без id"})
+    second_messages = ai.chat_calls[1][0]
+    assert [message["role"] for message in second_messages] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert second_messages[1]["content"] == "Без id"
+
+
+def test_chat_history_read_error_still_answers() -> None:
+    ai = FakeAIProvider([text_turn("Ответ без истории.")])
+    client = make_client(ai=ai, conversations=FailingReadConversationStore())
+    login(client)
+    response = client.post("/api/chat", json={"text": "Привет", "conversation_id": "conv-1"})
+    assert response.status_code == 200
+    assert response.json() == {"reply": "Ответ без истории.", "status": "partial"}
+    messages = ai.chat_calls[0][0]
+    assert [message["role"] for message in messages] == ["system", "user"]
+
+
+def test_chat_history_write_error_returns_partial_and_reply() -> None:
+    ai = FakeAIProvider([text_turn("Ответ модели.")])
+    client = make_client(ai=ai, conversations=FailingWriteConversationStore())
+    login(client)
+    response = client.post("/api/chat", json={"text": "Привет"})
+    assert response.status_code == 200
+    assert response.json() == {"reply": "Ответ модели.", "status": "partial"}
+
+
+def test_chat_history_endpoint_not_implemented() -> None:
+    client = make_client()
+    login(client)
+    assert client.get("/api/chat/history").status_code == 404
+
+
+def test_chat_extra_prompt_not_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    extra = "Уникальная персонализация webchat 77"
+    debug_logs = InMemoryDebugLogStore()
+    ai = FakeAIProvider([text_turn("Ответ.")])
+    client = make_client(
+        ai=ai,
+        settings=make_settings(llm_system_prompt_extra=extra),
+        debug_logs=debug_logs,
+    )
+    login(client)
+    with caplog.at_level("DEBUG"):
+        response = client.post(
+            "/api/chat", json={"text": "Секретный вопрос", "conversation_id": "conv-1"}
+        )
+    assert response.status_code == 200
+    assert extra not in caplog.text
+    assert "Секретный вопрос" not in caplog.text
+    assert asyncio.run(debug_logs.list(limit=50)) == []
 
 
 def test_chat_invalid_conversation_id_422() -> None:
@@ -691,3 +803,184 @@ def test_camera_frame_response_error_502() -> None:
     response = client.get("/api/cameras/living_room/frame")
     assert response.status_code == 502
     assert response.json() == {"detail": "Frigate вернул некорректный ответ"}
+
+
+# --- Фоновая очистка истории диалогов в lifespan webchat ---
+
+
+class _RecordingConversationStore(InMemoryConversationStore):
+    cleanup_calls: list[tuple[int, datetime]] = []
+
+    async def cleanup(self, retention_days: int, now: datetime) -> int:
+        _RecordingConversationStore.cleanup_calls.append((retention_days, now))
+        return await super().cleanup(retention_days, now)
+
+
+def test_lifespan_conversation_cleanup_runs_at_start_and_cancels_on_shutdown() -> None:
+    _RecordingConversationStore.cleanup_calls = []
+    store = _RecordingConversationStore()
+    app = create_app(
+        make_settings(conversation_retention_days=7),
+        FakeCameraGateway(),
+        ai=None,
+        conversations=store,
+        states=InMemoryStateStore(dict(DEFAULT_TEST_STATES)),
+        scenarios=InMemoryScenarioStore(),
+        debug_logs=InMemoryDebugLogStore(),
+        notification_events=InMemoryNotificationEventStore(),
+    )
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+        deadline = time.time() + 1.0
+        while not _RecordingConversationStore.cleanup_calls and time.time() < deadline:
+            time.sleep(0.02)
+        assert _RecordingConversationStore.cleanup_calls
+        retention_days, called_now = _RecordingConversationStore.cleanup_calls[0]
+        assert retention_days == 7
+        assert called_now.tzinfo is not None
+    calls_after_shutdown = len(_RecordingConversationStore.cleanup_calls)
+    time.sleep(0.05)
+    assert len(_RecordingConversationStore.cleanup_calls) == calls_after_shutdown
+
+
+def test_lifespan_conversation_cleanup_error_does_not_break_api(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class FailingCleanupStore(InMemoryConversationStore):
+        async def cleanup(self, retention_days: int, now: datetime) -> int:
+            raise RuntimeError("секретная причина")
+
+    app = create_app(
+        make_settings(),
+        FakeCameraGateway(),
+        ai=None,
+        conversations=FailingCleanupStore(),
+        states=InMemoryStateStore(dict(DEFAULT_TEST_STATES)),
+        scenarios=InMemoryScenarioStore(),
+        debug_logs=InMemoryDebugLogStore(),
+        notification_events=InMemoryNotificationEventStore(),
+    )
+    with TestClient(app) as client:
+        deadline = time.time() + 1.0
+        output = ""
+        while time.time() < deadline:
+            output = capsys.readouterr().out
+            if "очистка истории диалогов не удалась" in output:
+                break
+            time.sleep(0.02)
+        assert client.get("/api/health").status_code == 200
+        login(client)
+        assert client.get("/api/me").status_code == 200
+    out = output + capsys.readouterr().out
+    assert "очистка истории диалогов не удалась" in out
+    assert "RuntimeError" in out
+    assert "секретная причина" not in out
+
+
+# --- Лента уведомлений: инструмент чата и фоновая очистка в lifespan ---
+
+
+def test_chat_get_recent_notifications_uses_injected_store() -> None:
+    store = InMemoryNotificationEventStore()
+    now = datetime.now(tz=UTC)
+    store.record_event(
+        dedup_key="scenario:1:telegram",
+        source="scenario",
+        channel="telegram",
+        text="Кот в зале",
+        camera="living_room",
+        zone="indoor",
+        label="cat",
+        occurred_at=now - timedelta(minutes=1),
+        delivered_at=now - timedelta(minutes=1),
+    )
+    ai = FakeAIProvider(
+        [
+            call_turn(tool_call("get_recent_notifications", '{"limit": 3}')),
+            text_turn("Последнее: Кот в зале"),
+        ]
+    )
+    client = make_client(
+        ai=ai,
+        settings=make_settings(house_timezone=ZoneInfo("Europe/Moscow")),
+        notification_events=store,
+    )
+    login(client)
+    response = client.post("/api/chat", json={"text": "Что я пропустил?"})
+    assert response.status_code == 200
+    assert response.json()["reply"] == "Последнее: Кот в зале"
+    tool_names = [spec["function"]["name"] for spec in ai.chat_calls[0][1]]
+    assert "get_recent_notifications" in tool_names
+    tool_messages = [m for m in ai.chat_calls[1][0] if m.get("role") == "tool"]
+    result = json.loads(str(tool_messages[0]["content"]))
+    assert result["ok"] is True
+    assert result["count"] == 1
+    assert result["timezone"] == "Europe/Moscow"
+    assert result["notifications"][0]["text"] == "Кот в зале"
+
+
+class _RecordingNotificationEventStore(InMemoryNotificationEventStore):
+    cleanup_calls: list[tuple[int, datetime | None]] = []
+
+    async def cleanup(self, retention_days: int, now: datetime | None = None) -> int:
+        _RecordingNotificationEventStore.cleanup_calls.append((retention_days, now))
+        return await super().cleanup(retention_days, now)
+
+
+def test_lifespan_notification_events_cleanup_runs_and_cancels_on_shutdown() -> None:
+    _RecordingNotificationEventStore.cleanup_calls = []
+    store = _RecordingNotificationEventStore()
+    app = create_app(
+        make_settings(notification_events_retention_days=7),
+        FakeCameraGateway(),
+        ai=None,
+        conversations=InMemoryConversationStore(),
+        states=InMemoryStateStore(dict(DEFAULT_TEST_STATES)),
+        scenarios=InMemoryScenarioStore(),
+        debug_logs=InMemoryDebugLogStore(),
+        notification_events=store,
+    )
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+        deadline = time.time() + 1.0
+        while not _RecordingNotificationEventStore.cleanup_calls and time.time() < deadline:
+            time.sleep(0.02)
+        assert _RecordingNotificationEventStore.cleanup_calls
+        retention_days, called_now = _RecordingNotificationEventStore.cleanup_calls[0]
+        assert retention_days == 7
+        assert called_now is not None and called_now.tzinfo is not None
+    calls_after_shutdown = len(_RecordingNotificationEventStore.cleanup_calls)
+    time.sleep(0.05)
+    assert len(_RecordingNotificationEventStore.cleanup_calls) == calls_after_shutdown
+
+
+def test_lifespan_notification_events_cleanup_error_does_not_break_api(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class FailingCleanupStore(InMemoryNotificationEventStore):
+        async def cleanup(self, retention_days: int, now: datetime | None = None) -> int:
+            raise RuntimeError("секретная причина")
+
+    app = create_app(
+        make_settings(),
+        FakeCameraGateway(),
+        ai=None,
+        conversations=InMemoryConversationStore(),
+        states=InMemoryStateStore(dict(DEFAULT_TEST_STATES)),
+        scenarios=InMemoryScenarioStore(),
+        debug_logs=InMemoryDebugLogStore(),
+        notification_events=FailingCleanupStore(),
+    )
+    with TestClient(app) as client:
+        deadline = time.time() + 1.0
+        output = ""
+        while time.time() < deadline:
+            output = capsys.readouterr().out
+            if "очистка ленты уведомлений не удалась" in output:
+                break
+            time.sleep(0.02)
+        assert client.get("/api/health").status_code == 200
+    out = output + capsys.readouterr().out
+    assert "очистка ленты уведомлений не удалась" in out
+    assert "RuntimeError" in out
+    assert "секретная причина" not in out

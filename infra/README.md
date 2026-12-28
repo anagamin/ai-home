@@ -222,24 +222,27 @@ Telegram теперь не обязателен для запуска `vision-sc
 - `VOICE_AGENT_SOCKET` (`/run/voice-agent/agent.sock` в контейнере),
   `VOICE_AGENT_TOKEN` (секрет, обязателен при `VOICE_NOTIFY_ENABLED=true`),
   `VOICE_AGENT_TIMEOUT_SECONDS` (`45.0` — больше суммы connect 15 с + ожидания
-  sink 15 с агента), `VOICE_AGENT_PLAY_TIMEOUT_SECONDS` (`120.0`)
+  sink 15 с агента), `VOICE_AGENT_PLAY_TIMEOUT_SECONDS` (`180.0` в коде/примере;
+  на сервере 28.12.2026 — `120.0`, поднять при деплое 0.4)
 - `VOICE_BLUETOOTH_MAC` (обязателен при включении), `VOICE_AUDIO_SINK` (опционально;
   пусто — поиск `bluez_output.<MAC>` с любым суффиксом `.1`/`.2` по MAC, default
   sink не используется)
 - `VOICE_TTS_MODEL_ID` (`v5_6_ru`), `VOICE_TTS_MODEL_PATH`
   (`/models/silero/v5_6_ru.pt`), `VOICE_TTS_SPEAKER` (`baya`),
   `VOICE_TTS_SAMPLE_RATE` (`48000`), `VOICE_TTS_THREADS` (`1`),
-  `VOICE_TTS_MAX_TEXT_LENGTH` (`500`)
+  `VOICE_TTS_MAX_TEXT_LENGTH` (`500` — лимит текста сценариев),
+  `VOICE_CHAT_MAX_TEXT_LENGTH` (`1000` — отдельный лимит озвучки чата;
+  в репозитории, на сервере ещё не задан)
 - `VOICE_DELIVERY_MAX_ATTEMPTS` (`5`), `VOICE_DELIVERY_MAX_AGE_SECONDS` (`300`)
-- `VOICE_MAX_WAV_BYTES` (`10485760`), `VOICE_MAX_WAV_DURATION_SECONDS` (`60.0`) —
-  лимиты WAV воркера
+- `VOICE_MAX_WAV_BYTES` (`10485760`), `VOICE_MAX_WAV_DURATION_SECONDS` (`120.0`;
+  на сервере 28.12.2026 — `60.0`, поднять при деплое 0.4) — лимиты WAV воркера
 - на хосте в `voice-agent.env` дополнительно: `VOICE_AGENT_SOCKET=/srv/ai-house/data/voice-agent/agent.sock`,
   те же `VOICE_AGENT_TOKEN`/`VOICE_BLUETOOTH_MAC` и опциональный `VOICE_AUDIO_SINK`, опциональные
   таймауты/лимиты агента (`VOICE_AGENT_CONNECT_TIMEOUT_SECONDS` — 15 с на
   `bluetoothctl connect/disconnect` и до 15 с на ожидание sink; его сумма должна
   быть меньше клиентского `VOICE_AGENT_TIMEOUT_SECONDS`; `VOICE_AGENT_MAX_WAV_BYTES`/
-  `VOICE_AGENT_MAX_DURATION_SECONDS` должны быть >= лимитов воркера; см.
-  [voice-agent/README.md](voice-agent/README.md)).
+  `VOICE_AGENT_MAX_DURATION_SECONDS` (дефолт `120.0`) должны быть >= лимитов
+  воркера; см. [voice-agent/README.md](voice-agent/README.md)).
 
 ## Порядок внедрения этапа на сервере (выполнен 26.12.2026; оставлен как справка для подобных изменений)
 

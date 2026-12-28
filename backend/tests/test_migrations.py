@@ -198,6 +198,54 @@ def test_load_migrations_includes_alice_connection_state() -> None:
     assert "ON CONFLICT (key) DO NOTHING" in sql
 
 
+def test_load_migrations_includes_voice_messages() -> None:
+    migrations = load_migrations()
+    assert "0010_voice_messages" in migrations
+    sql = migrations["0010_voice_messages"]
+    assert "CREATE TABLE IF NOT EXISTS voice_messages" in sql
+    assert "gen_random_uuid()" in sql
+    assert "char_length(source) BETWEEN 1 AND 32" in sql
+    assert "char_length(text) BETWEEN 1 AND 5000" in sql
+    assert "status IN ('pending','sent','failed','cancelled')" in sql
+    assert "DEFAULT 'pending'" in sql
+    assert "attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0)" in sql
+    assert "last_error text CHECK (last_error IS NULL OR char_length(last_error) <= 500)" in sql
+    assert "created_at timestamptz NOT NULL DEFAULT now()" in sql
+    assert "sent_at timestamptz" in sql
+    assert "ON voice_messages (status, next_attempt_at, created_at, id)" in sql
+    assert "ON voice_messages (created_at)" in sql
+
+
+def test_load_migrations_includes_conversation_messages() -> None:
+    migrations = load_migrations()
+    assert "0011_conversation_messages" in migrations
+    sql = migrations["0011_conversation_messages"]
+    assert "CREATE TABLE IF NOT EXISTS conversation_messages" in sql
+    assert "GENERATED ALWAYS AS IDENTITY PRIMARY KEY" in sql
+    assert "char_length(conversation_key) BETWEEN 1 AND 64" in sql
+    assert "role IN ('user','assistant')" in sql
+    assert "char_length(content) BETWEEN 1 AND 20000" in sql
+    assert "created_at timestamptz NOT NULL DEFAULT now()" in sql
+    assert "ON conversation_messages (conversation_key, id DESC)" in sql
+    assert "ON conversation_messages (created_at)" in sql
+
+
+def test_load_migrations_includes_notification_events() -> None:
+    migrations = load_migrations()
+    assert "0012_notification_events" in migrations
+    sql = migrations["0012_notification_events"]
+    assert "CREATE TABLE IF NOT EXISTS notification_events" in sql
+    assert "GENERATED ALWAYS AS IDENTITY PRIMARY KEY" in sql
+    assert "dedup_key text NOT NULL UNIQUE CHECK (char_length(dedup_key) BETWEEN 1 AND 256)" in sql
+    assert "source IN ('scenario','chat_voice','frigate')" in sql
+    assert "channel IN ('telegram','voice')" in sql
+    assert "char_length(text) BETWEEN 1 AND 5000" in sql
+    assert "media_kind IS NULL OR media_kind IN ('photo','video')" in sql
+    assert "occurred_at timestamptz NOT NULL" in sql
+    assert "delivered_at timestamptz NOT NULL" in sql
+    assert "ON notification_events (delivered_at DESC, id DESC)" in sql
+
+
 def test_plan_applies_package_migrations_in_order() -> None:
     migrations = load_migrations()
     plan = plan_migrations(migrations, {})
@@ -211,6 +259,9 @@ def test_plan_applies_package_migrations_in_order() -> None:
         "0007_debug_logs",
         "0008_voice_delivery_channels",
         "0009_alice_connection_state",
+        "0010_voice_messages",
+        "0011_conversation_messages",
+        "0012_notification_events",
     ]
     assert all(migration.checksum == migration_checksum(migration.sql) for migration in plan)
 

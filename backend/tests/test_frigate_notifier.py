@@ -438,6 +438,17 @@ def test_new_active_event_creates_episode0_and_sends_snapshot_photo() -> None:
     # видео ещё нет: эпизод открыт
     assert telegram.sent_videos == []
     assert ("evt-live:0", "video", CHAT_A) not in notification_store._deliveries
+    events = asyncio.run(
+        notification_store.notification_events.list_recent(
+            datetime.fromtimestamp(T0 + 3600.0, tz=UTC), 24, 10
+        )
+    )
+    assert len(events) == 1
+    assert events[0].dedup_key == "frigate:evt-live:0:photo:telegram"
+    assert events[0].source == "frigate"
+    assert events[0].text == expected_caption
+    assert events[0].camera == "living_room" and events[0].label == "person"
+    assert events[0].media_kind == "photo"
 
 
 def test_watch_on_outdoor_camera_and_other_labels_translated() -> None:
@@ -504,6 +515,19 @@ def test_completed_event_above_video_min_sends_video_after_delay() -> None:
     # клип запрошен за период эпизода
     assert frigate.clip_requests == [("living_room", T0 + 5.0, T0 + 13.0)]
     assert delivery(notification_store, "evt-done:0", "video", CHAT_A).status == "sent"
+    events = asyncio.run(
+        notification_store.notification_events.list_recent(
+            datetime.fromtimestamp(T0 + 3600.0, tz=UTC), 24, 10
+        )
+    )
+    # Фото (2 получателя) и видео (2 получателя) — по одной записи на вид.
+    assert {event.dedup_key for event in events} == {
+        "frigate:evt-done:0:photo:telegram",
+        "frigate:evt-done:0:video:telegram",
+    }
+    video_event = next(event for event in events if event.media_kind == "video")
+    assert video_event.text == expected_caption
+    assert video_event.id == max(event.id for event in events)  # видео доставлено позже
 
 
 # --- Эпизоды длинного события (60 с) ---

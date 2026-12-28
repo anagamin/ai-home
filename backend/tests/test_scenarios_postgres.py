@@ -15,10 +15,15 @@ from urllib.parse import unquote, urlparse
 import asyncpg
 import pytest
 from conftest import make_settings
-from scenario_store_contract import CONTRACT_CHECKS, ContractClock
+from scenario_store_contract import (
+    CONTRACT_CHECKS,
+    ContractClock,
+    check_delivery_notification_events,
+)
 
 from ai_house.db import Database
 from ai_house.migrate import apply_migrations, load_migrations
+from ai_house.notification_events import PostgresNotificationEventStore
 from ai_house.scenarios import PostgresScenarioStore
 
 pytestmark = pytest.mark.postgres
@@ -60,6 +65,9 @@ async def _drop_tables(database: Database) -> None:
         await connection.execute("DROP TABLE IF EXISTS frigate_notification_deliveries")
         await connection.execute("DROP TABLE IF EXISTS frigate_notification_cursor")
         await connection.execute("DROP TABLE IF EXISTS frigate_event_receipts")
+        await connection.execute("DROP TABLE IF EXISTS voice_messages")
+        await connection.execute("DROP TABLE IF EXISTS conversation_messages")
+        await connection.execute("DROP TABLE IF EXISTS notification_events")
         await connection.execute("DROP TABLE IF EXISTS debug_logs")
         await connection.execute("DROP TABLE IF EXISTS schema_migrations")
         await connection.execute("DROP TABLE IF EXISTS app_states")
@@ -69,7 +77,8 @@ async def _truncate_scenario_tables(database: Database) -> None:
     pool = await database.get_pool()
     async with pool.acquire() as connection:
         await connection.execute(
-            "TRUNCATE camera_scenario_deliveries, camera_scenario_incidents, camera_scenarios"
+            "TRUNCATE camera_scenario_deliveries, camera_scenario_incidents, camera_scenarios, "
+            "notification_events RESTART IDENTITY"
         )
 
 
@@ -81,6 +90,7 @@ async def _run_contract(dsn: str) -> None:
         assert "0006_camera_scenarios" in applied
         assert "0008_voice_delivery_channels" in applied
         assert "0009_alice_connection_state" in applied
+        assert "0012_notification_events" in applied
         store = PostgresScenarioStore(database)
         for name, check in CONTRACT_CHECKS:
             await _truncate_scenario_tables(database)
@@ -89,6 +99,16 @@ async def _run_contract(dsn: str) -> None:
                 await check(store, clock)
             except Exception as exc:
                 raise AssertionError(f"контрактный тест {name} упал: {exc}") from exc
+        await _truncate_scenario_tables(database)
+        clock = ContractClock()
+        try:
+            await check_delivery_notification_events(
+                store, PostgresNotificationEventStore(database), clock
+            )
+        except Exception as exc:
+            raise AssertionError(
+                f"контрактный тест delivery_notification_events упал: {exc}"
+            ) from exc
     finally:
         try:
             await _drop_tables(database)

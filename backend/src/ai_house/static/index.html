@@ -174,10 +174,21 @@
   .chip:hover { color: var(--text); border-color: var(--muted); }
   #chat-form {
     display: flex;
+    flex-direction: column;
     gap: 8px;
     padding: 10px 0 14px;
     border-top: 1px solid var(--border);
   }
+  .chat-input-row { display: flex; gap: 8px; }
+  .chat-voice-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 12px;
+  }
+  .chat-voice-row .form-check { font-size: 13px; color: var(--muted); cursor: pointer; }
+  #chat-voice-status { font-size: 12px; color: var(--muted); min-height: 14px; }
   #chat-input {
     flex: 1;
     padding: 12px;
@@ -523,8 +534,16 @@
       <button type="button" class="chip" data-question="Ты следишь за домом?">Ты следишь за домом?</button>
     </div>
     <form id="chat-form">
-      <input id="chat-input" type="text" placeholder="Спросите что-нибудь…" autocomplete="off" maxlength="2000">
-      <button type="submit" id="send-button">Отправить</button>
+      <div class="chat-input-row">
+        <input id="chat-input" type="text" placeholder="Спросите что-нибудь…" autocomplete="off" maxlength="2000">
+        <button type="submit" id="send-button">Отправить</button>
+      </div>
+      <div class="chat-voice-row">
+        <label class="form-check" for="chat-voice-enabled">
+          <input id="chat-voice-enabled" type="checkbox"> Озвучивать ответ голосом
+        </label>
+        <span id="chat-voice-status" aria-live="polite"></span>
+      </div>
     </form>
   </section>
 
@@ -744,6 +763,54 @@ var AIHouseScenarioActionsLogic = (function () {
 })();
 </script>
 <script>
+var AIHouseChatLogic = (function () {
+  "use strict";
+
+  // Чистая логика вкладки «Чат» без DOM: payload запроса и статус озвучки.
+  var VOICE_STORAGE_KEY = "aihouse_chat_voice";
+
+  function buildChatPayload(text, conversationId, speak) {
+    return {
+      text: text,
+      conversation_id: conversationId,
+      speak: speak === true
+    };
+  }
+
+  function parseVoiceSetting(value) {
+    return value === "true";
+  }
+
+  function voiceSettingValue(enabled) {
+    return enabled === true ? "true" : "false";
+  }
+
+  function voiceStatusText(voice) {
+    if (!voice || typeof voice !== "object") { return ""; }
+    if (voice.status === "queued") {
+      return voice.truncated === true
+        ? "В очередь поставлена сокращённая озвучка"
+        : "Озвучка поставлена в очередь";
+    }
+    if (voice.status === "enqueue_failed") {
+      return "Ответ получен, но озвучку поставить в очередь не удалось";
+    }
+    if (voice.status === "disabled") {
+      return "Озвучка отключена на сервере";
+    }
+    return "";
+  }
+
+  return {
+    VOICE_STORAGE_KEY: VOICE_STORAGE_KEY,
+    buildChatPayload: buildChatPayload,
+    parseVoiceSetting: parseVoiceSetting,
+    voiceSettingValue: voiceSettingValue,
+    voiceStatusText: voiceStatusText
+  };
+})();
+</script>
+<script>
 (function () {
   "use strict";
 
@@ -764,6 +831,8 @@ var AIHouseScenarioActionsLogic = (function () {
   var chatForm = document.getElementById("chat-form");
   var chatInput = document.getElementById("chat-input");
   var sendButton = document.getElementById("send-button");
+  var chatVoice = document.getElementById("chat-voice-enabled");
+  var chatVoiceStatus = document.getElementById("chat-voice-status");
   var logoutButton = document.getElementById("logout-button");
 
   var statesList = document.getElementById("states-list");
@@ -813,6 +882,24 @@ var AIHouseScenarioActionsLogic = (function () {
     }
   } catch (e) { /* localStorage недоступен — остаёмся на переменной */ }
 
+  // Озвучка ответов чата: настройка в localStorage (при недоступности — переменная).
+  var chatVoiceEnabled = false;
+  try {
+    chatVoiceEnabled = AIHouseChatLogic.parseVoiceSetting(
+      window.localStorage.getItem(AIHouseChatLogic.VOICE_STORAGE_KEY)
+    );
+  } catch (e) { /* localStorage недоступен — значение по умолчанию false */ }
+  chatVoice.checked = chatVoiceEnabled;
+  chatVoice.addEventListener("change", function () {
+    chatVoiceEnabled = chatVoice.checked;
+    try {
+      window.localStorage.setItem(
+        AIHouseChatLogic.VOICE_STORAGE_KEY,
+        AIHouseChatLogic.voiceSettingValue(chatVoiceEnabled)
+      );
+    } catch (e) { /* localStorage недоступен — остаёмся на переменной */ }
+  });
+
   function showLogin() {
     // Повторные вызовы (поздний 401 от висящего запроса) не должны
     // затирать пароль, который пользователь уже вводит.
@@ -821,6 +908,7 @@ var AIHouseScenarioActionsLogic = (function () {
     // больше не актуален — сбрасываем кнопку/индикатор, поздний ответ
     // будет проигнорирован по токену.
     resetChatRequest();
+    chatVoiceStatus.textContent = "";
     stopCameraPolling();
     stopScenarios();
     clearScenariosList();
@@ -2538,6 +2626,7 @@ var AIHouseScenarioActionsLogic = (function () {
         logoutButton.disabled = false;
         resetChatRequest(); // идущий чат-запрос не актуален: сброс кнопки/индикатора
         messages.textContent = "";
+        chatVoiceStatus.textContent = "";
         statesLoadToken += 1; // ответы «висящих» запросов состояний больше не актуальны
         stopCameraPolling(); // опрос кадров камер останавливается
         clearCamerasList();
@@ -2560,6 +2649,7 @@ var AIHouseScenarioActionsLogic = (function () {
 
   function ask(text) {
     var token = ++chatRequestToken;
+    chatVoiceStatus.textContent = "";
     addMessage("user", text);
     setSending(true);
     showTyping();
@@ -2567,7 +2657,9 @@ var AIHouseScenarioActionsLogic = (function () {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: text, conversation_id: conversationId })
+      body: JSON.stringify(
+        AIHouseChatLogic.buildChatPayload(text, conversationId, chatVoice.checked)
+      )
     }).then(function (response) {
       if (token !== chatRequestToken) { return null; }
       setSending(false);
@@ -2589,6 +2681,10 @@ var AIHouseScenarioActionsLogic = (function () {
         addMessage("system", data.reply);
       } else {
         addMessage("assistant", data.reply);
+      }
+      var voiceNotice = AIHouseChatLogic.voiceStatusText(data.voice);
+      if (voiceNotice) {
+        chatVoiceStatus.textContent = voiceNotice;
       }
     }).catch(function () {
       if (token !== chatRequestToken) { return; }

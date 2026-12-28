@@ -19,9 +19,10 @@ import httpx
 
 from ai_house.brain import answer_with_ai
 from ai_house.config import Settings
-from ai_house.conversations import ConversationStore
+from ai_house.conversations import MAIN_CONVERSATION_KEY, ConversationStore
 from ai_house.frigate import CameraGateway
 from ai_house.llm import AIProvider
+from ai_house.notification_events import NotificationEventStore
 from ai_house.states import StateStore
 
 logger = logging.getLogger(__name__)
@@ -308,8 +309,9 @@ class TelegramBot:
     """Логика бота: только личные чаты, allowlist, команды, текст → AI-мозг.
 
     Общие объекты (Frigate, AI-провайдер, история, состояния) — на процесс;
-    ключ истории — `tg_<chat_id>`. Сообщения из групп/каналов игнорируются
-    целиком: без ответа, без LLM и инструментов, в логе только факт.
+    история общая с веб-чатом — ключ `main` (все разрешённые личные чаты).
+    Сообщения из групп/каналов игнорируются целиком: без ответа, без LLM и
+    инструментов, в логе только факт.
     """
 
     def __init__(
@@ -320,6 +322,8 @@ class TelegramBot:
         ai: AIProvider | None,
         conversations: ConversationStore,
         states: StateStore,
+        *,
+        notification_events: NotificationEventStore | None = None,
     ) -> None:
         self._api = api
         self._settings = settings
@@ -327,6 +331,7 @@ class TelegramBot:
         self._ai = ai
         self._conversations = conversations
         self._states = states
+        self._notifications = notification_events
         self._allowed_user_ids = settings.telegram_allowed_user_ids
 
     async def handle_update(self, update: dict[str, object]) -> None:
@@ -359,15 +364,15 @@ class TelegramBot:
         if stripped.split(None, 1)[0].lower() in ("/start", "/help"):
             await self._send(chat_id, _HELP_REPLY)  # подсказка без LLM и без истории
             return
-        conversation_id = f"tg_{chat_id}"
         answer = await answer_with_ai(
             stripped,
-            conversation_id,
+            MAIN_CONVERSATION_KEY,
             self._settings,
             self._frigate,
             self._ai,
             self._conversations,
             self._states,
+            notifications=self._notifications,
         )
         # Статус ok/partial/error не меняет факт отправки: текст ответа уже честный.
         await self._send(chat_id, answer.reply)

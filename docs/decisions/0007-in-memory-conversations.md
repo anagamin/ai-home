@@ -2,7 +2,7 @@
 
 ## Статус
 
-Принято (временное; декабрь 2026). Заменяется персистентным хранилищем на этапе 6 roadmap (PostgreSQL, таблицы `conversations`/`messages`).
+Принято (временное; декабрь 2026). **Заменено ADR-0013** (персистентная общая история диалогов в PostgreSQL: таблица `conversation_messages`, миграция `0011_conversation_messages`, единый ключ `main` для webchat и Telegram; см. [0013-shared-conversation-history.md](0013-shared-conversation-history.md), `docs/architecture.md`, `docs/data-retention.md`). Реализовано в репозитории, на сервер не задеплоено.
 
 ## Контекст
 

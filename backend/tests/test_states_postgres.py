@@ -60,6 +60,9 @@ async def _drop_tables(database: Database) -> None:
         await connection.execute("DROP TABLE IF EXISTS frigate_notification_deliveries")
         await connection.execute("DROP TABLE IF EXISTS frigate_notification_cursor")
         await connection.execute("DROP TABLE IF EXISTS frigate_event_receipts")
+        await connection.execute("DROP TABLE IF EXISTS voice_messages")
+        await connection.execute("DROP TABLE IF EXISTS conversation_messages")
+        await connection.execute("DROP TABLE IF EXISTS notification_events")
         await connection.execute("DROP TABLE IF EXISTS debug_logs")
         await connection.execute("DROP TABLE IF EXISTS schema_migrations")
         await connection.execute("DROP TABLE IF EXISTS app_states")
@@ -88,6 +91,7 @@ async def _scenario(dsn: str) -> None:
             "0007_debug_logs",
             "0008_voice_delivery_channels",
             "0009_alice_connection_state",
+            "0011_conversation_messages",
         ]
 
         store = PostgresStateStore(database)

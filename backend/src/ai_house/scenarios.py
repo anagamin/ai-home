@@ -25,6 +25,10 @@ import asyncpg
 from pydantic import BaseModel, ConfigDict
 
 from ai_house.db import Database, DatabaseError, db_operation
+from ai_house.notification_events import (
+    InMemoryNotificationEventStore,
+    insert_notification_event,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -233,7 +237,9 @@ class ScenarioStore(Protocol):
         channel: DeliveryChannel | None = None,
         limit: int = 50,
     ) -> list[ScenarioDelivery]: ...
-    async def mark_delivery_sent(self, delivery_id: uuid.UUID, now: datetime) -> bool: ...
+    async def mark_delivery_sent(
+        self, delivery_id: uuid.UUID, now: datetime, delivered_text: str | None = None
+    ) -> bool: ...
     async def mark_delivery_failed(
         self, delivery_id: uuid.UUID, error: str, attempts: int
     ) -> bool: ...
@@ -405,6 +411,12 @@ _MARK_DELIVERY_SENT_SQL = """
 UPDATE camera_scenario_deliveries
 SET status = 'sent', sent_at = $2, last_error = NULL
 WHERE id = $1 AND status = 'pending'
+RETURNING incident_id, channel
+"""
+_SELECT_INCIDENT_EVENT_DATA_SQL = """
+SELECT first_seen_at, camera, zone, label, message_text
+FROM camera_scenario_incidents
+WHERE id = $1
 """
 _MARK_DELIVERY_FAILED_SQL = """
 UPDATE camera_scenario_deliveries
@@ -911,11 +923,37 @@ class PostgresScenarioStore:
             rows = await pool.fetch(_DUE_DELIVERIES_SQL, now, limit, channel)
         return [_row_to_delivery(row) for row in rows]
 
-    async def mark_delivery_sent(self, delivery_id: uuid.UUID, now: datetime) -> bool:
+    async def mark_delivery_sent(
+        self, delivery_id: uuid.UUID, now: datetime, delivered_text: str | None = None
+    ) -> bool:
         async with db_operation("отметка доставки сценария sent"):
             pool = await self._database.get_pool()
-            status = await pool.execute(_MARK_DELIVERY_SENT_SQL, delivery_id, now)
-        return _rowcount(status) > 0
+            async with pool.acquire() as connection:
+                async with connection.transaction():
+                    row = await connection.fetchrow(_MARK_DELIVERY_SENT_SQL, delivery_id, now)
+                    if row is None:
+                        return False
+                    incident = await connection.fetchrow(
+                        _SELECT_INCIDENT_EVENT_DATA_SQL, row["incident_id"]
+                    )
+                    if incident is None:  # pragma: no cover - FK гарантирует строку
+                        raise DatabaseError("инцидент сценария не найден для события доставки")
+                    # Одно логическое уведомление сценария = одна запись ленты:
+                    # канал и текст фиксируются первой успешной доставкой.
+                    await insert_notification_event(
+                        connection,
+                        dedup_key=f"scenario:{row['incident_id']}",
+                        source="scenario",
+                        channel=row["channel"],
+                        text=delivered_text or incident["message_text"] or "",
+                        camera=incident["camera"],
+                        zone=incident["zone"],
+                        label=incident["label"],
+                        media_kind=None,
+                        occurred_at=incident["first_seen_at"],
+                        delivered_at=now,
+                    )
+        return True
 
     async def mark_delivery_failed(self, delivery_id: uuid.UUID, error: str, attempts: int) -> bool:
         async with db_operation("отметка доставки сценария failed"):
@@ -972,12 +1010,20 @@ class InMemoryScenarioStore:
         *,
         failure: DatabaseError | None = None,
         clock: Callable[[], datetime] | None = None,
+        notification_events: InMemoryNotificationEventStore | None = None,
     ) -> None:
         self._scenarios: dict[uuid.UUID, CameraScenario] = {}
         self._incidents: dict[uuid.UUID, ScenarioIncident] = {}
         self._deliveries: dict[uuid.UUID, ScenarioDelivery] = {}
         self._failure = failure
         self._clock = clock or (lambda: datetime.now(tz=UTC))
+        self._notification_events = notification_events or InMemoryNotificationEventStore(
+            clock=self._clock
+        )
+
+    @property
+    def notification_events(self) -> InMemoryNotificationEventStore:
+        return self._notification_events
 
     def _raise_failure(self) -> None:
         if self._failure is not None:
@@ -1391,11 +1437,30 @@ class InMemoryScenarioStore:
         )
         return due[:limit]
 
-    async def mark_delivery_sent(self, delivery_id: uuid.UUID, now: datetime) -> bool:
+    async def mark_delivery_sent(
+        self, delivery_id: uuid.UUID, now: datetime, delivered_text: str | None = None
+    ) -> bool:
         self._raise_failure()
         delivery = self._deliveries.get(delivery_id)
         if delivery is None or delivery.status != "pending":
             return False
+        incident = self._incidents.get(delivery.incident_id)
+        if incident is None:
+            raise DatabaseError("инцидент сценария не найден для события доставки")
+        # Запись в ленту идёт до смены статуса: сбой ленты оставляет pending.
+        # Одно логическое уведомление = одна запись; канал/текст — первой доставки.
+        self._notification_events.record_event(
+            dedup_key=f"scenario:{delivery.incident_id}",
+            source="scenario",
+            channel=delivery.channel,
+            text=delivered_text or incident.message_text or "",
+            camera=incident.camera,
+            zone=incident.zone,
+            label=incident.label,
+            media_kind=None,
+            occurred_at=incident.first_seen_at,
+            delivered_at=now,
+        )
         self._deliveries[delivery_id] = delivery.model_copy(
             update={"status": "sent", "sent_at": now, "last_error": None}
         )

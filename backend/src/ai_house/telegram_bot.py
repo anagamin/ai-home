@@ -11,11 +11,12 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from ai_house.config import Settings, SettingsError
-from ai_house.conversations import ConversationStore
+from ai_house.conversations import PostgresConversationStore
 from ai_house.db import Database
 from ai_house.debug_log import DebugLogger, PostgresDebugLogStore
 from ai_house.frigate import FrigateClient
 from ai_house.llm import DeepSeekProvider
+from ai_house.notification_events import PostgresNotificationEventStore
 from ai_house.states import PostgresStateStore
 from ai_house.telegram import (
     TelegramAPI,
@@ -74,12 +75,14 @@ async def run() -> int:
         if settings.llm_api_key
         else None  # без LLM — детерминированный fallback
     )
-    conversations = ConversationStore()
-    # Состояния — в PostgreSQL; подключение ленивое: без POSTGRES_PASSWORD бот
-    # просто получает честные ok=false от инструментов и fallback-ответы.
+    # История, состояния и журнал отладки — в PostgreSQL; подключение ленивое:
+    # без POSTGRES_PASSWORD бот получает деградацию истории (без падения) и
+    # честные ok=false от инструментов / fallback-ответы.
     database = Database(settings)
     debug_log = DebugLogger(PostgresDebugLogStore(database), "telegram-bot")
+    conversations = PostgresConversationStore(database)
     states = PostgresStateStore(database)
+    notification_events = PostgresNotificationEventStore(database)
     api = TelegramAPI(
         settings.telegram_bot_token,
         base_url=settings.telegram_api_base_url,
@@ -105,7 +108,15 @@ async def run() -> int:
             logger.info("Telegram-бот запущен")
         await debug_log.info("Telegram-бот запущен", {"status": "started"})
 
-        bot = TelegramBot(api, settings, frigate, ai, conversations, states)
+        bot = TelegramBot(
+            api,
+            settings,
+            frigate,
+            ai,
+            conversations,
+            states,
+            notification_events=notification_events,
+        )
         try:
             await poll_forever(
                 api,
