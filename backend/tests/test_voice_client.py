@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from ai_house.voice_client import (
+    DEFAULT_PLAY_TIMEOUT_SECONDS,
     DEFAULT_TIMEOUT_SECONDS,
     VoiceAgentClient,
     VoiceAgentConnectionError,
@@ -199,6 +200,36 @@ def test_default_timeout_covers_connect_and_sink_wait() -> None:
 
     run(scenario())
     assert timeouts == [DEFAULT_TIMEOUT_SECONDS]
+
+
+def test_default_play_timeout_covers_connect_and_wav_duration() -> None:
+    timeouts: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        extension = request.extensions.get("timeout")
+        assert isinstance(extension, dict)
+        timeouts.append(float(extension["read"]))
+        return httpx.Response(
+            200,
+            json={"played": True, "duplicate": False, "duration_seconds": 0.1},
+        )
+
+    # Connect/sink (до 30 с) + WAV 120 с должны укладываться в таймаут по умолчанию.
+    assert DEFAULT_PLAY_TIMEOUT_SECONDS >= 150.0
+
+    async def scenario() -> None:
+        client = VoiceAgentClient(
+            "/tmp/voice-agent.sock",
+            TOKEN,
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            await client.play_wav(b"wav", "key-1")
+        finally:
+            await client.aclose()
+
+    run(scenario())
+    assert timeouts == [DEFAULT_PLAY_TIMEOUT_SECONDS]
 
 
 def test_no_authorization_header_when_token_empty() -> None:

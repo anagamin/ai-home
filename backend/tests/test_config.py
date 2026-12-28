@@ -707,7 +707,7 @@ def test_voice_notify_defaults() -> None:
     assert settings.voice_delivery_max_age_seconds == 300.0
     assert settings.voice_chat_max_age_seconds == 120.0
     assert settings.voice_message_retention_days == 30
-    assert settings.voice_max_wav_bytes == 10 * 1024 * 1024
+    assert settings.voice_max_wav_bytes == 16 * 1024 * 1024
     assert settings.voice_max_wav_duration_seconds == 120.0
 
 
@@ -836,6 +836,8 @@ def test_voice_notify_validation_ranges_and_formats() -> None:
     for raw in ("1023", "104857601", "0", "abc"):
         with pytest.raises(SettingsError, match="VOICE_MAX_WAV_BYTES"):
             settings_from({"VOICE_MAX_WAV_BYTES": raw})
+    for raw in ("1024", "16777216", "104857600"):
+        assert settings_from({"VOICE_MAX_WAV_BYTES": raw}).voice_max_wav_bytes == int(raw)
     for raw in ("0.4", "600.1", "0", "abc", "nan"):
         with pytest.raises(SettingsError, match="VOICE_MAX_WAV_DURATION_SECONDS"):
             settings_from({"VOICE_MAX_WAV_DURATION_SECONDS": raw})

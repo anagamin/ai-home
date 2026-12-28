@@ -1,6 +1,7 @@
--- Очередь голосовых сообщений (озвучка ответов веб-чата и др. источников).
--- Текст хранится уже нормализованным/обрезанным (для чата — VOICE_CHAT_MAX_TEXT_LENGTH,
--- для сценариев — VOICE_TTS_MAX_TEXT_LENGTH).
+-- Очередь озвучки чата (source='webchat').
+-- Текст хранится уже нормализованным/обрезанным до VOICE_CHAT_MAX_TEXT_LENGTH (1000).
+-- Сценарии идут через camera_scenario_deliveries (лимит VOICE_TTS_MAX_TEXT_LENGTH=500)
+-- и в voice_messages не попадают.
 -- Очистка старых терминальных записей (sent/failed/cancelled) — по
 -- VOICE_MESSAGE_RETENTION_DAYS (по умолчанию 30 дней); pending удаляет воркер по max age/retry.
 

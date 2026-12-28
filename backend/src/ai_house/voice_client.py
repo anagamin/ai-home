@@ -23,7 +23,8 @@ import httpx
 PROTOCOL_VERSION = 1
 # Должен покрывать bluetoothctl connect (15 с) + ожидание sink (15 с) хост-агента.
 DEFAULT_TIMEOUT_SECONDS = 45.0
-DEFAULT_PLAY_TIMEOUT_SECONDS = 120.0
+# Должен покрывать connect/sink (до 30 с) + длинный WAV (до 120 с).
+DEFAULT_PLAY_TIMEOUT_SECONDS = 180.0
 _BASE_URL = "http://voice-agent"
 
 

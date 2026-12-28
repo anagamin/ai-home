@@ -158,7 +158,7 @@ uvicorn ai_house.main:app --port 8080
 ## Тесты и линтер
 
 ```bash
-python -m pytest          # 1113 passed + 19 skipped (14 postgres-интеграционных + 5 POSIX/Windows-тестов агента), без сети/реального Frigate/реальной LLM (fake-провайдеры, httpx.MockTransport)
+python -m pytest          # 1114 passed + 19 skipped (14 postgres-интеграционных + 5 POSIX/Windows-тестов агента), без сети/реального Frigate/реальной LLM (fake-провайдеры, httpx.MockTransport)
 ruff check .              # линтер
 ruff format --check .     # форматирование
 ```

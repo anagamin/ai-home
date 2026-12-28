@@ -234,14 +234,16 @@ Telegram теперь не обязателен для запуска `vision-sc
   `VOICE_CHAT_MAX_TEXT_LENGTH` (`1000` — отдельный лимит озвучки чата;
   в репозитории, на сервере ещё не задан)
 - `VOICE_DELIVERY_MAX_ATTEMPTS` (`5`), `VOICE_DELIVERY_MAX_AGE_SECONDS` (`300`)
-- `VOICE_MAX_WAV_BYTES` (`10485760`), `VOICE_MAX_WAV_DURATION_SECONDS` (`120.0`;
-  на сервере 28.12.2026 — `60.0`, поднять при деплое 0.4) — лимиты WAV воркера
+- `VOICE_MAX_WAV_BYTES` (`16777216`, 16 МиБ — PCM16 mono 48 кГц × 120 с ≈ 11,5 МБ >
+  10 МиБ; на сервере 28.12.2026 — `10485760`, поднять при деплое 0.4),
+  `VOICE_MAX_WAV_DURATION_SECONDS` (`120.0`; на сервере 28.12.2026 — `60.0`,
+  поднять при деплое 0.4) — лимиты WAV воркера
 - на хосте в `voice-agent.env` дополнительно: `VOICE_AGENT_SOCKET=/srv/ai-house/data/voice-agent/agent.sock`,
   те же `VOICE_AGENT_TOKEN`/`VOICE_BLUETOOTH_MAC` и опциональный `VOICE_AUDIO_SINK`, опциональные
   таймауты/лимиты агента (`VOICE_AGENT_CONNECT_TIMEOUT_SECONDS` — 15 с на
   `bluetoothctl connect/disconnect` и до 15 с на ожидание sink; его сумма должна
   быть меньше клиентского `VOICE_AGENT_TIMEOUT_SECONDS`; `VOICE_AGENT_MAX_WAV_BYTES`/
-  `VOICE_AGENT_MAX_DURATION_SECONDS` (дефолт `120.0`) должны быть >= лимитов
+  `VOICE_AGENT_MAX_DURATION_SECONDS` (дефолты `16777216`/`120.0`) должны быть >= лимитов
   воркера; см. [voice-agent/README.md](voice-agent/README.md)).
 
 ## Порядок внедрения этапа на сервере (выполнен 26.12.2026; оставлен как справка для подобных изменений)
