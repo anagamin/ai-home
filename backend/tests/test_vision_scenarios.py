@@ -42,6 +42,7 @@ from ai_house.vision_scenarios import (
     parse_vision_result,
     render_message,
     validate_box,
+    validate_snapshot,
 )
 
 T0 = 1_800_000_000.0  # 2027-01-15 08:00:00 UTC
@@ -508,6 +509,22 @@ def test_crop_snapshot_bad_or_too_large_image(monkeypatch: pytest.MonkeyPatch) -
         crop_snapshot(make_image(20, 20), BOX)
 
 
+def test_validate_snapshot_checks_size_and_pixels(monkeypatch: pytest.MonkeyPatch) -> None:
+    validate_snapshot(make_image(200, 100))
+    for bad in (b"", b"not-an-image"):
+        with pytest.raises(CropError):
+            validate_snapshot(bad)
+    import ai_house.image_crop as crop_module
+
+    monkeypatch.setattr(crop_module, "MAX_SNAPSHOT_BYTES", 100)
+    with pytest.raises(CropError, match="слишком большой"):
+        validate_snapshot(b"x" * 101)
+    monkeypatch.undo()
+    monkeypatch.setattr(crop_module, "MAX_IMAGE_PIXELS", 100)
+    with pytest.raises(CropError, match="слишком большое"):
+        validate_snapshot(make_image(20, 20))
+
+
 def test_render_message_truncates_to_telegram_caption_limit() -> None:
     from zoneinfo import ZoneInfo
 
@@ -777,7 +794,7 @@ def test_worker_vision_confirmation_uses_fresh_time_after_llm() -> None:
     assert all(d.next_attempt_at == env.clock.dt() for d in env.deliveries())
 
 
-def test_worker_vision_confirmed_crop_and_delivery() -> None:
+def test_worker_vision_confirmed_full_frame_for_llm_and_crop_delivery() -> None:
     raw = '{"match": true, "confidence": 0.92, "reason": "человек виден"}'
     ai = ScriptedAI([raw])
     env = Env(events=[scenario_event()], ai=ai)
@@ -802,16 +819,40 @@ def test_worker_vision_confirmed_crop_and_delivery() -> None:
     image, mime_type, question = ai.image_calls[0]
     assert mime_type == "image/jpeg"
     assert question == build_vision_question("Есть ли человек в кадре?")
-    assert decode_image(image).size == (60, 60)
+    # В vision уходит полный кадр события (200x100), не кроп по bbox.
+    assert image == DEFAULT_SNAPSHOT
+    assert decode_image(image).size == (200, 100)
     # Vision-доставки созданы в фоне после доставки цикла — отправляются следующим циклом.
     assert len(env.deliveries()) == 2
     assert env.telegram.sent_photos == []
     env.run_cycle()
     assert len(env.telegram.sent_photos) == 2
     assert env.telegram.sent_photos[0][2] == "Человек в зале: человек (0.92)"
-    # проверенный кроп зафиксирован: доставка использует тот же кадр без повторного снимка
+    # Доставка — по-прежнему кроп по bbox (60x60), зафиксирован без повторного снимка.
     assert env.frigate.snapshot_requests == ["evt-1"]
-    assert env.telegram.sent_photos[0][1] == image
+    delivered = env.telegram.sent_photos[0][1]
+    assert decode_image(delivered).size == (60, 60)
+    assert delivered != image
+
+
+def test_worker_vision_full_frame_sent_to_llm_and_crop_to_delivery() -> None:
+    snapshot = make_image(320, 160)
+    ai = ScriptedAI(['{"match": true, "confidence": 0.9, "reason": "ок"}'])
+    env = Env(events=[scenario_event()], snapshots={"evt-1": snapshot}, ai=ai)
+    scenario = env.scenario(dwell_seconds=1.0, vision_prompt="Проверь")
+    env.run_cycle()
+    env.clock.advance(1)
+    env.run_cycle()
+    assert env.incident(scenario.id).status == "confirmed"
+    image, mime_type, _ = ai.image_calls[0]
+    assert image == snapshot
+    assert mime_type == "image/jpeg"
+    assert decode_image(image).size == (320, 160)
+    env.run_cycle()
+    delivered = env.telegram.sent_photos[0][1]
+    # bbox (0.4..0.6, 0.3..0.7) + запас 25%: 64 px + 2*16 = 96x96.
+    assert decode_image(delivered).size == (96, 96)
+    assert env.frigate.snapshot_requests == ["evt-1"]
 
 
 @pytest.mark.parametrize(
@@ -925,7 +966,7 @@ def test_worker_vision_allowlist_blocks_camera_without_image_call() -> None:
     assert env.telegram.sent_photos == []
 
 
-def test_worker_vision_missing_box_unknown_without_snapshot() -> None:
+def test_worker_vision_missing_box_sends_full_frame_to_llm_and_delivery() -> None:
     ai = ScriptedAI(['{"match": true, "confidence": 0.99, "reason": "ок"}'])
     env = Env(events=[scenario_event(box=None)], ai=ai)
     scenario = env.scenario(dwell_seconds=1.0, vision_prompt="Проверь")
@@ -933,11 +974,53 @@ def test_worker_vision_missing_box_unknown_without_snapshot() -> None:
     env.clock.advance(1)
     env.run_cycle()
     inc = env.incident(scenario.id)
-    assert inc.status == "unknown"
-    assert inc.error == "bbox отсутствует или невалиден"
-    assert ai.image_calls == []
-    assert env.frigate.snapshot_requests == []
+    assert inc.status == "confirmed"
+    assert len(ai.image_calls) == 1
+    assert ai.image_calls[0][0] == DEFAULT_SNAPSHOT
+    assert ai.image_calls[0][1] == "image/jpeg"
+    assert env.frigate.snapshot_requests == ["evt-1"]
     assert env.telegram.sent_photos == []
+    env.run_cycle()
+    assert len(env.telegram.sent_photos) == 2
+    assert all(photo[1] == DEFAULT_SNAPSHOT for photo in env.telegram.sent_photos)
+    assert env.frigate.snapshot_requests == ["evt-1"]
+
+
+def test_worker_vision_complete_snapshot_check_blocks_llm() -> None:
+    ai = ScriptedAI(['{"match": true, "confidence": 0.99, "reason": "ок"}'])
+    env = Env(events=[scenario_event()], snapshots={"evt-1": b"not-an-image"}, ai=ai)
+    scenario = env.scenario(dwell_seconds=1.0, vision_prompt="Проверь")
+    env.run_cycle()
+    env.clock.advance(1)
+    env.run_cycle()
+    inc = env.incident(scenario.id)
+    assert inc.status == "unknown"
+    assert inc.vision_attempted_at is None
+    assert ai.image_calls == []
+    assert env.telegram.sent_photos == []
+
+
+def test_worker_vision_delivery_crop_error_falls_back_to_full_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_crop(*args: object, **kwargs: object) -> bytes:
+        raise CropError("кроп не удался")
+
+    monkeypatch.setattr("ai_house.vision_scenarios.crop_snapshot", fail_crop)
+    ai = ScriptedAI(['{"match": true, "confidence": 0.95, "reason": "ок"}'])
+    env = Env(events=[scenario_event()], ai=ai)
+    scenario = env.scenario(dwell_seconds=1.0, vision_prompt="Проверь")
+    env.run_cycle()
+    env.clock.advance(1)
+    env.run_cycle()
+    assert env.incident(scenario.id).status == "confirmed"
+    assert ai.image_calls[0][0] == DEFAULT_SNAPSHOT
+    env.run_cycle()
+    assert len(env.telegram.sent_photos) == 2
+    assert all(photo[1] == DEFAULT_SNAPSHOT for photo in env.telegram.sent_photos)
+    warnings = _debug_by_message(env, "Ошибка подготовки кропа для доставки")
+    assert len(warnings) == 1
+    assert warnings[0].details["error_type"] == "CropError"
 
 
 def test_worker_vision_snapshot_unavailable_waits_next_cycle() -> None:
@@ -1883,9 +1966,12 @@ def test_worker_debug_logs_full_chain_candidate_dwell_vision_terminal_delivery()
     assert requested.details["prompt"] == "Есть ли кот?"
     assert requested.details["model"] == env.settings.llm_model
     assert requested.details["min_confidence"] == env.settings.vision_scenarios_min_confidence
+    assert requested.details["frame_mode"] == "full"
     assert requested.details["box"] == list(BOX)
     assert requested.details["snapshot_size"] == len(DEFAULT_SNAPSHOT)
-    assert requested.details["crop_size"] > 0
+    assert requested.details["image_size"] == len(DEFAULT_SNAPSHOT)
+    assert requested.details["delivery_size"] > 0
+    assert "crop_size" not in requested.details
     assert not any(
         forbidden in requested.details for forbidden in ("image", "base64", "chat_id", "photo")
     )
@@ -1952,7 +2038,7 @@ def test_worker_debug_logs_vision_invalid_json_and_llm_error() -> None:
     assert unknown2[-1].details["reason"] == "llm_error"
 
 
-def test_worker_debug_logs_budget_allowlist_and_crop_errors() -> None:
+def test_worker_debug_logs_budget_allowlist_and_snapshot_errors() -> None:
     # Бюджет: второй инцидент получает unknown/budget + warning
     ai = ScriptedAI(['{"match": true, "confidence": 0.95, "reason": "ок"}'] * 2)
     env = Env(
@@ -1995,7 +2081,7 @@ def test_worker_debug_logs_budget_allowlist_and_crop_errors() -> None:
     unknown2 = _debug_by_message(env2, "Инцидент сценария завершён: unknown")
     assert unknown2[-1].details["reason"] == "allowlist"
 
-    # Ошибка кропа: повреждённый снимок
+    # Битый снимок: проверка подготовки полного кадра для vision
     env3 = Env(
         events=[scenario_event()],
         snapshots={"evt-1": b"not-an-image"},
@@ -2006,12 +2092,13 @@ def test_worker_debug_logs_budget_allowlist_and_crop_errors() -> None:
     env3.clock.advance(1)
     env3.run_cycle()
     assert env3.incident(scenario3.id).status == "unknown"
-    crop = _debug_by_message(env3, "Ошибка подготовки кропа для vision")
-    assert len(crop) == 1
-    assert crop[0].level == "warning"
-    assert crop[0].details["error_type"] == "CropError"
+    snapshot_error = _debug_by_message(env3, "Ошибка подготовки снимка для vision")
+    assert len(snapshot_error) == 1
+    assert snapshot_error[0].level == "warning"
+    assert snapshot_error[0].details["error_type"] == "CropError"
     unknown3 = _debug_by_message(env3, "Инцидент сценария завершён: unknown")
-    assert unknown3[-1].details["reason"] == "crop_error"
+    assert unknown3[-1].details["reason"] == "snapshot_invalid"
+    assert env3.ai is not None and env3.ai.image_calls == []
 
 
 def test_worker_debug_logs_frigate_poll_error_and_recovery() -> None:

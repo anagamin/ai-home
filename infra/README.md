@@ -166,7 +166,7 @@
 Тот же backend-образ (сборка `./backend`), `command: python -m ai_house.vision_scenarios`;
 отдельный воркер сценариев камер (см. `docs/decisions/0010-camera-scenarios.md`): читает
 сценарии из PostgreSQL, опрашивает активные события Frigate (`GET /api/events?in_progress=1`),
-считает dwell/cooldown, при `vision_prompt` отправляет кроп события в облачную
+считает dwell/cooldown, при `vision_prompt` отправляет полный кадр события в облачную
 vision-модель (только для камер из `CLOUD_VISION_CAMERAS`, с почасовым бюджетом) и доставляет
 подтверждённые фото в Telegram по `TELEGRAM_ALLOWED_USER_IDS`. Независим от `watch_home`
 и `frigate-notifier`. Без портов; `mem_limit: 192m` (замер на сервере 27.12.2026:

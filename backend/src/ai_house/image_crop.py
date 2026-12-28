@@ -77,6 +77,34 @@ def _expand_to_min_size(start: int, end: int, limit: int, minimum: int) -> tuple
     return max(0, new_start), min(limit, new_end)
 
 
+def _check_snapshot_bytes(image_bytes: bytes) -> None:
+    if not image_bytes:
+        raise CropError("пустой кадр")
+    if len(image_bytes) > MAX_SNAPSHOT_BYTES:
+        raise CropError("снимок события слишком большой")
+
+
+def validate_snapshot(image_bytes: bytes) -> None:
+    """Проверяет полный снимок события без кропа: размер, декодируемость, пиксели.
+
+    Те же предохранители, что и в crop_snapshot (вход ≤ MAX_SNAPSHOT_BYTES,
+    изображение ≤ MAX_IMAGE_PIXELS до load()), для сценария, когда в облачную
+    vision-проверку уходит полный кадр события.
+    """
+    _check_snapshot_bytes(image_bytes)
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            width, height = image.size
+            if width <= 0 or height <= 0:
+                raise CropError("некорректный размер изображения")
+            if width * height > MAX_IMAGE_PIXELS:
+                raise CropError("изображение слишком большое")
+    except CropError:
+        raise
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
+        raise CropError("не удалось обработать изображение") from exc
+
+
 def crop_snapshot(
     image_bytes: bytes,
     box: object,
@@ -92,10 +120,7 @@ def crop_snapshot(
     Размер входа и число пикселей ограничены до декодирования. Sync-функция,
     вызывается через asyncio.to_thread.
     """
-    if not image_bytes:
-        raise CropError("пустой кадр")
-    if len(image_bytes) > MAX_SNAPSHOT_BYTES:
-        raise CropError("снимок события слишком большой")
+    _check_snapshot_bytes(image_bytes)
     x1, y1, x2, y2 = validate_box(box)
     try:
         with Image.open(io.BytesIO(image_bytes)) as image:

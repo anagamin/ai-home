@@ -4,8 +4,9 @@
 активные события Frigate (GET /api/events?in_progress=1), накапливает dwell
 по совпадению camera/zone/label, проверяет cooldown и запускает действие:
 без vision_prompt — confirmed + доставки фото в Telegram; с vision_prompt —
-одна облачная vision-проверка кропа события (bbox из data.box + запас 25%)
-со строгим JSON-ответом и порогом уверенности. Доставки отправляются через
+одна облачная vision-проверка полного кадра события (без кропа) со строгим
+JSON-ответом и порогом уверенности, а фото в Telegram — кроп по bbox
+(data.box + запас 25%) с fallback на полный снимок. Доставки отправляются через
 TelegramAPI.send_photo с backoff/retry_after; ошибки внешних сервисов не
 роняют воркер. Токены и секреты в логи не попадают.
 """
@@ -46,6 +47,7 @@ from ai_house.image_crop import (
     CropError,
     crop_snapshot,
     validate_box,
+    validate_snapshot,
 )
 from ai_house.intents import CAMERA_TITLES
 from ai_house.llm import AIError, AIProvider, DeepSeekProvider
@@ -82,7 +84,7 @@ _RETRY_AFTER_MAX_SECONDS = 3600.0
 _MAX_SNAPSHOT_BYTES = MAX_SNAPSHOT_BYTES  # предохранитель размера входа изображения
 _MAX_EVENT_CHECKS_PER_CYCLE = 10  # лимит HTTP get_event в _expire_disappeared за цикл
 _VISION_REASON_MAX_LENGTH = 500
-_FIXED_FRAME_CACHE_LIMIT = 16  # закэшированные кропы проверенных vision кадров
+_FIXED_FRAME_CACHE_LIMIT = 16  # закэшированные кадры доставки проверенных vision инцидентов
 _TELEGRAM_CAPTION_MAX_LENGTH = 1024  # лимит подписи к фото Telegram
 # Память отметок «уже залогировано» ограничена TTL и LRU (воркер живёт долго
 # в контейнере с mem_limit 192m). Потеря отметки — только повтор info-записи.
@@ -1140,23 +1142,12 @@ class VisionScenarioWorker:
                 {**base_details, "status": "unknown", "reason": "snapshot_timeout"},
             )
             return
+        # Для vision-проверки bbox не обязателен: в облако уходит полный кадр
+        # события, а bbox нужен только для кропа в доставке.
         try:
-            box = validate_box(incident.snapshot_box)
-        except CropError as exc:
-            await self._store.finish_incident(
-                incident.id, "unknown", now_dt, error="bbox отсутствует или невалиден"
-            )
-            await self._dlog(
-                "info",
-                "Инцидент сценария завершён: unknown",
-                {
-                    **base_details,
-                    "status": "unknown",
-                    "reason": "bbox",
-                    "error_type": type(exc).__name__,
-                },
-            )
-            return
+            box: tuple[float, float, float, float] | None = validate_box(incident.snapshot_box)
+        except CropError:
+            box = None
         window_now = datetime.fromtimestamp(self._clock(), tz=UTC)
         window_start = window_now - timedelta(hours=1)
         max_calls = self._settings.vision_scenarios_max_vision_calls_per_hour
@@ -1243,28 +1234,47 @@ class VisionScenarioWorker:
             )
             return
         try:
-            cropped = await asyncio.to_thread(crop_snapshot, snapshot.data, box)
+            await asyncio.to_thread(validate_snapshot, snapshot.data)
         except CropError as exc:
             await self._store.finish_incident(
                 incident.id, "unknown", now_dt, error=shorten_error(str(exc))
             )
             logger.warning(
-                "Инцидент %s: не удалось подготовить кроп (%s) — unknown",
+                "Инцидент %s: не удалось подготовить снимок для vision (%s) — unknown",
                 incident.id,
                 type(exc).__name__,
             )
             await self._dlog(
                 "warning",
-                "Ошибка подготовки кропа для vision",
+                "Ошибка подготовки снимка для vision",
                 {**base_details, "error_type": type(exc).__name__},
             )
             await self._dlog(
                 "info",
                 "Инцидент сценария завершён: unknown",
-                {**base_details, "status": "unknown", "reason": "crop_error"},
+                {**base_details, "status": "unknown", "reason": "snapshot_invalid"},
             )
             return
-        cropped_frame = CameraFrame(data=cropped, mime_type="image/jpeg")
+        # Vision получает полный кадр события; для доставки заранее готовим
+        # кроп по bbox (как раньше), при ошибке кропа/без bbox — полный снимок.
+        delivery_frame = snapshot
+        if box is not None:
+            try:
+                cropped = await asyncio.to_thread(crop_snapshot, snapshot.data, box)
+            except CropError as exc:
+                logger.warning(
+                    "Инцидент %s: не удалось подготовить кроп для доставки (%s) — "
+                    "отправим полный снимок",
+                    incident.id,
+                    type(exc).__name__,
+                )
+                await self._dlog(
+                    "warning",
+                    "Ошибка подготовки кропа для доставки",
+                    {**base_details, "error_type": type(exc).__name__},
+                )
+            else:
+                delivery_frame = CameraFrame(data=cropped, mime_type="image/jpeg")
         claim_now = datetime.fromtimestamp(self._clock(), tz=UTC)
         claimed = await self._store.claim_vision_attempt(
             incident.id, claim_now, claim_now - timedelta(hours=1), max_calls
@@ -1289,6 +1299,8 @@ class VisionScenarioWorker:
                 {**base_details, "status": "unknown", "reason": reason_code},
             )
             return
+        image_bytes = snapshot.data
+        image_mime_type = snapshot.mime_type or "image/jpeg"
         await self._dlog(
             "info",
             "Запрос vision-проверки",
@@ -1300,14 +1312,16 @@ class VisionScenarioWorker:
                 "prompt": prompt,
                 "model": self._settings.llm_model,
                 "min_confidence": self._settings.vision_scenarios_min_confidence,
-                "box": list(box),
+                "frame_mode": "full",
+                "box": list(box) if box is not None else None,
                 "snapshot_size": len(snapshot.data),
-                "crop_size": len(cropped),
+                "image_size": len(image_bytes),
+                "delivery_size": len(delivery_frame.data),
             },
         )
         question = build_vision_question(prompt)
         try:
-            raw = await self._ai.analyze_image(cropped, "image/jpeg", question)
+            raw = await self._ai.analyze_image(image_bytes, image_mime_type, question)
         except (AIError, TimeoutError) as exc:
             logger.warning(
                 "Инцидент %s: LLM недоступна (%s) — unknown", incident.id, type(exc).__name__
@@ -1421,7 +1435,7 @@ class VisionScenarioWorker:
             if confirmed is None:
                 return
             if confirmed.status == "confirmed":
-                self._remember_fixed_frame(incident.id, cropped_frame)
+                self._remember_fixed_frame(incident.id, delivery_frame)
                 await self._log_telegram_not_configured_if_needed(
                     incident, scenario, confirmed.status
                 )
