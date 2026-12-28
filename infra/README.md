@@ -307,7 +307,7 @@ Frigate-notifier (имена по постановке этапа; актуал�
 - `VISION_SCENARIOS_ENABLED` (по умолчанию `true`)
 - `VISION_SCENARIOS_POLL_SECONDS` (по умолчанию `2.0`, 0.5..60)
 - `VISION_SCENARIOS_MAX_VISION_CALLS_PER_HOUR` (по умолчанию `20`, 1..1000)
-- `VISION_SCENARIOS_MIN_CONFIDENCE` (по умолчанию `0.8`, 0.0..1.0)
+- `VISION_SCENARIOS_MIN_CONFIDENCE` (дефолт кода `0.8`; на сервере с 29.12.2026 явно задано `0.7`, 0.0..1.0)
 - `VISION_SCENARIOS_RETENTION_DAYS` (по умолчанию `30`, 1..365)
 - `VISION_SCENARIOS_MAX_ATTEMPTS` (по умолчанию `5`, 1..20)
 - `VISION_SCENARIOS_DWELL_GAP_SECONDS` (по умолчанию `10.0`, 1..3600)
