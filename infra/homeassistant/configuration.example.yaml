@@ -4,7 +4,9 @@
 # (том /srv/ai-house/app/homeassistant:/config). Секреты (secrets.yaml,
 # .storage, токены) в репозиторий не входят и здесь не размещаются.
 # На этом этапе интеграции/устройства/MQTT не подключаются: только базовый
-# HA Container с UI, доступный из LAN/VPN (network_mode: host, без privileged).
+# HA Container с UI (network_mode: host, без privileged). При host-сети HA
+# слушает 8123 на всех интерфейсах хоста — доступ ограничивать файрволом/NAT/
+# сегментацией сети (LAN/VPN), наружу порт не публиковать.
 
 homeassistant:
   name: AI House
@@ -14,8 +16,8 @@ homeassistant:
   language: ru
 
 http:
-  # Порт 8123 слушается на хосте (network_mode: host), наружу не публикуется.
-  # Доступ — только из доверенной сети/через WireGuard VPN.
+  # Порт 8123 слушается на всех интерфейсах хоста (network_mode: host),
+  # доступ ограничивается файрволом/NAT/сетью (LAN/VPN); наружу не публиковать.
   ip_ban_enabled: true
   login_attempts_threshold: 5
 

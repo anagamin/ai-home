@@ -170,7 +170,14 @@ _MIN_SPEECH_THREADS = 1
 _MAX_SPEECH_THREADS = 16
 _DEFAULT_SPEECH_THREADS = 1
 _SPEECH_BRAIN_MODES = frozenset({"deterministic", "normal"})
-_DEFAULT_SPEECH_BRAIN_MODE = "normal"
+_DEFAULT_SPEECH_BRAIN_MODE = "deterministic"
+_DEFAULT_SPEECH_ENQUEUE_VOICE = False
+_MIN_SPEECH_MAX_ATTEMPTS = 1
+_MAX_SPEECH_MAX_ATTEMPTS = 20
+_DEFAULT_SPEECH_MAX_ATTEMPTS = 3
+_MIN_SPEECH_RETRY_BACKOFF_SECONDS = 0.1
+_MAX_SPEECH_RETRY_BACKOFF_SECONDS = 300.0
+_DEFAULT_SPEECH_RETRY_BACKOFF_SECONDS = 5.0
 _DEFAULT_SPEECH_WAKE_MODEL_NAME = "nafanya"
 _DEFAULT_SPEECH_WAKE_MODEL_PATH = "/models/wake/nafanya.onnx"
 _DEFAULT_SPEECH_WAKE_MEL_MODEL_PATH = "/models/wake/melspectrogram.onnx"
@@ -315,6 +322,9 @@ class Settings:
     speech_poll_seconds: float = _DEFAULT_SPEECH_POLL_SECONDS
     speech_threads: int = _DEFAULT_SPEECH_THREADS
     speech_brain_mode: Literal["deterministic", "normal"] = _DEFAULT_SPEECH_BRAIN_MODE
+    speech_enqueue_voice: bool = _DEFAULT_SPEECH_ENQUEUE_VOICE
+    speech_max_attempts: int = _DEFAULT_SPEECH_MAX_ATTEMPTS
+    speech_retry_backoff_seconds: float = _DEFAULT_SPEECH_RETRY_BACKOFF_SECONDS
     speech_wake_model_name: str = _DEFAULT_SPEECH_WAKE_MODEL_NAME
     speech_wake_model_path: str = _DEFAULT_SPEECH_WAKE_MODEL_PATH
     speech_wake_mel_model_path: str = _DEFAULT_SPEECH_WAKE_MEL_MODEL_PATH
@@ -756,6 +766,23 @@ class Settings:
         speech_brain_mode: Literal["deterministic", "normal"] = (
             "deterministic" if speech_brain_mode_raw == "deterministic" else "normal"
         )
+        speech_enqueue_voice = _parse_bool(
+            source.get("SPEECH_ENQUEUE_VOICE", ""), "SPEECH_ENQUEUE_VOICE"
+        )
+        speech_max_attempts = _parse_int_range(
+            source.get("SPEECH_MAX_ATTEMPTS", ""),
+            _DEFAULT_SPEECH_MAX_ATTEMPTS,
+            "SPEECH_MAX_ATTEMPTS",
+            _MIN_SPEECH_MAX_ATTEMPTS,
+            _MAX_SPEECH_MAX_ATTEMPTS,
+        )
+        speech_retry_backoff = _parse_float_range(
+            source.get("SPEECH_RETRY_BACKOFF_SECONDS", ""),
+            _DEFAULT_SPEECH_RETRY_BACKOFF_SECONDS,
+            "SPEECH_RETRY_BACKOFF_SECONDS",
+            _MIN_SPEECH_RETRY_BACKOFF_SECONDS,
+            _MAX_SPEECH_RETRY_BACKOFF_SECONDS,
+        )
         speech_wake_model_name = (
             source.get("SPEECH_WAKE_MODEL_NAME", "").strip() or _DEFAULT_SPEECH_WAKE_MODEL_NAME
         )
@@ -956,6 +983,9 @@ class Settings:
             speech_poll_seconds=speech_poll,
             speech_threads=speech_threads,
             speech_brain_mode=speech_brain_mode,
+            speech_enqueue_voice=speech_enqueue_voice,
+            speech_max_attempts=speech_max_attempts,
+            speech_retry_backoff_seconds=speech_retry_backoff,
             speech_wake_model_name=speech_wake_model_name,
             speech_wake_model_path=speech_wake_model_path,
             speech_wake_mel_model_path=speech_wake_mel_model_path,

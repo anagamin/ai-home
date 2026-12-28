@@ -1,17 +1,15 @@
 """Аудио для голосового ввода: WAV PCM16 mono, ресемплинг и лимиты.
 
 Внутренний формат голосового контура — PCM16 mono 16 кГц (little-endian).
-Модуль использует только stdlib для базовых операций; качественный ресемплинг
-выполняется через `soxr`, если пакет установлен (в образе speech-worker он
-закреплён), иначе используется простой линейный fallback (тесты/разработка).
+Ресемплинг выполняется только через `soxr` (закреплён в образе speech-worker);
+при его отсутствии вход с частотой не 16 кГц отклоняется явной ошибкой
+`ResamplingUnavailableError` — тихий линейный fallback запрещён.
 """
 
 from __future__ import annotations
 
 import io
-import sys
 import wave
-from array import array
 from dataclasses import dataclass
 
 TARGET_SAMPLE_RATE = 16000
@@ -37,15 +35,20 @@ class AudioTooLongError(InvalidAudioError):
     """Аудио превышает допустимую длительность."""
 
 
+class ResamplingUnavailableError(SpeechAudioError):
+    """Нужен ресемплинг, но soxr/numpy не установлены (fail-fast вместо fallback)."""
+
+
 @dataclass(frozen=True)
 class DecodedAudio:
-    """Проверенное аудио, приведённое к PCM16 mono 16 кГц."""
+    """Проверенное аудио (по умолчанию приведённое к PCM16 mono 16 кГц)."""
 
     pcm: bytes
     duration_seconds: float
     original_sample_rate: int
     original_channels: int = 1
     bits_per_sample: int = 16
+    sample_rate: int = TARGET_SAMPLE_RATE
 
 
 def pcm_duration_seconds(pcm: bytes, sample_rate: int = TARGET_SAMPLE_RATE) -> float:
@@ -65,51 +68,31 @@ def validate_pcm16(pcm: bytes, *, sample_rate: int = TARGET_SAMPLE_RATE) -> None
         raise InvalidAudioError("PCM для голосового пайплайна должен быть 16 кГц")
 
 
+def _load_soxr() -> tuple[object, object]:
+    """Ленивая загрузка numpy/soxr (в тестах подменяется для проверки ошибки)."""
+    try:
+        import numpy as np
+        import soxr
+    except ImportError as exc:
+        raise ResamplingUnavailableError(
+            "для ресемплинга нужны soxr и numpy (в speech-worker они закреплены)"
+        ) from exc
+    return np, soxr
+
+
 def resample_pcm16(pcm: bytes, from_rate: int, to_rate: int) -> bytes:
-    """Ресемплинг PCM16 mono. В образе используется soxr, в тестах — линейный fallback."""
+    """Ресемплинг PCM16 mono через soxr; без soxr — явная ошибка."""
     if from_rate == to_rate:
         return pcm
     if not pcm:
         return b""
     if len(pcm) % TARGET_SAMPLE_WIDTH_BYTES != 0:
         raise InvalidAudioError("PCM16: нечётное число байт")
-    try:
-        import numpy as np
-        import soxr
-    except ImportError:
-        return _resample_linear(pcm, from_rate, to_rate)
-
-    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-    resampled = soxr.resample(samples, from_rate, to_rate)
-    result = np.clip(np.round(resampled * 32768.0), -32768, 32767).astype("<i2")
+    np, soxr = _load_soxr()
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0  # type: ignore[attr-defined]
+    resampled = soxr.resample(samples, from_rate, to_rate)  # type: ignore[attr-defined]
+    result = np.clip(np.round(resampled * 32768.0), -32768, 32767).astype("<i2")  # type: ignore[attr-defined]
     return result.tobytes()
-
-
-def _resample_linear(pcm: bytes, from_rate: int, to_rate: int) -> bytes:
-    """Линейная интерполяция PCM16 — fallback без numpy/soxr (только для dev/тестов)."""
-    source = array("h")
-    source.frombytes(pcm)
-    if sys.byteorder != "little":
-        source.byteswap()
-    in_count = len(source)
-    if in_count == 0:
-        return b""
-    out_count = max(1, round(in_count * to_rate / from_rate))
-    ratio = from_rate / to_rate
-    output = array("h")
-    last = in_count - 1
-    for index in range(out_count):
-        position = index * ratio
-        left = int(position)
-        if left >= last:
-            output.append(source[last])
-            continue
-        fraction = position - left
-        value = source[left] + (source[left + 1] - source[left]) * fraction
-        output.append(max(-32768, min(32767, round(value))))
-    if sys.byteorder != "little":
-        output.byteswap()
-    return output.tobytes()
 
 
 def decode_wav(
@@ -117,11 +100,13 @@ def decode_wav(
     *,
     max_bytes: int,
     max_duration_seconds: float,
-    target_rate: int = TARGET_SAMPLE_RATE,
+    target_rate: int | None = TARGET_SAMPLE_RATE,
 ) -> DecodedAudio:
-    """Проверяет WAV PCM16 mono и приводит его к PCM16 mono 16 кГц.
+    """Проверяет WAV PCM16 mono и (опционально) приводит к PCM16 mono 16 кГц.
 
-    Лимиты проверяются до ресемплинга: размер файла и длительность исходника.
+    `target_rate=None` сохраняет исходную частоту (используется при синтезе
+    фразы Silero TTS в voice-образе, где soxr нет). Лимиты проверяются до
+    ресемплинга: размер файла и длительность исходника.
     """
     if not isinstance(data, bytes):
         raise InvalidAudioError("WAV должен быть bytes")
@@ -160,7 +145,12 @@ def decode_wav(
 
     if len(raw) != frames * TARGET_SAMPLE_WIDTH_BYTES:
         raise InvalidAudioError("усечённые данные WAV")
-    pcm = raw if sample_rate == target_rate else resample_pcm16(raw, sample_rate, target_rate)
+    if target_rate is None or sample_rate == target_rate:
+        pcm = raw
+        output_rate = sample_rate
+    else:
+        pcm = resample_pcm16(raw, sample_rate, target_rate)
+        output_rate = target_rate
     if not pcm:
         raise InvalidAudioError("пустой WAV")
     return DecodedAudio(
@@ -169,6 +159,7 @@ def decode_wav(
         original_sample_rate=sample_rate,
         original_channels=channels,
         bits_per_sample=16,
+        sample_rate=output_rate,
     )
 
 

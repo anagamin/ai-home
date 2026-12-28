@@ -31,9 +31,10 @@ backups/
 !infra/models/
 !infra/models/speech-models.json
 
-# Файлы моделей
+# Файлы моделей и сгенерированное/тестовое аудио
 *.gguf
 *.onnx
+*.wav
 *.sqlite*
 
 # IDE и ОС

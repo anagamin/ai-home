@@ -25,14 +25,16 @@
 ## Соотношение с сервером
 
 - **Подготовлено в репозитории (НЕ задеплоено, ADR-0014):** в `compose.yaml` добавлены
-  `homeassistant` (`ghcr.io/home-assistant/home-assistant:2026.12.3`, `network_mode: host`,
-  без privileged, `mem_limit: 1024m`, `cpus: 1.0`, конфиг `/srv/ai-house/app/homeassistant:/config`,
+  `homeassistant` (`ghcr.io/home-assistant/home-assistant:2026.12.3`, `network_mode: host` —
+  8123 на всех интерфейсах хоста, ограничивать файрволом/NAT/сетью, без privileged,
+  `mem_limit: 1024m`, `cpus: 1.0`, конфиг `/srv/ai-house/app/homeassistant:/config`,
   healthcheck `:8123/manifest.json`) и `speech-worker` (`Dockerfile.speech`, `python -m
   ai_house.speech_worker`, `mem_limit: 1024m`, `cpus: 1.0`, `tmpfs /tmp:64m`, тома
   `/srv/ai-house/models:/models:ro` и `/srv/ai-house/data/speech-worker:/run/speech-worker`,
-  heartbeat-healthcheck). На сервере этих сервисов и миграции `0013_voice_command_runs` ещё нет;
-  порядок деплоя, бэкапы `pre-ha`/`pre-speech`, скачивание моделей и синтетический тест —
-  [../docs/deployment.md](../docs/deployment.md), раздел 0.5.
+  heartbeat-healthcheck; по умолчанию `SPEECH_ENABLED=false`, `SPEECH_BRAIN_MODE=deterministic`,
+  `SPEECH_ENQUEUE_VOICE=false` — без LLM и без озвучки). На сервере этих сервисов и миграции
+  `0013_voice_command_runs` ещё нет; порядок деплоя, бэкапы `pre-ha`/`pre-speech`, скачивание
+  моделей и синтетический тест — [../docs/deployment.md](../docs/deployment.md), раздел 0.5.
 - **`compose.yaml`** — production-версия, синхронизированная с сервером: 8 сервисов
   (`mosquitto`, `frigate`, `postgres`, `webchat`, `telegram-bot`, `frigate-notifier`,
   `vision-scenarios` — сценарии камер, ADR-0010, и `voice-notifier` — голосовые

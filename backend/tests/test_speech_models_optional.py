@@ -13,8 +13,12 @@ from pathlib import Path
 
 import pytest
 from conftest import make_settings
+from speech_test_utils import make_pcm
 
 from ai_house.speech_pipeline import create_speech_pipeline
+from ai_house.stt import GigaAmOnnxRecognizer
+from ai_house.vad import SileroVad
+from ai_house.wake_word import WAKE_FRAME_BYTES, OpenWakeWordDetector
 
 pytestmark = pytest.mark.models
 
@@ -45,3 +49,31 @@ def test_real_speech_models_load() -> None:
     )
     pipeline = create_speech_pipeline(settings)
     pipeline.load()
+
+    # Реальный smoke inference каждого этапа (без требования к тексту/детекции).
+    wake = OpenWakeWordDetector(
+        mel_model_path=str(models / "wake" / "melspectrogram.onnx"),
+        embedding_model_path=str(models / "wake" / "embedding_model.onnx"),
+        wake_model_path=str(models / "wake" / "nafanya.onnx"),
+        threads=1,
+    )
+    wake.load()
+    wake.reset()
+    wake_score = wake.process_frame(b"\x00" * WAKE_FRAME_BYTES)
+    assert 0.0 <= wake_score <= 1.0
+
+    vad = SileroVad(model_path=str(models / "wake" / "silero_vad.onnx"), threads=1)
+    vad.load()
+    vad.reset()
+    vad_score = vad.score(b"\x00" * (512 * 2))
+    assert 0.0 <= vad_score <= 1.0
+
+    stt = GigaAmOnnxRecognizer(
+        model_path=str(models / "stt" / "gigaam-v4-e2e-ctc-int8"),
+        model_name="gigaam-v4-e2e-ctc",
+        quantization="int8",
+        threads=1,
+    )
+    stt.load()
+    transcript = stt.transcribe(make_pcm(0.5))
+    assert isinstance(transcript, str)

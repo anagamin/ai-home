@@ -1,8 +1,9 @@
-"""Тесты speech_worker: цикл, heartbeat, учёт запусков, ошибки и файловый источник."""
+"""Тесты speech_worker: цикл, retry, heartbeat, учёт запусков, ошибки и inbox."""
 
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,17 +33,26 @@ BASE = datetime(2026, 12, 28, 12, 0, 0, tzinfo=UTC)
 
 
 class FakeSource:
-    def __init__(self, clips: list[AudioClip]) -> None:
-        self.clips = list(clips)
+    def __init__(
+        self, clips: list[AudioClip], *, poll_errors: list[Exception] | None = None
+    ) -> None:
+        self.pending = list(clips)
+        self.poll_errors = list(poll_errors or [])
         self.completed: list[tuple[AudioClip, bool]] = []
+        self.cleaned: list[tuple[int, datetime]] = []
 
     async def poll(self, limit: int = 1) -> list[AudioClip]:
-        batch = self.clips[:limit]
-        self.clips = self.clips[limit:]
-        return batch
+        if self.poll_errors:
+            raise self.poll_errors.pop(0)
+        return self.pending[:limit]
 
     def complete(self, clip: AudioClip, success: bool) -> None:
         self.completed.append((clip, success))
+        self.pending = [item for item in self.pending if item.name != clip.name]
+
+    def cleanup_processed(self, retention_days: int, now: datetime) -> int:
+        self.cleaned.append((retention_days, now))
+        return 0
 
 
 class StubPipeline:
@@ -62,6 +72,19 @@ class StubPipeline:
             raise self.error
         assert self.result is not None
         return self.result
+
+
+class FlakyPipeline:
+    def __init__(self, outcomes: list[PipelineResult | Exception]) -> None:
+        self.outcomes = list(outcomes)
+        self.calls = 0
+
+    def process(self, pcm: bytes, sample_rate: int = 16000) -> PipelineResult:
+        self.calls += 1
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
 
 def ok_result(
@@ -86,6 +109,7 @@ def wav_clip(name: str = "cmd.wav", seconds: float = 1.0) -> AudioClip:
 def make_worker(
     tmp_path: Path,
     *,
+    pipeline=None,
     pipeline_result: PipelineResult | None = None,
     pipeline_error: Exception | None = None,
     source: FakeSource | None = None,
@@ -114,7 +138,11 @@ def make_worker(
     worker = SpeechWorker(
         settings=settings,
         source=source or FakeSource([wav_clip()]),
-        pipeline=StubPipeline(result=pipeline_result or ok_result(), error=pipeline_error),
+        pipeline=(
+            pipeline
+            if pipeline is not None
+            else StubPipeline(result=pipeline_result or ok_result(), error=pipeline_error)
+        ),
         run_store=store,
         handle_text=handler or default_handler,
         clock=clock,
@@ -142,7 +170,8 @@ def test_worker_happy_path_records_run_and_marks_clip_done(tmp_path) -> None:
     assert "brain_ms" in run.latency_ms
     assert "total_ms" in run.latency_ms
     assert run.latency_ms["stt_ms"] == 100.0
-    assert source.completed == [(source.completed[0][0], True)]
+    assert [(clip.name, success) for clip, success in source.completed] == [("cmd.wav", True)]
+    assert len(source.cleaned) == 1
     heartbeat = Path(settings.speech_heartbeat_path)
     assert heartbeat.exists()
     assert heartbeat.read_text(encoding="utf-8").startswith("ready")
@@ -193,7 +222,7 @@ def test_worker_too_large_audio_records_error(tmp_path) -> None:
     asyncio.run(worker.run_once())
     run = next(iter(store._runs.values()))
     assert run.status == "error"
-    assert run.error == "audio_too_large"  # лимит размера проверяется до разбора WAV
+    assert run.error == "audio_too_large"
 
 
 def test_worker_model_unavailable_records_error_and_continues(tmp_path) -> None:
@@ -208,15 +237,67 @@ def test_worker_model_unavailable_records_error_and_continues(tmp_path) -> None:
     assert source.completed[-1][1] is False
 
 
-def test_worker_stt_error_records_error(tmp_path) -> None:
+def test_worker_stt_error_exhausts_attempts_and_records_error(tmp_path) -> None:
     source = FakeSource([wav_clip()])
     worker, store, _, _ = make_worker(
-        tmp_path, source=source, pipeline_error=STTTranscriptionError("сбой")
+        tmp_path,
+        source=source,
+        pipeline_error=STTTranscriptionError("сбой"),
+        settings_overrides={"speech_max_attempts": 1},
     )
     asyncio.run(worker.run_once())
     run = next(iter(store._runs.values()))
     assert run.status == "error"
     assert run.error == "stt_error"
+    assert source.completed[-1][1] is False
+
+
+def test_worker_stt_transient_error_retries_with_backoff_then_succeeds(tmp_path) -> None:
+    now = [BASE.timestamp()]
+    pipeline = FlakyPipeline([STTTranscriptionError("временный сбой"), ok_result()])
+    source = FakeSource([wav_clip()])
+    worker, store, calls, _ = make_worker(
+        tmp_path,
+        pipeline=pipeline,
+        source=source,
+        clock=lambda: now[0],
+    )
+    asyncio.run(worker.run_once())
+    assert pipeline.calls == 1
+    assert source.completed == []
+    assert store._runs == {}
+    # До истечения backoff (5 с по умолчанию) повторного inference нет.
+    asyncio.run(worker.run_once())
+    assert pipeline.calls == 1
+    now[0] += 5.0
+    asyncio.run(worker.run_once())
+    assert pipeline.calls == 2
+    assert calls == ["проверь слежение за домом"]
+    assert [(clip.name, success) for clip, success in source.completed] == [("cmd.wav", True)]
+    assert len(store._runs) == 1
+    assert next(iter(store._runs.values())).status == "ok"
+
+
+def test_worker_stt_retry_backoff_grows_until_max_attempts(tmp_path) -> None:
+    now = [BASE.timestamp()]
+    pipeline = FlakyPipeline([STTTranscriptionError("1"), STTTranscriptionError("2"), ok_result()])
+    source = FakeSource([wav_clip()])
+    worker, store, _, _ = make_worker(
+        tmp_path,
+        pipeline=pipeline,
+        source=source,
+        clock=lambda: now[0],
+        settings_overrides={"speech_max_attempts": 2, "speech_retry_backoff_seconds": 5.0},
+    )
+    asyncio.run(worker.run_once())  # попытка 1 → retry через 5 c
+    assert pipeline.calls == 1
+    now[0] += 5.0
+    asyncio.run(worker.run_once())  # попытка 2 → исчерпано, фиксируем error
+    assert pipeline.calls == 2
+    run = next(iter(store._runs.values()))
+    assert run.status == "error"
+    assert run.error == "stt_error"
+    assert [(clip.name, success) for clip, success in source.completed] == [("cmd.wav", False)]
 
 
 def test_worker_handler_error_records_error_and_does_not_crash(tmp_path) -> None:
@@ -233,41 +314,74 @@ def test_worker_handler_error_records_error_and_does_not_crash(tmp_path) -> None
     assert source.completed[-1][1] is False
 
 
-def test_worker_db_failure_does_not_break_cycle(tmp_path) -> None:
+def test_worker_db_failure_keeps_wav_for_retry_and_does_not_mark_done(tmp_path) -> None:
+    now = [BASE.timestamp()]
     source = FakeSource([wav_clip()])
     store = InMemoryVoiceCommandRunStore(failure=DatabaseUnavailableError("БД недоступна"))
     debug_store = InMemoryDebugLogStore()
     worker, _, calls, _ = make_worker(
-        tmp_path, source=source, run_store=store, debug_store=debug_store
-    )
-    asyncio.run(worker.run_once())
-    assert len(calls) == 1
-    assert source.completed[-1][1] is True
-    entries = asyncio.run(debug_store.list(limit=20))
-    assert any(entry.details.get("stage") == "record_run" for entry in entries)
-
-
-def test_worker_cleanup_removes_old_runs(tmp_path) -> None:
-    store = InMemoryVoiceCommandRunStore()
-    old_time = BASE - timedelta(days=31)
-    asyncio.run(store.add(make_run(created_at=old_time)))
-    worker, _, _, _ = make_worker(tmp_path, run_store=store, source=FakeSource([]))
-    asyncio.run(worker.run_once())
-    assert store._runs == {}
-
-
-def test_worker_cleanup_failure_logged_and_retried_later(tmp_path) -> None:
-    store = InMemoryVoiceCommandRunStore(failure=DatabaseUnavailableError("БД недоступна"))
-    debug_store = InMemoryDebugLogStore()
-    now = [BASE.timestamp()]
-    worker, _, _, _ = make_worker(
         tmp_path,
-        source=FakeSource([]),
+        source=source,
         run_store=store,
         debug_store=debug_store,
         clock=lambda: now[0],
     )
     asyncio.run(worker.run_once())
+    assert len(calls) == 1
+    assert source.completed == []  # не .done при ошибке записи run
+    entries = asyncio.run(debug_store.list(limit=20))
+    assert any(entry.details.get("stage") == "record_run" for entry in entries)
+    assert store._runs == {}
+    # После восстановления БД и backoff тот же WAV обрабатывается и помечается .done.
+    store._failure = None
+    now[0] += 5.0
+    asyncio.run(worker.run_once())
+    assert len(calls) == 2
+    assert [(clip.name, success) for clip, success in source.completed] == [("cmd.wav", True)]
+    assert len(store._runs) == 1
+    assert next(iter(store._runs.values())).status == "ok"
+
+
+def test_worker_source_poll_error_retried_next_cycle(tmp_path) -> None:
+    source = FakeSource([wav_clip()], poll_errors=[RuntimeError("source down")])
+    debug_store = InMemoryDebugLogStore()
+    worker, store, calls, _ = make_worker(tmp_path, source=source, debug_store=debug_store)
+    asyncio.run(worker.run_once())
+    assert calls == []
+    assert source.completed == []
+    asyncio.run(worker.run_once())
+    assert calls == ["проверь слежение за домом"]
+    assert len(store._runs) == 1
+    entries = asyncio.run(debug_store.list(limit=20))
+    assert any(entry.details.get("stage") == "source_poll" for entry in entries)
+
+
+def test_worker_cleanup_removes_old_runs_and_processed_files(tmp_path) -> None:
+    source = FakeSource([])
+    store = InMemoryVoiceCommandRunStore()
+    old_time = BASE - timedelta(days=31)
+    asyncio.run(store.add(make_run(created_at=old_time)))
+    worker, _, _, _ = make_worker(tmp_path, run_store=store, source=source)
+    asyncio.run(worker.run_once())
+    assert store._runs == {}
+    assert len(source.cleaned) == 1
+    assert source.cleaned[0][0] == 30
+
+
+def test_worker_cleanup_failure_logged_and_retried_later(tmp_path) -> None:
+    source = FakeSource([])
+    store = InMemoryVoiceCommandRunStore(failure=DatabaseUnavailableError("БД недоступна"))
+    debug_store = InMemoryDebugLogStore()
+    now = [BASE.timestamp()]
+    worker, _, _, _ = make_worker(
+        tmp_path,
+        source=source,
+        run_store=store,
+        debug_store=debug_store,
+        clock=lambda: now[0],
+    )
+    asyncio.run(worker.run_once())
+    assert source.cleaned == []
     entries = asyncio.run(debug_store.list(limit=20))
     assert any(entry.details.get("stage") == "cleanup_voice_command_runs" for entry in entries)
     store._failure = None
@@ -277,25 +391,34 @@ def test_worker_cleanup_failure_logged_and_retried_later(tmp_path) -> None:
     now[0] += 61.0
     asyncio.run(worker.run_once())
     assert store._runs == {}
+    assert len(source.cleaned) == 1
 
 
-def test_directory_source_poll_and_complete(tmp_path) -> None:
+def test_directory_source_accepts_only_stable_wav_and_ignores_tmp(tmp_path) -> None:
     inbox = tmp_path / "inbox"
     inbox.mkdir()
     first = inbox / "a.wav"
-    second = inbox / "b.wav"
+    tmp = inbox / "b.wav.tmp"
     first.write_bytes(encode_wav(make_pcm(0.1)))
-    second.write_bytes(encode_wav(make_pcm(0.1)))
+    tmp.write_bytes(encode_wav(make_pcm(0.1)))
     source = DirectorySpeechSource(str(inbox), max_bytes=1_000_000)
+    # Первый poll только фиксирует размер/mtime — файл мог ещё дописываться.
+    assert asyncio.run(source.poll(limit=1)) == []
     clips = asyncio.run(source.poll(limit=1))
     assert [clip.name for clip in clips] == ["a.wav"]
     source.complete(clips[0], True)
     assert not first.exists()
     assert (inbox / "a.wav.done").exists()
+
+    # Новый файл тоже принимается только после стабильности двух poll.
+    second = inbox / "b.wav"
+    second.write_bytes(encode_wav(make_pcm(0.2)))
+    assert asyncio.run(source.poll(limit=5)) == []
     clips2 = asyncio.run(source.poll(limit=5))
     assert [clip.name for clip in clips2] == ["b.wav"]
     source.complete(clips2[0], False)
     assert (inbox / "b.wav.failed").exists()
+    assert tmp.exists()
 
 
 def test_directory_source_limits_read_size(tmp_path) -> None:
@@ -303,9 +426,35 @@ def test_directory_source_limits_read_size(tmp_path) -> None:
     inbox.mkdir()
     (inbox / "big.wav").write_bytes(b"x" * 1000)
     source = DirectorySpeechSource(str(inbox), max_bytes=100)
+    assert asyncio.run(source.poll(limit=1)) == []
     clips = asyncio.run(source.poll(limit=1))
     assert len(clips) == 1
     assert len(clips[0].data) == 101
+
+
+def test_directory_source_cleanup_processed_by_retention(tmp_path) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    old_ts = (BASE - timedelta(days=40)).timestamp()
+    new_ts = (BASE - timedelta(days=2)).timestamp()
+    old_done = inbox / "old.wav.done"
+    old_failed = inbox / "old2.wav.failed"
+    new_done = inbox / "new.wav.done"
+    pending = inbox / "pending.wav"
+    for path in (old_done, old_failed, new_done, pending):
+        path.write_bytes(b"x")
+    os.utime(old_done, (old_ts, old_ts))
+    os.utime(old_failed, (old_ts, old_ts))
+    os.utime(new_done, (new_ts, new_ts))
+    os.utime(pending, (old_ts, old_ts))
+    source = DirectorySpeechSource(str(inbox), max_bytes=1000)
+    assert source.cleanup_processed(30, BASE) == 2
+    assert not old_done.exists()
+    assert not old_failed.exists()
+    assert new_done.exists()
+    assert pending.exists()  # необработанные WAV не удаляются
+    with pytest.raises(ValueError):
+        source.cleanup_processed(0, BASE)
 
 
 def test_run_disabled_writes_heartbeat_and_returns(
@@ -368,7 +517,6 @@ def test_run_enabled_missing_models_returns_1(tmp_path, monkeypatch: pytest.Monk
     monkeypatch.setattr(
         speech_worker_module, "create_speech_pipeline", lambda settings: BadPipeline()
     )
-
     monkeypatch.setattr(
         speech_worker_module,
         "PostgresDebugLogStore",

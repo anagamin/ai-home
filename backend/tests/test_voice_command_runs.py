@@ -17,6 +17,7 @@ from voice_command_run_store_contract import (
 from ai_house.db import DatabaseError, DatabaseUnavailableError
 from ai_house.voice_command_runs import (
     InMemoryVoiceCommandRunStore,
+    PostgresVoiceCommandRunStore,
     VoiceCommandRun,
     validate_run,
 )
@@ -47,6 +48,38 @@ def test_cleanup_uses_clock_when_now_not_given() -> None:
     now[0] = BASE + timedelta(days=31)
     assert asyncio.run(store.cleanup(30)) == 1
     assert asyncio.run(store.get(old.id)) is None
+
+
+class _FakePool:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
+
+    async def execute(self, sql: str, *args: object) -> str:
+        self.calls.append((sql, args))
+        return "DELETE 1"
+
+
+class _FakeDatabase:
+    def __init__(self) -> None:
+        self.pool = _FakePool()
+
+    async def get_pool(self) -> _FakePool:
+        return self.pool
+
+
+def test_postgres_cleanup_sql_subtracts_retention_from_explicit_now() -> None:
+    database = _FakeDatabase()
+    store = PostgresVoiceCommandRunStore(database)  # type: ignore[arg-type]
+    explicit_now = BASE + timedelta(days=31)
+    assert asyncio.run(store.cleanup(30, now=explicit_now)) == 1
+    assert asyncio.run(store.cleanup(30, now=None)) == 1
+    sql, args = database.pool.calls[0]
+    assert "COALESCE($2::timestamptz, now()) - make_interval(days => $1::integer)" in sql
+    assert "created_at <" in sql
+    assert args == (30, explicit_now)
+    sql_default, args_default = database.pool.calls[1]
+    assert sql_default == sql
+    assert args_default == (30, None)
 
 
 def test_validate_run_accepts_minimal_and_rejects_invalid() -> None:

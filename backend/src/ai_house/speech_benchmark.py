@@ -18,6 +18,7 @@ import argparse
 import asyncio
 import json
 import logging
+import re
 import statistics
 import sys
 import time
@@ -36,17 +37,12 @@ from ai_house.audio_io import (
 from ai_house.brain import answer_with_ai
 from ai_house.config import Settings, SettingsError
 from ai_house.conversation_service import ConversationResult, handle_text_message
-from ai_house.conversations import (
-    MAIN_CONVERSATION_KEY,
-    InMemoryConversationStore,
-    PostgresConversationStore,
-)
+from ai_house.conversations import InMemoryConversationStore
 from ai_house.db import Database, DatabaseError
 from ai_house.frigate import FrigateClient
 from ai_house.llm import DeepSeekProvider
 from ai_house.notification_events import (
     InMemoryNotificationEventStore,
-    PostgresNotificationEventStore,
 )
 from ai_house.speech_pipeline import SpeechPipeline, create_speech_pipeline
 from ai_house.states import InMemoryStateStore, PostgresStateStore
@@ -65,6 +61,14 @@ logger = logging.getLogger("ai_house.speech_benchmark")
 
 BrainMode = Literal["deterministic", "normal"]
 _MAX_REPORT_TEXT = 20000
+_NEGATIVE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_NEGATIVE_EXPECTED: dict[str, str] = {
+    "silence": "no_wake",
+    "no_wake": "no_wake",
+    "wake_only": "no_speech",
+}
+_NEGATIVE_ALLOWED = frozenset({"no_wake", "no_speech", "empty_transcript"})
+BENCHMARK_CONVERSATION_KEY = "speech-benchmark"  # никогда не общая история main
 
 
 def _round(value: float, digits: int = 2) -> float:
@@ -247,7 +251,12 @@ async def run_benchmark_runs(
 def run_negative_cases(
     negatives: Mapping[str, DecodedAudio], pipeline: SpeechPipeline
 ) -> list[dict[str, object]]:
-    """Негативные клипы: статус не ok (тишина/без wake word/только wake word)."""
+    """Негативные клипы: ожидается конкретный не-ok статус, error — провал.
+
+    Для известных имён (`silence`, `no_wake`, `wake_only`) проверяется точный
+    статус; для произвольного имени допустимы `no_wake`/`no_speech`/
+    `empty_transcript`. Исключение/`error` всегда считается провалом.
+    """
     reports: list[dict[str, object]] = []
     for name, audio in negatives.items():
         started = time.perf_counter()
@@ -267,10 +276,18 @@ def run_negative_cases(
         except Exception as exc:  # noqa: BLE001 - негатив фиксируется в отчёте
             error_code = type(exc).__name__
             latency["total_ms"] = _round((time.perf_counter() - started) * 1000.0)
+        expected = _NEGATIVE_EXPECTED.get(name)
+        if expected is not None:
+            passed = status == expected
+            expected_report: object = expected
+        else:
+            passed = status in _NEGATIVE_ALLOWED
+            expected_report = sorted(_NEGATIVE_ALLOWED)
         item: dict[str, object] = {
             "name": name,
             "status": status,
-            "ok": status != "ok",
+            "expected_status": expected_report,
+            "ok": passed,
             "wake_detected": wake_detected,
             "speech_detected": speech_detected,
             "transcript": transcript,
@@ -291,7 +308,11 @@ def synthesize_phrase(
     tail_silence_seconds: float = 1.0,
     synthesizer: object | None = None,
 ) -> dict[str, object]:
-    """Синтез фразы Silero TTS → PCM16 mono 16 кГц WAV с тишиной по краям."""
+    """Синтез фразы Silero TTS → WAV в родной частоте Silero (48 кГц) с тишиной.
+
+    Ресемплинг в 16 кГц выполняет speech-worker (там есть soxr); voice-образу
+    soxr не нужен. В отчёт не пишется путь к сгенерированному файлу.
+    """
     if lead_silence_seconds < 0 or tail_silence_seconds < 0:
         raise ValueError("длительности тишины не могут быть отрицательными")
     synth = synthesizer
@@ -313,23 +334,30 @@ def synthesize_phrase(
         wav_bytes,
         max_bytes=64 * 1024 * 1024,
         max_duration_seconds=120.0,
+        target_rate=None,
     )
-    pcm = silence_pcm(lead_silence_seconds) + decoded.pcm + silence_pcm(tail_silence_seconds)
-    total_duration = len(pcm) / 2 / 16000
+    source_rate = decoded.sample_rate
+    pcm = (
+        silence_pcm(lead_silence_seconds, source_rate)
+        + decoded.pcm
+        + silence_pcm(tail_silence_seconds, source_rate)
+    )
+    total_duration = len(pcm) / 2 / source_rate
     if total_duration > settings.speech_max_audio_seconds:
         raise ValueError(
             f"итоговый WAV длиннее SPEECH_MAX_AUDIO_SECONDS={settings.speech_max_audio_seconds}"
         )
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    write_wav(str(target), pcm, 16000)
+    write_wav(str(target), pcm, source_rate)
     return {
         "status": "ok",
-        "out": str(target),
+        "written": True,
         "duration_seconds": _round(total_duration, 3),
-        "sample_rate": 16000,
+        "sample_rate": source_rate,
         "channels": 1,
         "bits_per_sample": 16,
+        "note": "решение 48→16 кГц выполняет speech-worker (soxr)",
     }
 
 
@@ -341,21 +369,36 @@ def _parse_negative(raw: str) -> tuple[str, str]:
     path = path.strip()
     if not name or not path:
         raise ValueError("--negative ожидает NAME=PATH")
-    if any(ch.isspace() or not ch.isprintable() for ch in name):
-        raise ValueError("имя негативного клипа недопустимо")
+    if _NEGATIVE_NAME_RE.fullmatch(name) is None:
+        raise ValueError("имя негативного клипа: только [A-Za-z0-9_-]{1,64}, без путей/слешей")
     return name, path
 
 
 class _BenchmarkDeps:
-    """Зависимости CLI: PostgreSQL при настроенном пароле, иначе память."""
+    """Изолированные зависимости CLI.
 
-    def __init__(self, settings: Settings, mode: BrainMode, record_db: bool) -> None:
+    По умолчанию: история диалога — только память (отдельный ключ, не общая
+    `main`), `voice_messages` не используется (`speak=False`, озвучки нет),
+    состояния читаются из PostgreSQL только на чтение при настроенном пароле.
+    Запись запусков — только `--record-db`, постановка в реальную очередь
+    `voice_messages` — только `--enqueue-voice`, LLM-путь — только `--llm`/
+    `--brain-mode normal`.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        mode: BrainMode,
+        record_db: bool,
+        enqueue_voice: bool = False,
+    ) -> None:
         self.settings = settings
         self.mode = mode
         self.database: Database | None = None
         self.frigate = FrigateClient(settings.frigate_url, settings.frigate_timeout_seconds)
         self.ai: DeepSeekProvider | None = None
         self.record_db = record_db
+        self.enqueue_voice = enqueue_voice
         if mode == "normal" and settings.llm_api_key:
             self.ai = DeepSeekProvider(
                 settings.llm_api_key,
@@ -366,23 +409,34 @@ class _BenchmarkDeps:
             )
         if record_db and not settings.postgres_password:
             raise SettingsError("--record-db требует настроенный PostgreSQL (POSTGRES_PASSWORD)")
+        self.conversations = InMemoryConversationStore()
+        self.notifications = InMemoryNotificationEventStore()
         if settings.postgres_password:
             self.database = Database(settings)
-            self.conversations = PostgresConversationStore(self.database)
             self.states = PostgresStateStore(self.database)
-            self.notifications = PostgresNotificationEventStore(self.database)
-            self.voice_messages = PostgresVoiceMessageStore(self.database)
+            if enqueue_voice:
+                self.voice_messages = PostgresVoiceMessageStore(self.database)
+            else:
+                self.voice_messages = InMemoryVoiceMessageStore(
+                    notification_events=self.notifications
+                )
             self.run_store: VoiceCommandRunStore | None = (
                 PostgresVoiceCommandRunStore(self.database) if record_db else None
             )
-            self.stores = "postgres"
         else:
-            self.conversations = InMemoryConversationStore()
             self.states = InMemoryStateStore()
-            self.notifications = InMemoryNotificationEventStore()
             self.voice_messages = InMemoryVoiceMessageStore(notification_events=self.notifications)
             self.run_store = None
-            self.stores = "memory"
+        self.stores = {
+            "history": "memory-isolated",
+            "states": "postgres" if settings.postgres_password else "memory",
+            "voice_messages": (
+                "postgres"
+                if (enqueue_voice and settings.postgres_password)
+                else ("memory" if enqueue_voice else "disabled")
+            ),
+            "runs": "postgres" if self.run_store is not None else "disabled",
+        }
 
     async def handle_text(self, text: str) -> ConversationResult:
         return await handle_text_message(
@@ -394,9 +448,9 @@ class _BenchmarkDeps:
             states=self.states,
             notifications=self.notifications,
             voice_messages=self.voice_messages,
-            speak=True,
+            speak=self.enqueue_voice,
             source="synthetic",
-            conversation_key=MAIN_CONVERSATION_KEY,
+            conversation_key=BENCHMARK_CONVERSATION_KEY,
             answer_fn=answer_with_ai,
         )
 
@@ -424,9 +478,12 @@ async def _run_command(args: argparse.Namespace) -> tuple[int, dict[str, object]
     settings = Settings.from_env()
     if args.runs < 1 or args.runs > 100:
         raise SettingsError("--runs должен быть в диапазоне 1..100")
-    mode: BrainMode = args.brain_mode or settings.speech_brain_mode
-    if args.brain_mode == "llm":
+    if args.llm:
+        mode: BrainMode = "normal"
+    elif args.brain_mode in ("normal", "llm"):
         mode = "normal"
+    else:
+        mode = "deterministic"
     audio = _load_audio(settings, args.wav)
     negatives: dict[str, DecodedAudio] = {}
     for raw in args.negative or []:
@@ -443,7 +500,7 @@ async def _run_command(args: argparse.Namespace) -> tuple[int, dict[str, object]
         raise RuntimeError(f"модели недоступны: {exc}") from exc
     model_load_ms = _round((time.perf_counter() - load_started) * 1000.0)
 
-    deps = _BenchmarkDeps(settings, mode, args.record_db)
+    deps = _BenchmarkDeps(settings, mode, args.record_db, args.enqueue_voice)
     usage_before = _usage_snapshot()
     try:
         runs = await run_benchmark_runs(
@@ -466,6 +523,7 @@ async def _run_command(args: argparse.Namespace) -> tuple[int, dict[str, object]
         "command": "run",
         "mode": mode,
         "source": "synthetic",
+        "enqueue_voice": deps.enqueue_voice,
         "stores": deps.stores,
         "models": {
             "wake_model": settings.speech_wake_model_name,
@@ -475,7 +533,7 @@ async def _run_command(args: argparse.Namespace) -> tuple[int, dict[str, object]
         },
         "audio": {
             "duration_seconds": _round(audio.duration_seconds, 3),
-            "sample_rate": 16000,
+            "sample_rate": audio.sample_rate,
             "original_sample_rate": audio.original_sample_rate,
         },
         "model_load_ms": model_load_ms,
@@ -508,22 +566,32 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--brain-mode",
         choices=("deterministic", "normal", "llm"),
         default=None,
-        help="deterministic (без LLM) или normal/llm (LLM-путь DeepSeek при LLM_API_KEY)",
+        help="deterministic (по умолчанию, без LLM) или normal/llm (DeepSeek при LLM_API_KEY)",
+    )
+    run_parser.add_argument(
+        "--llm",
+        action="store_true",
+        help="opt-in: LLM-путь (эквивалент --brain-mode normal)",
     )
     run_parser.add_argument(
         "--negative",
         action="append",
         default=[],
         metavar="NAME=PATH",
-        help="негативный клип (повторяемый): тишина, без wake word, только wake word",
+        help="негативный клип (повторяемый): silence/no_wake/wake_only или своё имя [A-Za-z0-9_-]",
     )
     run_parser.add_argument(
         "--record-db",
         action="store_true",
-        help="записать запуски в voice_command_runs (нужен PostgreSQL)",
+        help="opt-in: записать запуски в voice_command_runs (нужен PostgreSQL)",
+    )
+    run_parser.add_argument(
+        "--enqueue-voice",
+        action="store_true",
+        help="opt-in: ставить ответ в voice_messages (по умолчанию озвучка не ставится)",
     )
     run_parser.add_argument("--json-out", default=None, help="дописать JSON-отчёт в файл")
-    synth_parser = sub.add_parser("synth", help="синтез фразы Silero TTS в 16 кГц WAV")
+    synth_parser = sub.add_parser("synth", help="синтез фразы Silero TTS в WAV 48 кГц")
     synth_parser.add_argument("--text", required=True)
     synth_parser.add_argument("--out", required=True)
     synth_parser.add_argument("--lead-silence-seconds", type=float, default=1.0)

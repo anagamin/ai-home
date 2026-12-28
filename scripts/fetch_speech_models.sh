@@ -35,6 +35,8 @@ from pathlib import Path
 manifest_path = Path(sys.argv[1])
 target_root = Path(sys.argv[2])
 include_v3 = sys.argv[3] == "1"
+DOWNLOAD_TIMEOUT_SECONDS = 60
+MAX_FILE_BYTES = 512 * 1024 * 1024
 
 
 def fail(message: str) -> None:
@@ -78,6 +80,8 @@ def sha256_file(path: Path) -> str:
 
 
 for dest, url, expected_sha, expected_size in entries:
+    if expected_size <= 0 or expected_size > MAX_FILE_BYTES:
+        fail(f"недопустимый size_bytes в манифесте для {dest}")
     if dest.is_file():
         actual_sha = sha256_file(dest)
         if actual_sha == expected_sha and dest.stat().st_size == expected_size:
@@ -94,13 +98,21 @@ for dest, url, expected_sha, expected_size in entries:
         digest = hashlib.sha256()
         size = 0
         request = urllib.request.Request(url, headers={"User-Agent": "ai-house-fetch-models/1"})
-        with os.fdopen(tmp_fd, "wb") as output, urllib.request.urlopen(request, timeout=120) as response:
+        with os.fdopen(tmp_fd, "wb") as output, urllib.request.urlopen(
+            request, timeout=DOWNLOAD_TIMEOUT_SECONDS
+        ) as response:
+            content_length = response.headers.get("Content-Length")
+            if content_length is not None and content_length.isdigit():
+                if int(content_length) > expected_size:
+                    fail(f"Content-Length больше ожидаемого размера: {dest}")
             while True:
                 chunk = response.read(1024 * 1024)
                 if not chunk:
                     break
                 digest.update(chunk)
                 size += len(chunk)
+                if size > expected_size:
+                    fail(f"размер скачиваемого файла превышает ожидаемый: {dest}")
                 output.write(chunk)
         if size != expected_size or digest.hexdigest() != expected_sha:
             fail(

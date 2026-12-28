@@ -228,8 +228,9 @@ services:
 
   homeassistant:
     # Home Assistant Container без add-ons (ADR-0014): только базовый UI,
-    # без интеграций/MQTT/устройств и без privileged. Сеть хоста — доступ
-    # только из LAN/VPN; порт 8123 отдельно не публикуется.
+    # без интеграций/MQTT/устройств и без privileged. network_mode: host —
+    # HA слушает 8123 на всех интерфейсах хоста; доступ ограничивать
+    # файрволом/NAT/сегментацией сети (LAN/VPN), наружу не публиковать.
     image: ghcr.io/home-assistant/home-assistant:2026.12.3
     container_name: ai-house-homeassistant
     restart: unless-stopped
@@ -256,11 +257,14 @@ services:
 
   speech-worker:
     # Голосовой ввод (ADR-0014): wake word (openWakeWord ONNX) → VAD (Silero)
-    # → STT (GigaAM v4 через onnx-asr) → Conversation Service → voice_messages.
+    # → STT (GigaAM v4 через onnx-asr) → Conversation Service.
     # Источник сейчас — WAV в /run/speech-worker/inbox (данные хоста
     # /srv/ai-house/data/speech-worker); модели монтируются /models:ro.
-    # По умолчанию SPEECH_ENABLED=false (модели не загружаются, heartbeat
-    # поддерживается, контейнер не уходит в restart-loop).
+    # По умолчанию SPEECH_ENABLED=false и SPEECH_BRAIN_MODE=deterministic;
+    # постановка ответа в voice_messages только при SPEECH_ENQUEUE_VOICE=true
+    # (по умолчанию false — реального воспроизведения на колонке нет).
+    # По умолчанию модели не загружаются, heartbeat поддерживается, контейнер
+    # не уходит в restart-loop.
     build:
       context: ./backend
       dockerfile: Dockerfile.speech

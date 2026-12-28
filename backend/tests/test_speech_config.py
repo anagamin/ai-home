@@ -26,7 +26,10 @@ def test_speech_defaults_disabled_and_local_paths() -> None:
     assert settings.speech_enabled is False
     assert settings.speech_poll_seconds == 1.0
     assert settings.speech_threads == 1
-    assert settings.speech_brain_mode == "normal"
+    assert settings.speech_brain_mode == "deterministic"
+    assert settings.speech_enqueue_voice is False
+    assert settings.speech_max_attempts == 3
+    assert settings.speech_retry_backoff_seconds == 5.0
     assert settings.speech_wake_model_name == "nafanya"
     assert settings.speech_wake_model_path == "/models/wake/nafanya.onnx"
     assert settings.speech_wake_mel_model_path == "/models/wake/melspectrogram.onnx"
@@ -55,7 +58,10 @@ def test_speech_custom_values() -> None:
             "SPEECH_ENABLED": "true",
             "SPEECH_POLL_SECONDS": "2.5",
             "SPEECH_THREADS": "2",
-            "SPEECH_BRAIN_MODE": "deterministic",
+            "SPEECH_BRAIN_MODE": "normal",
+            "SPEECH_ENQUEUE_VOICE": "true",
+            "SPEECH_MAX_ATTEMPTS": "5",
+            "SPEECH_RETRY_BACKOFF_SECONDS": "2.5",
             "SPEECH_WAKE_MODEL_NAME": "custom_wake",
             "SPEECH_WAKE_MODEL_PATH": "/models/wake/custom.onnx",
             "SPEECH_WAKE_MEL_MODEL_PATH": "/models/wake/mel.onnx",
@@ -81,7 +87,10 @@ def test_speech_custom_values() -> None:
     assert settings.speech_enabled is True
     assert settings.speech_poll_seconds == 2.5
     assert settings.speech_threads == 2
-    assert settings.speech_brain_mode == "deterministic"
+    assert settings.speech_brain_mode == "normal"
+    assert settings.speech_enqueue_voice is True
+    assert settings.speech_max_attempts == 5
+    assert settings.speech_retry_backoff_seconds == 2.5
     assert settings.speech_wake_model_name == "custom_wake"
     assert settings.speech_stt_model_name == "gigaam-v3-e2e-ctc"
     assert settings.speech_stt_quantization == "fp16"
@@ -101,6 +110,11 @@ def test_speech_custom_values() -> None:
         ("SPEECH_THREADS", "17"),
         ("SPEECH_POLL_SECONDS", "0"),
         ("SPEECH_BRAIN_MODE", "llm"),
+        ("SPEECH_ENQUEUE_VOICE", "maybe"),
+        ("SPEECH_MAX_ATTEMPTS", "0"),
+        ("SPEECH_MAX_ATTEMPTS", "21"),
+        ("SPEECH_RETRY_BACKOFF_SECONDS", "0"),
+        ("SPEECH_RETRY_BACKOFF_SECONDS", "301"),
         ("SPEECH_WAKE_THRESHOLD", "1.5"),
         ("SPEECH_VAD_THRESHOLD", "-0.1"),
         ("SPEECH_VAD_PREROLL_MS", "0"),

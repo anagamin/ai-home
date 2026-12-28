@@ -10,10 +10,15 @@ import pytest
 from conftest import make_settings
 from speech_test_utils import make_pcm, make_wav
 
+import ai_house.speech_benchmark as benchmark_module
 from ai_house.audio_io import DecodedAudio, decode_wav
+from ai_house.config import SettingsError
 from ai_house.conversation_service import ConversationResult, VoiceQueueResult
+from ai_house.conversations import InMemoryConversationStore
 from ai_house.service import ChatAnswer
 from ai_house.speech_benchmark import (
+    BENCHMARK_CONVERSATION_KEY,
+    _BenchmarkDeps,
     _parse_args,
     _parse_negative,
     run_benchmark_runs,
@@ -24,6 +29,7 @@ from ai_house.speech_benchmark import (
 )
 from ai_house.speech_pipeline import PipelineResult
 from ai_house.voice_command_runs import InMemoryVoiceCommandRunStore
+from ai_house.voice_messages import InMemoryVoiceMessageStore
 
 
 def _audio(seconds: float = 1.0) -> DecodedAudio:
@@ -191,12 +197,38 @@ def test_negative_cases_report_and_expected_statuses() -> None:
     assert [item["name"] for item in reports] == ["silence", "no_wake", "wake_only"]
     assert [item["status"] for item in reports] == ["no_wake", "no_wake", "no_speech"]
     assert all(item["ok"] is True for item in reports)
+    assert [item["expected_status"] for item in reports] == [
+        "no_wake",
+        "no_wake",
+        "no_speech",
+    ]
     assert reports[2]["wake_detected"] is True
     assert "pcm" not in json.dumps(reports, ensure_ascii=False)
 
-    pipeline_ok = SequencePipeline([_ok_result()])
-    wrong = run_negative_cases({"silence": _audio()}, pipeline_ok)
+    # Неверный конкретный статус у известного негатива — провал.
+    pipeline_wrong_status = SequencePipeline([wake_only])
+    wrong = run_negative_cases({"silence": _audio()}, pipeline_wrong_status)
     assert wrong[0]["ok"] is False
+
+    pipeline_ok = SequencePipeline([_ok_result()])
+    wrong_ok = run_negative_cases({"silence": _audio()}, pipeline_ok)
+    assert wrong_ok[0]["ok"] is False
+
+    # Исключение/error — всегда провал (не считается успешным негативом).
+    class RaisingPipeline:
+        def process(self, pcm: bytes, sample_rate: int = 16000) -> PipelineResult:
+            raise RuntimeError("boom")
+
+    failed = run_negative_cases({"silence": _audio()}, RaisingPipeline())  # type: ignore[arg-type]
+    assert failed[0]["status"] == "error"
+    assert failed[0]["ok"] is False
+    assert failed[0]["error"] == "RuntimeError"
+
+    # Произвольное имя: допустимы только no_wake/no_speech/empty_transcript.
+    custom = run_negative_cases({"custom": _audio()}, SequencePipeline([silence]))
+    assert custom[0]["ok"] is True
+    custom_error = run_negative_cases({"custom": _audio()}, RaisingPipeline())  # type: ignore[arg-type]
+    assert custom_error[0]["ok"] is False
 
 
 def test_summarize_latency_handles_missing_keys() -> None:
@@ -235,14 +267,18 @@ def test_synthesize_phrase_resamples_48k_and_adds_silence(tmp_path: Path) -> Non
     )
     assert synth.texts == ["Нафаня, проверь слежение за домом"]
     assert report["status"] == "ok"
-    assert report["sample_rate"] == 16000
+    assert report["sample_rate"] == 48000  # синтез в родной частоте Silero, без soxr
     assert report["duration_seconds"] == pytest.approx(2.5, abs=0.01)
-    decoded = decode_wav(out.read_bytes(), max_bytes=1_000_000, max_duration_seconds=10)
-    assert decoded.original_sample_rate == 16000
+    assert "out" not in report and str(out) not in json.dumps(report)
+    decoded = decode_wav(
+        out.read_bytes(), max_bytes=2_000_000, max_duration_seconds=10, target_rate=None
+    )
+    assert decoded.original_sample_rate == 48000
+    assert decoded.sample_rate == 48000
     assert decoded.duration_seconds == pytest.approx(2.5, abs=0.01)
     pcm = decoded.pcm
-    assert pcm[: 16000 * 2] == b"\x00\x00" * 16000  # lead silence
-    assert pcm[-16000 * 2 :] == b"\x00\x00" * 16000  # tail silence
+    assert pcm[: 48000 * 2] == b"\x00\x00" * 48000  # lead silence
+    assert pcm[-48000 * 2 :] == b"\x00\x00" * 48000  # tail silence
 
 
 def test_synthesize_phrase_rejects_bad_silence_and_too_long(tmp_path: Path) -> None:
@@ -287,10 +323,74 @@ def test_parse_args_run_and_negative_validation() -> None:
     assert args.runs == 3
     assert args.brain_mode == "deterministic"
     assert args.negative == ["silence=s.wav"]
+    assert args.enqueue_voice is False
+    assert args.llm is False
     assert _parse_negative(" wake_only = wake.wav ") == ("wake_only", "wake.wav")
-    for raw in ("bad", "=path.wav", "name=", "bad name=path.wav"):
+    for raw in (
+        "bad",
+        "=path.wav",
+        "name=",
+        "bad name=path.wav",
+        "a/b=path.wav",
+        "..\\x=path.wav",
+        "../x=path.wav",
+        "x" * 65 + "=path.wav",
+    ):
         with pytest.raises(ValueError):
             _parse_negative(raw)
+    opt_in = _parse_args(
+        [
+            "run",
+            "--wav",
+            "a.wav",
+            "--llm",
+            "--enqueue-voice",
+            "--record-db",
+        ]
+    )
+    assert opt_in.llm is True
+    assert opt_in.enqueue_voice is True
+    assert opt_in.record_db is True
     synth_args = _parse_args(["synth", "--text", "привет", "--out", "out.wav"])
     assert synth_args.command == "synth"
     assert synth_args.lead_silence_seconds == 1.0
+
+
+def test_benchmark_deps_isolated_by_default_and_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[dict[str, object]] = []
+
+    async def fake_handle_text(text: str, **kwargs: object) -> ConversationResult:
+        captured.append(kwargs)
+        return ConversationResult(answer=ChatAnswer("ok", "ok"))
+
+    monkeypatch.setattr(benchmark_module, "handle_text_message", fake_handle_text)
+    settings = make_settings(postgres_password="")
+    deps = _BenchmarkDeps(settings, "deterministic", record_db=False, enqueue_voice=False)
+    result = asyncio.run(deps.handle_text("проверь слежение за домом"))
+    asyncio.run(deps.aclose())
+    assert result.answer.reply == "ok"
+    call = captured[0]
+    assert call["speak"] is False
+    assert call["conversation_key"] == BENCHMARK_CONVERSATION_KEY
+    assert call["conversation_key"] != "main"
+    assert isinstance(call["conversations"], InMemoryConversationStore)
+    assert isinstance(call["voice_messages"], InMemoryVoiceMessageStore)
+    assert call["ai"] is None
+    assert deps.stores == {
+        "history": "memory-isolated",
+        "states": "memory",
+        "voice_messages": "disabled",
+        "runs": "disabled",
+    }
+
+    monkeypatch.setattr(benchmark_module, "handle_text_message", fake_handle_text)
+    deps_voice = _BenchmarkDeps(settings, "deterministic", record_db=False, enqueue_voice=True)
+    asyncio.run(deps_voice.handle_text("привет"))
+    asyncio.run(deps_voice.aclose())
+    assert captured[1]["speak"] is True
+    assert captured[1]["conversation_key"] == BENCHMARK_CONVERSATION_KEY
+
+    with pytest.raises(SettingsError, match="--record-db"):
+        _BenchmarkDeps(settings, "deterministic", record_db=True)

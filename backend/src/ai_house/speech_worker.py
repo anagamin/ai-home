@@ -2,10 +2,13 @@
 
 Источник аудио сейчас — каталог `SPEECH_INBOX_DIR` с WAV-файлами (интерфейс
 `SpeechAudioSource`; микрофон/PipeWire добавляются позже без изменения STT,
-пайплайна и Conversation Service). Воркер пишет heartbeat-файл для
-healthcheck, разбирает по одному файлу за цикл, ведёт учёт запусков в
-`voice_command_runs` (retention 30 дней) и ставит ответ в `voice_messages`
-(без реального воспроизведения на колонке на этом этапе).
+пайплайна и Conversation Service). Файл принимается только после стабильного
+размера/mtime (рекомендуется запись во временное имя → атомарный `mv` в inbox).
+Воркер пишет heartbeat-файл для healthcheck, разбирает по одному файлу за цикл,
+ведёт учёт запусков в `voice_command_runs` (retention 30 дней), чистит старые
+`.done`/`.failed` и постановку ответа в `voice_messages` выполняет только при
+явном `SPEECH_ENQUEUE_VOICE=true` (по умолчанию false — без реального
+воспроизведения на колонке на этом этапе).
 
 При `SPEECH_ENABLED=false` модели не загружаются: воркер держит heartbeat
 со статусом `disabled` и ждёт остановки (без restart-loop контейнера).
@@ -15,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import signal
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -50,7 +54,7 @@ from ai_house.speech_pipeline import (
     create_speech_pipeline,
 )
 from ai_house.states import PostgresStateStore
-from ai_house.stt import STTError
+from ai_house.stt import STTError, STTTranscriptionError
 from ai_house.vad import VadError
 from ai_house.voice_command_runs import (
     PostgresVoiceCommandRunStore,
@@ -65,6 +69,7 @@ logger = logging.getLogger("ai_house.speech_worker")
 _CLEANUP_INTERVAL_SECONDS = 3600.0
 _CLEANUP_RETRY_SECONDS = 60.0
 _MAX_TEXT_LENGTH = 20000
+_MAX_RETRY_BACKOFF_SECONDS = 300.0
 
 
 @dataclass(frozen=True)
@@ -82,6 +87,8 @@ class SpeechAudioSource(Protocol):
 
     def complete(self, clip: AudioClip, success: bool) -> None: ...
 
+    def cleanup_processed(self, retention_days: int, now: datetime) -> int: ...
+
 
 class DirectorySpeechSource:
     """Файловый источник: `*.wav` из inbox; после обработки — `.done`/`.failed`."""
@@ -89,29 +96,51 @@ class DirectorySpeechSource:
     def __init__(self, inbox_dir: str, *, max_bytes: int) -> None:
         self._inbox = Path(inbox_dir)
         self._max_bytes = max_bytes
+        # имя → (size, mtime_ns): файл считается готовым после двух одинаковых poll
+        self._seen_stats: dict[str, tuple[int, int]] = {}
 
     def ensure_ready(self) -> None:
         self._inbox.mkdir(parents=True, exist_ok=True)
 
     async def poll(self, limit: int = 1) -> list[AudioClip]:
+        return await asyncio.to_thread(self._poll_sync, limit)
+
+    def _poll_sync(self, limit: int) -> list[AudioClip]:
         self.ensure_ready()
         clips: list[AudioClip] = []
+        current_names: set[str] = set()
         for path in sorted(self._inbox.glob("*.wav")):
+            if path.name.startswith(".") or not path.is_file():
+                continue
+            current_names.add(path.name)
+            try:
+                stat = path.stat()
+            except OSError as exc:
+                logger.warning("Не удалось проверить WAV в inbox (%s)", type(exc).__name__)
+                continue
+            key = (int(stat.st_size), int(stat.st_mtime_ns))
+            if self._seen_stats.get(path.name) != key:
+                # Файл мог ещё дописываться: запоминаем состояние и ждём следующий цикл.
+                self._seen_stats[path.name] = key
+                continue
             if len(clips) >= limit:
-                break
-            if not path.is_file():
                 continue
             try:
                 with path.open("rb") as stream:
                     data = stream.read(self._max_bytes + 1)
             except OSError as exc:
                 logger.warning("Не удалось прочитать WAV из inbox (%s)", type(exc).__name__)
+                self._seen_stats.pop(path.name, None)
                 continue
             clips.append(AudioClip(name=path.name, data=data))
+        for name in list(self._seen_stats):
+            if name not in current_names:
+                del self._seen_stats[name]
         return clips
 
     def complete(self, clip: AudioClip, success: bool) -> None:
         name = Path(clip.name).name
+        self._seen_stats.pop(name, None)
         path = self._inbox / name
         if not path.exists():
             return
@@ -125,6 +154,22 @@ class DirectorySpeechSource:
             path.rename(target)
         except OSError as exc:
             logger.warning("Не удалось переименовать WAV в inbox (%s)", type(exc).__name__)
+
+    def cleanup_processed(self, retention_days: int, now: datetime) -> int:
+        """Удаляет `.wav.done`/`.wav.failed` старше retention_days по mtime."""
+        if retention_days < 1:
+            raise ValueError("retention_days должен быть положительным")
+        cutoff = now.timestamp() - retention_days * 86400.0
+        removed = 0
+        for pattern in ("*.wav.done", "*.wav.failed"):
+            for path in self._inbox.glob(pattern):
+                try:
+                    if path.is_file() and path.stat().st_mtime < cutoff:
+                        path.unlink()
+                        removed += 1
+                except OSError as exc:
+                    logger.warning("Не удалось удалить обработанный WAV (%s)", type(exc).__name__)
+        return removed
 
 
 def _error_code(exc: Exception) -> str:
@@ -145,6 +190,11 @@ def _error_code(exc: Exception) -> str:
     if isinstance(exc, SpeechPipelineBusyError):
         return "pipeline_busy"
     return "unexpected_error"
+
+
+def _is_retryable(exc: Exception) -> bool:
+    """Временные сбои STT/занятости пайплайна — повтор с backoff, файл не теряем."""
+    return isinstance(exc, STTTranscriptionError | SpeechPipelineBusyError)
 
 
 class SpeechWorker:
@@ -171,6 +221,8 @@ class SpeechWorker:
         self._heartbeat_path = Path(settings.speech_heartbeat_path)
         self._last_cleanup: float | None = None
         self._cleanup_retry_at: float | None = None
+        self._attempts: dict[str, int] = {}
+        self._retry_at: dict[str, float] = {}
         self._wake_model_label = settings.speech_wake_model_name
         self._stt_model_label = self._stt_label(settings)
 
@@ -218,24 +270,36 @@ class SpeechWorker:
                 dedup_key=f"db:cleanup_voice_command_runs:{type(exc).__name__}",
             )
             return
+        removed_files = 0
+        try:
+            removed_files = await asyncio.to_thread(
+                self._source.cleanup_processed, retention_days, now_dt
+            )
+        except Exception as exc:  # noqa: BLE001 - очистка файлов не роняет цикл
+            logger.warning("Очистка обработанных WAV не выполнена (%s)", type(exc).__name__)
         self._last_cleanup = now
         self._cleanup_retry_at = None
-        if removed:
-            logger.info("Очистка голосовых запусков: удалено %s", removed)
+        if removed or removed_files:
+            logger.info("Очистка голосовых запусков: БД=%s, файлов=%s", removed, removed_files)
             await self._debug_log(
                 "info",
                 "Очистка голосовых запусков",
-                {"removed": removed, "retention_days": retention_days},
+                {
+                    "removed": removed,
+                    "removed_files": removed_files,
+                    "retention_days": retention_days,
+                },
             )
 
     async def run_once(self) -> None:
-        """Один цикл: heartbeat, очистка, не более одного WAV из источника."""
+        """Один цикл: heartbeat, очистка, не более одного готового WAV из источника."""
         self.write_heartbeat("ready")
         now = self._clock()
         await self._maybe_cleanup(now)
         try:
             clips = await self._source.poll(limit=1)
-        except Exception as exc:  # noqa: BLE001 - сбой источника не роняет цикл
+        except Exception as exc:  # noqa: BLE001 - сбой источника не роняет цикл,
+            # следующий poll повторит попытку (файл не помечается обработанным)
             logger.warning("Источник аудио недоступен (%s)", type(exc).__name__)
             await self._debug_log(
                 "warning",
@@ -245,10 +309,13 @@ class SpeechWorker:
             )
             return
         for clip in clips:
+            retry_at = self._retry_at.get(clip.name)
+            if retry_at is not None and now < retry_at:
+                continue
             await self._process_clip(clip)
         self.write_heartbeat("ready")
 
-    async def _record_run(self, run: VoiceCommandRun) -> None:
+    async def _record_run(self, run: VoiceCommandRun) -> bool:
         try:
             await self._run_store.add(run)
         except DatabaseError as exc:
@@ -259,8 +326,73 @@ class SpeechWorker:
                 {"stage": "record_run", "error_type": type(exc).__name__},
                 dedup_key=f"record_run:{type(exc).__name__}",
             )
+            return False
         except ValueError as exc:
             logger.warning("Некорректная запись голосового запуска (%s)", type(exc).__name__)
+            return False
+        return True
+
+    def _schedule_retry(self, clip_name: str, now: float) -> bool:
+        """Запланировать повтор; False — попытки исчерпаны."""
+        attempts = self._attempts.get(clip_name, 0) + 1
+        self._attempts[clip_name] = attempts
+        if attempts >= self._settings.speech_max_attempts:
+            return False
+        backoff = min(
+            self._settings.speech_retry_backoff_seconds * (2 ** (attempts - 1)),
+            _MAX_RETRY_BACKOFF_SECONDS,
+        )
+        self._retry_at[clip_name] = now + backoff
+        return True
+
+    def _clear_retry(self, clip_name: str) -> None:
+        self._attempts.pop(clip_name, None)
+        self._retry_at.pop(clip_name, None)
+
+    async def _complete(self, clip: AudioClip, success: bool) -> None:
+        try:
+            await asyncio.to_thread(self._source.complete, clip, success)
+        except Exception as exc:  # noqa: BLE001 - ошибка rename не роняет воркер
+            logger.warning("Не удалось пометить WAV обработанным (%s)", type(exc).__name__)
+        self._clear_retry(clip.name)
+
+    async def _finish_run(
+        self, clip: AudioClip, run: VoiceCommandRun, *, complete_success: bool
+    ) -> None:
+        recorded = await self._record_run(run)
+        if not recorded:
+            now = self._clock()
+            if self._schedule_retry(clip.name, now):
+                await self._debug_log(
+                    "warning",
+                    "Запуск не сохранён — файл остаётся в inbox для повтора",
+                    {"stage": "record_run", "attempt": self._attempts[clip.name]},
+                    dedup_key=f"record_retry:{clip.name}",
+                )
+                return
+            # Попытки записи исчерпаны: не помечаем .done, фиксируем .failed.
+            await self._complete(clip, False)
+            return
+        await self._complete(clip, complete_success)
+
+    async def _handle_retryable_error(
+        self, clip: AudioClip, error_code: str, error_type: str, now: float
+    ) -> bool:
+        if not self._schedule_retry(clip.name, now):
+            return False
+        logger.warning("Временная ошибка голосового клипа (%s), повтор позже", error_code)
+        await self._debug_log(
+            "warning",
+            "Временная ошибка обработки голосового клипа",
+            {
+                "stage": "retry",
+                "reason": error_code,
+                "error_type": error_type,
+                "attempt": self._attempts[clip.name],
+            },
+            dedup_key=f"retry:{error_code}:{error_type}",
+        )
+        return True
 
     def _base_latency(self, started: float) -> dict[str, float]:
         return {"total_ms": round((time.perf_counter() - started) * 1000.0, 2)}
@@ -272,6 +404,7 @@ class SpeechWorker:
         result: PipelineResult | None = None
         error_code: str | None = None
         error_type: str | None = None
+        retryable = False
         try:
             decoded = decode_wav(
                 clip.data,
@@ -282,6 +415,7 @@ class SpeechWorker:
         except Exception as exc:  # noqa: BLE001 - классифицируется и не роняет воркер
             error_code = _error_code(exc)
             error_type = type(exc).__name__
+            retryable = _is_retryable(exc)
             logger.warning("Голосовой клип не обработан: %s (%s)", error_code, error_type)
             await self._debug_log(
                 "warning",
@@ -289,6 +423,13 @@ class SpeechWorker:
                 {"stage": "pipeline", "reason": error_code, "error_type": error_type},
                 dedup_key=f"pipeline:{error_code}:{error_type}",
             )
+
+        if error_code is not None and retryable:
+            if await self._handle_retryable_error(
+                clip, error_code, error_type or "", self._clock()
+            ):
+                self.write_heartbeat("ready")
+                return
 
         if decoded is not None and result is not None and result.status == "ok":
             await self._handle_recognized(clip, decoded, result, started)
@@ -308,8 +449,7 @@ class SpeechWorker:
                 latency_ms=dict(result.latency_ms),
                 created_at=now_dt,
             )
-            await self._record_run(run)
-            self._source.complete(clip, True)
+            await self._finish_run(clip, run, complete_success=True)
         else:
             run = VoiceCommandRun(
                 id=uuid.uuid4(),
@@ -322,8 +462,7 @@ class SpeechWorker:
                 latency_ms=self._base_latency(started),
                 created_at=now_dt,
             )
-            await self._record_run(run)
-            self._source.complete(clip, False)
+            await self._finish_run(clip, run, complete_success=False)
         self.write_heartbeat("ready")
 
     async def _handle_recognized(
@@ -350,23 +489,21 @@ class SpeechWorker:
             latency = dict(result.latency_ms)
             latency["brain_ms"] = round((time.perf_counter() - handler_started) * 1000.0, 2)
             latency["total_ms"] = self._base_latency(started)["total_ms"]
-            await self._record_run(
-                VoiceCommandRun(
-                    id=uuid.uuid4(),
-                    source="file",
-                    status="error",
-                    wake_model=self._wake_model_label,
-                    stt_model=self._stt_model_label,
-                    transcript=transcript[:_MAX_TEXT_LENGTH] or None,
-                    error=error_code,
-                    wake_score=result.wake_score,
-                    audio_duration_seconds=decoded.duration_seconds,
-                    command_duration_seconds=result.command_duration_seconds,
-                    latency_ms=latency,
-                    created_at=datetime.fromtimestamp(self._clock(), tz=UTC),
-                )
+            run = VoiceCommandRun(
+                id=uuid.uuid4(),
+                source="file",
+                status="error",
+                wake_model=self._wake_model_label,
+                stt_model=self._stt_model_label,
+                transcript=transcript[:_MAX_TEXT_LENGTH] or None,
+                error=error_code,
+                wake_score=result.wake_score,
+                audio_duration_seconds=decoded.duration_seconds,
+                command_duration_seconds=result.command_duration_seconds,
+                latency_ms=latency,
+                created_at=datetime.fromtimestamp(self._clock(), tz=UTC),
             )
-            self._source.complete(clip, False)
+            await self._finish_run(clip, run, complete_success=False)
             self.write_heartbeat("ready")
             return
         brain_ms = round((time.perf_counter() - handler_started) * 1000.0, 2)
@@ -377,25 +514,23 @@ class SpeechWorker:
         voice_message_id = None
         if conversation.voice is not None and conversation.voice.status == "queued":
             voice_message_id = conversation.voice.message_id
-        await self._record_run(
-            VoiceCommandRun(
-                id=uuid.uuid4(),
-                source="file",
-                status="ok",
-                wake_model=self._wake_model_label,
-                stt_model=self._stt_model_label,
-                transcript=transcript[:_MAX_TEXT_LENGTH] or None,
-                reply=answer.reply[:_MAX_TEXT_LENGTH],
-                answer_status=answer.status,
-                voice_message_id=voice_message_id,
-                wake_score=result.wake_score,
-                audio_duration_seconds=decoded.duration_seconds,
-                command_duration_seconds=result.command_duration_seconds,
-                latency_ms=latency,
-                created_at=datetime.fromtimestamp(self._clock(), tz=UTC),
-            )
+        run = VoiceCommandRun(
+            id=uuid.uuid4(),
+            source="file",
+            status="ok",
+            wake_model=self._wake_model_label,
+            stt_model=self._stt_model_label,
+            transcript=transcript[:_MAX_TEXT_LENGTH] or None,
+            reply=answer.reply[:_MAX_TEXT_LENGTH],
+            answer_status=answer.status,
+            voice_message_id=voice_message_id,
+            wake_score=result.wake_score,
+            audio_duration_seconds=decoded.duration_seconds,
+            command_duration_seconds=result.command_duration_seconds,
+            latency_ms=latency,
+            created_at=datetime.fromtimestamp(self._clock(), tz=UTC),
         )
-        self._source.complete(clip, True)
+        await self._finish_run(clip, run, complete_success=True)
         self.write_heartbeat("ready")
 
     async def run_forever(
@@ -510,7 +645,7 @@ async def run(
             states=states,
             notifications=notifications,
             voice_messages=voice_messages,
-            speak=True,
+            speak=settings.speech_enqueue_voice,
             source="speech",
             conversation_key=MAIN_CONVERSATION_KEY,
             debug_log=debug_log,
@@ -532,9 +667,12 @@ async def run(
             {
                 "status": "started",
                 "brain_mode": settings.speech_brain_mode,
+                "enqueue_voice": settings.speech_enqueue_voice,
             },
         )
         await worker.run_forever(stop_event=stop_event, sleep=sleep)
+        logger.info("Воркер голосового ввода остановлен")
+        await debug_log.info("Воркер голосового ввода остановлен", {"status": "stopped"})
     except asyncio.CancelledError:
         logger.info("Воркер голосового ввода остановлен")
         await debug_log.info("Воркер голосового ввода остановлен", {"status": "stopped"})
@@ -546,6 +684,27 @@ async def run(
     return 0
 
 
+async def _run_with_signals() -> int:
+    """Graceful shutdown по SIGTERM/SIGINT (как у сервисов compose)."""
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError):
+            # Windows/вне main-потока: мягкий fallback через signal.signal.
+            try:
+                signal.signal(
+                    sig,
+                    lambda *_args, event=stop_event, active_loop=loop: (
+                        active_loop.call_soon_threadsafe(event.set)
+                    ),
+                )
+            except (ValueError, OSError):
+                pass
+    return await run(stop_event=stop_event)
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -554,7 +713,7 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     try:
-        code = asyncio.run(run())
+        code = asyncio.run(_run_with_signals())
     except KeyboardInterrupt:
         code = 0
     except SettingsError as exc:

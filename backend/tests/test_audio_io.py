@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import importlib.util
+
 import pytest
 from speech_test_utils import make_pcm, make_wav
 
+import ai_house.audio_io as audio_io
 from ai_house.audio_io import (
     TARGET_SAMPLE_RATE,
     AudioTooLargeError,
     AudioTooLongError,
     InvalidAudioError,
+    ResamplingUnavailableError,
     decode_wav,
     encode_wav,
     pcm_duration_seconds,
@@ -31,13 +35,43 @@ def test_encode_decode_roundtrip_16k() -> None:
     assert decoded.duration_seconds == pytest.approx(0.5)
 
 
-def test_decode_resamples_48k_to_16k() -> None:
+def test_decode_resamples_48k_to_16k_with_soxr_or_fails_explicitly() -> None:
     pcm48 = make_pcm(1.0, sample_rate=48000)
     wav = make_wav(pcm48, sample_rate=48000)
+    has_soxr = (
+        importlib.util.find_spec("soxr") is not None
+        and importlib.util.find_spec("numpy") is not None
+    )
+    if not has_soxr:
+        with pytest.raises(ResamplingUnavailableError):
+            decode_wav(wav, max_bytes=1_000_000, max_duration_seconds=10.0)
+        return
     decoded = decode_wav(wav, max_bytes=1_000_000, max_duration_seconds=10.0)
     assert decoded.original_sample_rate == 48000
+    assert decoded.sample_rate == 16000
     assert len(decoded.pcm) == 16000 * 2
     assert pcm_duration_seconds(decoded.pcm) == pytest.approx(1.0)
+
+
+def test_decode_without_target_rate_preserves_48k() -> None:
+    pcm48 = make_pcm(0.5, sample_rate=48000)
+    wav = make_wav(pcm48, sample_rate=48000)
+    decoded = decode_wav(wav, max_bytes=1_000_000, max_duration_seconds=10.0, target_rate=None)
+    assert decoded.pcm == pcm48
+    assert decoded.sample_rate == 48000
+    assert decoded.original_sample_rate == 48000
+    assert decoded.duration_seconds == pytest.approx(0.5)
+
+
+def test_resample_without_soxr_raises_explicit_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unavailable() -> tuple[object, object]:
+        raise ResamplingUnavailableError("нет soxr")
+
+    monkeypatch.setattr(audio_io, "_load_soxr", unavailable)
+    with pytest.raises(ResamplingUnavailableError):
+        resample_pcm16(make_pcm(0.1, sample_rate=48000), 48000, 16000)
 
 
 def test_resample_is_noop_for_same_rate_and_empty() -> None:

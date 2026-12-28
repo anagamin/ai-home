@@ -135,7 +135,7 @@ RETURNING id
 _SELECT_SQL = f"SELECT {_COLUMNS} FROM voice_command_runs WHERE id = $1"
 _CLEANUP_SQL = (
     "DELETE FROM voice_command_runs "
-    "WHERE created_at < COALESCE($2::timestamptz, now() - make_interval(days => $1))"
+    "WHERE created_at < COALESCE($2::timestamptz, now()) - make_interval(days => $1::integer)"
 )
 
 

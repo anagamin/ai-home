@@ -22,8 +22,8 @@ _MEL_BUFFER_MAX = 970
 _MEL_CONTEXT_SAMPLES = 160 * 3  # 3 кадра по 10 мс — как в openWakeWord
 _EMBEDDING_FEATURE_DIM = 96
 _FEATURE_BUFFER_MAX = 120
-_FEATURE_BUFFER_INIT_FRAMES = 41  # ~4 секунды звука при шаге 8 mel-кадров
 _WARMUP_FRAMES = 5
+_WARMUP_AUDIO_SECONDS = 4  # как в openWakeWord AudioFeatures (feature_buffer ~4 c)
 
 
 class WakeWordError(Exception):
@@ -76,6 +76,7 @@ class OpenWakeWordDetector:
         self._wake_output_index = 0
         self._feature_dim = _EMBEDDING_FEATURE_DIM
         self._n_feature_frames = 16
+        self._warmup_embeddings: object | None = None
         self._loaded = False
         self._reset_buffers()
 
@@ -136,8 +137,54 @@ class OpenWakeWordDetector:
             dim = output_shape[-1]
             if isinstance(dim, int) and dim > 0:
                 self._feature_dim = dim
+        try:
+            self._warmup_embeddings = self._compute_warmup_embeddings()
+        except Exception as exc:  # pragma: no cover - зависит от моделей
+            raise WakeWordModelError(
+                f"не удалось прогреть модели wake word ({type(exc).__name__})"
+            ) from exc
         self._loaded = True
         self._reset_buffers()
+
+    def _compute_warmup_embeddings(self) -> object:
+        """Эмбеддинги детерминированного 4-секундного шума (аналог openWakeWord)."""
+        assert self._np is not None  # noqa: S101
+        np = self._np
+        mel_session = self._mel_session
+        embedding_session = self._embedding_session
+        if mel_session is None or embedding_session is None:  # pragma: no cover
+            raise WakeWordModelError("модели wake word не загружены")
+        generator = np.random.default_rng(0)
+        samples = generator.integers(
+            -1000, 1001, size=16000 * _WARMUP_AUDIO_SECONDS, dtype=np.int16
+        ).astype(np.float32)
+        mel_output = mel_session.run(  # type: ignore[attr-defined]
+            None, {self._mel_input_name: samples[None, :]}
+        )[0]
+        spec = np.asarray(mel_output, dtype=np.float32).squeeze()
+        if spec.ndim == 1:
+            spec = spec.reshape(1, -1)
+        if spec.shape[1] != _MEL_BINS:
+            raise WakeWordModelError("неожиданная форма выхода melspectrogram")
+        spec = spec / 10.0 + 2.0
+        windows = [
+            spec[index : index + _MEL_WINDOW_FRAMES]
+            for index in range(0, spec.shape[0], _MEL_STEP_FRAMES)
+            if index + _MEL_WINDOW_FRAMES <= spec.shape[0]
+        ]
+        if not windows:
+            raise WakeWordModelError("недостаточно mel-кадров для прогрева wake word")
+        batch = np.stack(windows).astype(np.float32)[..., None]
+        embedding_output = embedding_session.run(  # type: ignore[attr-defined]
+            None, {self._embedding_input_name: batch}
+        )[0]
+        embeddings = np.asarray(embedding_output, dtype=np.float32)
+        if embeddings.ndim == 3 and embeddings.shape[-1] == 1:
+            embeddings = embeddings[..., 0]
+        embeddings = embeddings.reshape(len(windows), -1)
+        if embeddings.shape[1] != self._feature_dim:
+            self._feature_dim = int(embeddings.shape[1])
+        return embeddings
 
     def _reset_buffers(self) -> None:
         if self._np is None:
@@ -146,9 +193,12 @@ class OpenWakeWordDetector:
         else:
             np = self._np
             self._mel_buffer = np.ones((_MEL_WINDOW_FRAMES, _MEL_BINS), dtype=np.float32)
-            self._feature_buffer = np.zeros(
-                (_FEATURE_BUFFER_INIT_FRAMES, self._feature_dim), dtype=np.float32
-            )
+            if self._warmup_embeddings is None:
+                self._feature_buffer = np.zeros((0, self._feature_dim), dtype=np.float32)
+            else:
+                self._feature_buffer = np.array(
+                    self._warmup_embeddings, dtype=np.float32, copy=True
+                )
         self._tail: object | None = None
         self._frame_count = 0
         self._recent_scores: deque[float] = deque(maxlen=30)
