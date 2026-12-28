@@ -56,7 +56,10 @@
   (`mosquitto`, `frigate`, `postgres`, `webchat`, `telegram-bot`, `frigate-notifier`,
   `vision-scenarios` — сценарии камер, ADR-0010, `voice-notifier` — голосовые
   уведомления, ADR-0011, `homeassistant` и `speech-worker` — ADR-0014). **`vision-scenarios` задеплоен 27.12.2026** (бэкап
-  `pre-scenarios-20261227T150758Z`, `docker compose config -q` — OK), **`voice-notifier`
+  `pre-scenarios-20261227T150758Z`, `docker compose config -q` — OK), **29.12.2026 vision-проверка
+  сценариев переведена на полный кадр события** (коммиты `b411090`/`c002b1d`, бэкап
+  `pre-visionfull-20261228T213725Z`, пересобран/пересоздан только `vision-scenarios`),
+  **`voice-notifier`
   задеплоен 28.12.2026** (бэкап `pre-voice-20261228T000318Z`, миграции 0008/0009,
   все 8 сервисов up, `webchat` healthy, хост-агент `ai-house-voice-agent` active).
   **28.12.2026 задеплоен блок `LLM_SYSTEM_PROMPT_EXTRA` / общей истории `main` / озвучки чата /
@@ -161,7 +164,7 @@
 Тот же backend-образ, `command: python -m ai_house.frigate_notifier`; опрашивает Frigate API,
 пишет события в PostgreSQL. Зависимости: `frigate` (started) и `postgres` (healthy).
 
-## Сервис vision-scenarios (задеплоен 27.12.2026)
+## Сервис vision-scenarios (задеплоен 27.12.2026; полный кадр для vision — 29.12.2026)
 
 Тот же backend-образ (сборка `./backend`), `command: python -m ai_house.vision_scenarios`;
 отдельный воркер сценариев камер (см. `docs/decisions/0010-camera-scenarios.md`): читает
@@ -173,9 +176,13 @@ vision-модель (только для камер из `CLOUD_VISION_CAMERAS`,
 35,15 МиБ / 192 МиБ, ~18,3%); `logging` json-file 10m×3; `restart: unless-stopped`;
 `depends_on`: `frigate` (started) и `postgres` (healthy). Healthcheck в compose пока нет.
 Задеплоен 27.12.2026 (парсер `data.box` исправлен и передеплоен 27.12.2026, живая
-проверка 50/50 боксов); 27.12.2026 владелец создал в БД 2 сценария (`Впусти кота`
-на `cat_await`, `Охрана растения` на `cat_plant`; инцидентов 3 (1 expired dog 27.12,
-2 rejected cat 28.12 10:03/10:08 UTC до перевода), доставок 0 — живое
+проверка 50/50 боксов); 29.12.2026 задеплоена vision-проверка по полному кадру события
+(коммиты `b411090`/`c002b1d`, бэкап `pre-visionfull-20261228T213725Z`, пересобран и пересоздан
+только `vision-scenarios`, миграций нет, 10 сервисов up, restarts=0, RAM 35,85 МиБ / 192 МиБ,
+логи и `debug_logs` без ошибок; живое срабатывание с полным кадром ещё не проверено);
+27.12.2026 владелец создал в БД 2 сценария (`Впусти кота`
+на `cat_await`, `Охрана растения` на `cat_plant`; инцидентов 11 (1 expired, 2 unknown,
+8 rejected — по 28.12.2026, до деплоя полного кадра), доставок 0 — живое
 срабатывание не проверено; на 27.12.2026 камера `living_room` не отдавала поток, с
 28.12.2026 потоки работают (detect `living_room` 1280×720, `living_room_cat` 1620×480,
 `outdoor` 640×720), проверка на коте предстоит). В
@@ -184,7 +191,7 @@ vision-модель (только для камер из `CLOUD_VISION_CAMERAS`,
 main-поток `living_room` (`subtype=0`, detect 1280×720), встроенный `go2rtc` и камера
 `living_room_cat` (1620×480, зоны в координатах кропа) в примере синхронизированы
 (см. `docs/current-state.md`, раздел 3). С 28.12.2026 оба сценария владельца переведены
-через API на камеру `living_room_cat` (`config_version` 6 и 5).
+через API на камеру `living_room_cat` (`config_version` 7 и 5 на 29.12.2026).
 
 ## Голосовой контур: хост-агент и voice-notifier (задеплоено 28.12.2026)
 
