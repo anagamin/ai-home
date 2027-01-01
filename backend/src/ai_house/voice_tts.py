@@ -20,6 +20,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
+from ai_house.voice_numbers import numbers_to_words
+
 VOICE_TTS_SAMPLE_RATES: frozenset[int] = frozenset({8000, 24000, 48000})
 VOICE_TTS_SPEAKER_PATTERN = r"^[a-z0-9_]{1,32}$"
 VOICE_TTS_MODEL_ID_PATTERN = r"^[A-Za-z0-9_.-]{1,64}$"
@@ -279,6 +281,9 @@ class SileroSynthesizer:
             raise TTSTextError("пустой текст для синтеза")
         if len(text) > self._max_text_length:
             raise TTSTextError("текст превышает VOICE_TTS_MAX_TEXT_LENGTH")
+        # Silero TTS v5 пропускает цифры: в модель идёт текст, где числа уже
+        # записаны словами (лимит длины проверяется по исходному тексту).
+        speech_text = numbers_to_words(text)
         with self._lock:
             if self._model is None:
                 self._model = self._load_model()
@@ -299,7 +304,7 @@ class SileroSynthesizer:
                     raise TTSConfigurationError("модель TTS не поддерживает save_wav")
                 try:
                     save_wav(
-                        text=text,
+                        text=speech_text,
                         speaker=self._speaker,
                         sample_rate=self._sample_rate,
                         audio_path=path,

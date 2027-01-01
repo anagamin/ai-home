@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from voice_test_utils import make_wav
 
+from ai_house.voice_numbers import numbers_to_words
 from ai_house.voice_tts import (
     InvalidWavError,
     SileroSynthesizer,
@@ -377,3 +378,137 @@ def test_synthesize_model_without_save_wav(tmp_path: Path) -> None:
     )
     with pytest.raises(TTSConfigurationError):
         synth.synthesize("Привет")
+
+
+# --- numbers_to_words ---
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("0", "ноль"),
+        ("4", "четыре"),
+        ("10", "десять"),
+        ("11", "одиннадцать"),
+        ("19", "девятнадцать"),
+        ("25", "двадцать пять"),
+        ("100", "сто"),
+        ("101", "сто один"),
+        ("2026", "две тысячи двадцать шесть"),
+        ("1000", "одна тысяча"),
+        ("2000", "две тысячи"),
+        ("5000", "пять тысяч"),
+        ("21000", "двадцать одна тысяча"),
+        ("22000", "двадцать две тысячи"),
+        ("25000", "двадцать пять тысяч"),
+        ("1000000", "один миллион"),
+        ("2000000", "два миллиона"),
+        ("5000000", "пять миллионов"),
+        (
+            "999999999",
+            "девятьсот девяносто девять миллионов "
+            "девятьсот девяносто девять тысяч девятьсот девяносто девять",
+        ),
+        ("1 000", "одна тысяча"),
+        ("1\u00a0000\u00a0000", "один миллион"),
+    ],
+)
+def test_numbers_to_words_integers(text: str, expected: str) -> None:
+    assert numbers_to_words(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("1 минута", "одна минута"),
+        ("2 минуты", "две минуты"),
+        ("21 минута", "двадцать одна минута"),
+        ("22 минуты", "двадцать две минуты"),
+        ("2 человека", "два человека"),
+        ("1 окно", "одно окно"),
+        ("21 окно", "двадцать одно окно"),
+        ("1", "один"),
+        ("2", "два"),
+    ],
+)
+def test_numbers_to_words_gender_agreement(text: str, expected: str) -> None:
+    assert numbers_to_words(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("-5", "минус пять"),
+        ("-21 минута", "минус двадцать одна минута"),
+        ("60%", "шестьдесят процентов"),
+        ("1%", "один процент"),
+        ("2%", "два процента"),
+        ("5%", "пять процентов"),
+        ("21%", "двадцать один процент"),
+        ("11%", "одиннадцать процентов"),
+        ("12:30", "двенадцать тридцать"),
+        ("2-3", "два-три"),
+        ("2-3 минуты", "две-три минуты"),
+    ],
+)
+def test_numbers_to_words_sign_percent_time_range(text: str, expected: str) -> None:
+    assert numbers_to_words(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "Привет, как дела?",
+        "ME6S",
+        "v5_6_ru",
+        "47-АБВ",
+        "A1",
+        "Камера ME6S, версия v5_6_ru, код 47-АБВ, метка A1.",
+        "версия 1.5 и 2,5",
+        "2026-01-01",
+        "12345678901234567890",
+    ],
+)
+def test_numbers_to_words_keeps_text_and_identifiers(text: str) -> None:
+    assert numbers_to_words(text) == text
+
+
+def test_numbers_to_words_sentence_and_idempotency() -> None:
+    result = numbers_to_words("Через 2 минуты включи 4 камеры, проверь 60% и -5.")
+    assert (
+        result
+        == "Через две минуты включи четыре камеры, проверь шестьдесят процентов и минус пять."
+    )
+    assert numbers_to_words(result) == result
+    assert numbers_to_words(numbers_to_words("1000 рублей и 2-3 минуты")) == numbers_to_words(
+        "1000 рублей и 2-3 минуты"
+    )
+
+
+def test_synthesize_passes_number_words_to_save_wav(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    model = FakeSileroModel()
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=lambda path: model,
+        temp_dir=str(tmp_path),
+    )
+    synth.synthesize("Через 2 минуты включи 4 камеры, код 47-АБВ.")
+    assert model.calls[0]["text"] == "Через две минуты включи четыре камеры, код 47-АБВ."
+
+
+def test_synthesize_length_check_uses_original_text(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    model = FakeSileroModel()
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        max_text_length=5,
+        loader=lambda path: model,
+        temp_dir=str(tmp_path),
+    )
+    wav = synth.synthesize("12345")
+    assert wav[:4] == b"RIFF"
+    assert model.calls[0]["text"] == "двенадцать тысяч триста сорок пять"
+    with pytest.raises(TTSTextError):
+        synth.synthesize("123456")
