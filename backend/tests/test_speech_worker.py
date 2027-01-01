@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -19,7 +20,8 @@ from ai_house.conversation_service import ConversationResult, VoiceQueueResult
 from ai_house.db import DatabaseUnavailableError
 from ai_house.debug_log import DebugLogger, InMemoryDebugLogStore
 from ai_house.service import ChatAnswer
-from ai_house.speech_pipeline import PipelineResult
+from ai_house.speech_microphone import MicrophoneFrame
+from ai_house.speech_pipeline import CapturedSpeech, PipelineResult
 from ai_house.speech_worker import (
     AudioClip,
     DirectorySpeechSource,
@@ -524,3 +526,414 @@ def test_run_enabled_missing_models_returns_1(tmp_path, monkeypatch: pytest.Monk
     )
     code = asyncio.run(speech_worker_module.run())
     assert code == 1
+
+
+class FakeMicrophone:
+    def __init__(self, frames: list[MicrophoneFrame] | None = None) -> None:
+        self.frames = deque(frames or [])
+        self.stop_event: asyncio.Event | None = None
+        self.started = False
+        self.stopped = False
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+    async def get_frame(self, timeout: float | None = None) -> MicrophoneFrame | None:
+        if self.frames:
+            return self.frames.popleft()
+        if self.stop_event is not None:
+            self.stop_event.set()
+        return None
+
+
+class FakeSegmenter:
+    def __init__(
+        self,
+        outcomes: list[CapturedSpeech | PipelineResult | None] | None = None,
+        *,
+        transcribe_outcomes: list[PipelineResult | Exception] | None = None,
+    ) -> None:
+        self.outcomes = deque(outcomes or [])
+        self.transcribe_outcomes = deque(transcribe_outcomes or [])
+        self.feed_calls: list[bytes] = []
+        self.transcribed: list[CapturedSpeech] = []
+        self.reset_calls = 0
+        self._validated = False
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+
+    def feed(self, chunk: bytes) -> CapturedSpeech | PipelineResult | None:
+        self.feed_calls.append(chunk)
+        if self.outcomes:
+            return self.outcomes.popleft()
+        return None
+
+    def transcribe_captured(self, captured: CapturedSpeech) -> PipelineResult:
+        self.transcribed.append(captured)
+        if self.transcribe_outcomes:
+            outcome = self.transcribe_outcomes.popleft()
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        return ok_result()
+
+
+def captured_speech() -> CapturedSpeech:
+    return CapturedSpeech(
+        pcm=make_pcm(0.5),
+        wake_score=0.9,
+        wake_ms=5.0,
+        vad_ms=3.0,
+        input_duration_seconds=1.0,
+        command_duration_seconds=0.5,
+    )
+
+
+def no_speech_result() -> PipelineResult:
+    return PipelineResult(
+        status="no_speech",
+        transcript=None,
+        wake_score=0.9,
+        wake_detected=True,
+        speech_detected=False,
+        input_duration_seconds=1.0,
+        command_duration_seconds=0.0,
+        latency_ms={"wake_ms": 5.0, "vad_ms": 10.0, "stt_ms": 0.0, "total_ms": 15.0},
+    )
+
+
+def make_micro_worker(
+    tmp_path: Path,
+    *,
+    microphone: FakeMicrophone | None = None,
+    segmenter: FakeSegmenter | None = None,
+    run_store: InMemoryVoiceCommandRunStore | None = None,
+    handler=None,
+    settings_overrides: dict[str, object] | None = None,
+):
+    settings = make_settings(
+        speech_heartbeat_path=str(tmp_path / "heartbeat"),
+        speech_inbox_dir=str(tmp_path / "inbox"),
+        speech_audio_source="microphone",
+        **(settings_overrides or {}),
+    )
+    store = run_store or InMemoryVoiceCommandRunStore()
+    debug = DebugLogger(InMemoryDebugLogStore(), "speech-worker")
+    handler_calls: list[str] = []
+
+    async def default_handler(text: str) -> ConversationResult:
+        handler_calls.append(text)
+        return ConversationResult(
+            answer=ChatAnswer("Да, слежение за домом включено.", "ok"),
+            voice=VoiceQueueResult(status="queued", message_id=uuid.uuid4(), truncated=False),
+        )
+
+    worker = SpeechWorker(
+        settings=settings,
+        source=None,
+        microphone=microphone,  # type: ignore[arg-type]
+        segmenter=segmenter,  # type: ignore[arg-type]
+        pipeline=StubPipeline(result=ok_result()),
+        run_store=store,
+        handle_text=handler or default_handler,
+        clock=lambda: BASE.timestamp(),
+        debug_log=debug,
+    )
+    return worker, store, handler_calls
+
+
+def test_microphone_loop_records_ok_run_with_stable_event_id(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixed_id = uuid.UUID("11111111-1111-4111-8111-111111111111")
+    monkeypatch.setattr(speech_worker_module.uuid, "uuid4", lambda: fixed_id)
+    stop = asyncio.Event()
+    microphone = FakeMicrophone([MicrophoneFrame(epoch=1, data=make_pcm(0.08))])
+    microphone.stop_event = stop
+    segmenter = FakeSegmenter(
+        outcomes=[captured_speech()],
+        transcribe_outcomes=[ok_result(transcript="проверь слежение за домом")],
+    )
+    worker, store, calls = make_micro_worker(tmp_path, microphone=microphone, segmenter=segmenter)
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    asyncio.run(worker.run_forever(stop_event=stop, sleep=fake_sleep))
+    assert calls == ["проверь слежение за домом"]
+    assert len(store._runs) == 1
+    run = next(iter(store._runs.values()))
+    assert run.id == fixed_id
+    assert run.source == "microphone"
+    assert run.status == "ok"
+    assert run.transcript == "проверь слежение за домом"
+    assert run.reply == "Да, слежение за домом включено."
+    assert run.voice_message_id is not None
+    assert microphone.started is True
+    assert microphone.stopped is True
+    assert segmenter.feed_calls == [make_pcm(0.08)]
+
+
+def test_microphone_loop_silence_does_not_write_no_wake_runs(tmp_path) -> None:
+    stop = asyncio.Event()
+    frames = [MicrophoneFrame(epoch=1, data=make_pcm(0.08)) for _ in range(3)]
+    microphone = FakeMicrophone(frames)
+    microphone.stop_event = stop
+    segmenter = FakeSegmenter(outcomes=[None, None, None])
+    worker, store, calls = make_micro_worker(tmp_path, microphone=microphone, segmenter=segmenter)
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    asyncio.run(worker.run_forever(stop_event=stop, sleep=fake_sleep))
+    assert calls == []
+    assert store._runs == {}
+    assert len(segmenter.feed_calls) == 3
+
+
+def test_microphone_loop_resets_segmenter_on_new_epoch(tmp_path) -> None:
+    stop = asyncio.Event()
+    frames = [
+        MicrophoneFrame(epoch=1, data=make_pcm(0.08)),
+        MicrophoneFrame(epoch=2, data=make_pcm(0.08)),
+    ]
+    microphone = FakeMicrophone(frames)
+    microphone.stop_event = stop
+    segmenter = FakeSegmenter(outcomes=[None, None])
+    worker, _, _ = make_micro_worker(tmp_path, microphone=microphone, segmenter=segmenter)
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    asyncio.run(worker.run_forever(stop_event=stop, sleep=fake_sleep))
+    assert segmenter.reset_calls == 1
+
+
+def test_microphone_no_speech_outcome_recorded_without_handler(tmp_path) -> None:
+    worker, store, calls = make_micro_worker(tmp_path, segmenter=FakeSegmenter())
+    event_id = uuid.UUID("22222222-2222-4222-8222-222222222222")
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    asyncio.run(
+        worker._handle_microphone_outcome(  # noqa: SLF001
+            event_id=event_id, outcome=no_speech_result(), sleep=fake_sleep
+        )
+    )
+    assert calls == []
+    assert len(store._runs) == 1
+    run = next(iter(store._runs.values()))
+    assert run.id == event_id
+    assert run.source == "microphone"
+    assert run.status == "no_speech"
+    assert run.transcript is None
+
+
+def test_microphone_stt_transient_retry_uses_same_event_id_without_duplicates(
+    tmp_path,
+) -> None:
+    event_id = uuid.UUID("33333333-3333-4333-8333-333333333333")
+    segmenter = FakeSegmenter(transcribe_outcomes=[STTTranscriptionError("temp"), ok_result()])
+    worker, store, calls = make_micro_worker(tmp_path, segmenter=segmenter)
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    asyncio.run(
+        worker._handle_microphone_outcome(  # noqa: SLF001
+            event_id=event_id, outcome=captured_speech(), sleep=fake_sleep
+        )
+    )
+    assert len(segmenter.transcribed) == 2
+    assert sleeps == [5.0]
+    assert calls == ["проверь слежение за домом"]
+    assert len(store._runs) == 1
+    run = next(iter(store._runs.values()))
+    assert run.id == event_id
+    assert run.source == "microphone"
+    assert run.status == "ok"
+
+
+def test_microphone_stt_retry_exhausted_records_single_error_run(tmp_path) -> None:
+    event_id = uuid.UUID("44444444-4444-4444-8444-444444444444")
+    segmenter = FakeSegmenter(
+        transcribe_outcomes=[
+            STTTranscriptionError("1"),
+            STTTranscriptionError("2"),
+            STTTranscriptionError("3"),
+        ]
+    )
+    worker, store, calls = make_micro_worker(tmp_path, segmenter=segmenter)
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    asyncio.run(
+        worker._handle_microphone_outcome(  # noqa: SLF001
+            event_id=event_id, outcome=captured_speech(), sleep=fake_sleep
+        )
+    )
+    assert sleeps == [5.0, 10.0]
+    assert calls == []
+    assert len(store._runs) == 1
+    run = next(iter(store._runs.values()))
+    assert run.id == event_id
+    assert run.status == "error"
+    assert run.error == "stt_error"
+
+
+def test_microphone_db_retry_keeps_same_run_id_and_no_duplicate(tmp_path) -> None:
+    event_id = uuid.UUID("55555555-5555-4555-8555-555555555555")
+    attempts: list[uuid.UUID] = []
+
+    class FlakyStore(InMemoryVoiceCommandRunStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failures = 1
+
+        async def add(self, run) -> bool:  # type: ignore[no-untyped-def]
+            attempts.append(run.id)
+            if self.failures > 0:
+                self.failures -= 1
+                raise DatabaseUnavailableError("БД недоступна")
+            return await super().add(run)
+
+    store = FlakyStore()
+    segmenter = FakeSegmenter(transcribe_outcomes=[ok_result()])
+    worker, _, calls = make_micro_worker(tmp_path, segmenter=segmenter, run_store=store)
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    asyncio.run(
+        worker._handle_microphone_outcome(  # noqa: SLF001
+            event_id=event_id, outcome=captured_speech(), sleep=fake_sleep
+        )
+    )
+    assert attempts == [event_id, event_id]
+    assert sleeps == [5.0]
+    assert calls == ["проверь слежение за домом"]
+    assert len(store._runs) == 1
+    assert next(iter(store._runs.values())).id == event_id
+
+
+def test_microphone_handler_error_records_error_run(tmp_path) -> None:
+    event_id = uuid.UUID("66666666-6666-4666-8666-666666666666")
+
+    async def failing_handler(_text: str) -> ConversationResult:
+        raise RuntimeError("llm down")
+
+    segmenter = FakeSegmenter(transcribe_outcomes=[ok_result()])
+    worker, store, _ = make_micro_worker(tmp_path, segmenter=segmenter, handler=failing_handler)
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    asyncio.run(
+        worker._handle_microphone_outcome(  # noqa: SLF001
+            event_id=event_id, outcome=captured_speech(), sleep=fake_sleep
+        )
+    )
+    assert len(store._runs) == 1
+    run = next(iter(store._runs.values()))
+    assert run.id == event_id
+    assert run.source == "microphone"
+    assert run.status == "error"
+    assert run.error == "handler_error"
+    assert run.transcript == "проверь слежение за домом"
+
+
+def test_microphone_empty_transcript_recorded_without_handler(tmp_path) -> None:
+    event_id = uuid.UUID("77777777-7777-4777-8777-777777777777")
+    empty = PipelineResult(
+        status="empty_transcript",
+        transcript=None,
+        wake_score=0.9,
+        wake_detected=True,
+        speech_detected=True,
+        input_duration_seconds=1.0,
+        command_duration_seconds=0.5,
+        latency_ms={"wake_ms": 5.0, "vad_ms": 3.0, "stt_ms": 10.0, "total_ms": 18.0},
+    )
+    segmenter = FakeSegmenter(transcribe_outcomes=[empty])
+    worker, store, calls = make_micro_worker(tmp_path, segmenter=segmenter)
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    asyncio.run(
+        worker._handle_microphone_outcome(  # noqa: SLF001
+            event_id=event_id, outcome=captured_speech(), sleep=fake_sleep
+        )
+    )
+    assert calls == []
+    assert len(store._runs) == 1
+    run = next(iter(store._runs.values()))
+    assert run.id == event_id
+    assert run.status == "empty_transcript"
+
+
+def test_run_microphone_source_does_not_touch_inbox(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = make_settings(
+        speech_enabled=True,
+        postgres_password="secret",
+        speech_audio_source="microphone",
+        speech_heartbeat_path=str(tmp_path / "heartbeat"),
+        speech_inbox_dir=str(tmp_path / "missing-inbox"),
+        speech_poll_seconds=0.2,
+    )
+    stop = asyncio.Event()
+    microphone = FakeMicrophone()
+
+    async def get_frame(timeout: float | None = None) -> MicrophoneFrame | None:
+        stop.set()
+        return None
+
+    microphone.get_frame = get_frame  # type: ignore[method-assign]
+    created: dict[str, object] = {}
+
+    class StubPipeline:
+        def load(self) -> None:
+            return None
+
+        def create_segmenter(self) -> FakeSegmenter:
+            segmenter = FakeSegmenter()
+            created["segmenter"] = segmenter
+            return segmenter
+
+    def make_microphone(*args: object, **kwargs: object) -> FakeMicrophone:
+        created["microphone"] = microphone
+        created["args"] = args
+        created["kwargs"] = kwargs
+        return microphone
+
+    monkeypatch.setattr(
+        speech_worker_module.Settings,
+        "from_env",
+        classmethod(lambda cls, env=None: settings),
+    )
+    monkeypatch.setattr(
+        speech_worker_module, "create_speech_pipeline", lambda settings: StubPipeline()
+    )
+    monkeypatch.setattr(speech_worker_module, "MicrophoneSpeechSource", make_microphone)
+    monkeypatch.setattr(
+        speech_worker_module,
+        "PostgresDebugLogStore",
+        lambda database: InMemoryDebugLogStore(),
+    )
+    code = asyncio.run(speech_worker_module.run(stop_event=stop))
+    assert code == 0
+    assert microphone.started is True
+    assert microphone.stopped is True
+    assert "segmenter" in created
+    assert not (tmp_path / "missing-inbox").exists()

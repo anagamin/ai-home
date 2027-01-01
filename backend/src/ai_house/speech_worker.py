@@ -1,11 +1,13 @@
 """Воркер голосового ввода: `python -m ai_house.speech_worker`.
 
-Источник аудио сейчас — каталог `SPEECH_INBOX_DIR` с WAV-файлами (интерфейс
-`SpeechAudioSource`; микрофон/PipeWire добавляются позже без изменения STT,
-пайплайна и Conversation Service). Файл принимается только после стабильного
-размера/mtime (рекомендуется запись во временное имя → атомарный `mv` в inbox).
-Воркер пишет heartbeat-файл для healthcheck, разбирает по одному файлу за цикл,
-ведёт учёт запусков в `voice_command_runs` (retention 30 дней), чистит старые
+Источник аудио выбирается `SPEECH_AUDIO_SOURCE` (ADR-0015): `inbox` (по
+умолчанию) — каталог `SPEECH_INBOX_DIR` с WAV-файлами (`DirectorySpeechSource`);
+`microphone` — поток с USB-микрофона через `parec` (`MicrophoneSpeechSource`),
+который режется потоковым сегментером (`StreamingSpeechSegmenter`) на команды.
+Файл принимается только после стабильного размера/mtime (рекомендуется запись
+во временное имя → атомарный `mv` в inbox). Воркер пишет heartbeat-файл для
+healthcheck, ведёт учёт запусков в `voice_command_runs` (retention 30 дней,
+для микрофона `source='microphone'` и стабильный id события), чистит старые
 `.done`/`.failed` и постановку ответа в `voice_messages` выполняет только при
 явном `SPEECH_ENQUEUE_VOICE=true` (по умолчанию false — без реального
 воспроизведения на колонке на этом этапе).
@@ -47,10 +49,13 @@ from ai_house.debug_log import DebugLogger, DebugLogLevel, PostgresDebugLogStore
 from ai_house.frigate import FrigateClient
 from ai_house.llm import DeepSeekProvider
 from ai_house.notification_events import PostgresNotificationEventStore
+from ai_house.speech_microphone import MicrophoneSpeechSource
 from ai_house.speech_pipeline import (
+    CapturedSpeech,
     PipelineResult,
     SpeechPipeline,
     SpeechPipelineBusyError,
+    StreamingSpeechSegmenter,
     create_speech_pipeline,
 )
 from ai_house.states import PostgresStateStore
@@ -70,6 +75,7 @@ _CLEANUP_INTERVAL_SECONDS = 3600.0
 _CLEANUP_RETRY_SECONDS = 60.0
 _MAX_TEXT_LENGTH = 20000
 _MAX_RETRY_BACKOFF_SECONDS = 300.0
+_MICROPHONE_HEARTBEAT_FRAMES = 100  # ~8 с при кадрах 80 мс
 
 
 @dataclass(frozen=True)
@@ -204,7 +210,9 @@ class SpeechWorker:
         self,
         *,
         settings: Settings,
-        source: SpeechAudioSource,
+        source: SpeechAudioSource | None = None,
+        microphone: MicrophoneSpeechSource | None = None,
+        segmenter: StreamingSpeechSegmenter | None = None,
         pipeline: SpeechPipeline,
         run_store: VoiceCommandRunStore,
         handle_text: Callable[[str], Awaitable[ConversationResult]],
@@ -213,6 +221,8 @@ class SpeechWorker:
     ) -> None:
         self._settings = settings
         self._source = source
+        self._microphone = microphone
+        self._segmenter = segmenter
         self._pipeline = pipeline
         self._run_store = run_store
         self._handle_text = handle_text
@@ -271,12 +281,13 @@ class SpeechWorker:
             )
             return
         removed_files = 0
-        try:
-            removed_files = await asyncio.to_thread(
-                self._source.cleanup_processed, retention_days, now_dt
-            )
-        except Exception as exc:  # noqa: BLE001 - очистка файлов не роняет цикл
-            logger.warning("Очистка обработанных WAV не выполнена (%s)", type(exc).__name__)
+        if self._source is not None:
+            try:
+                removed_files = await asyncio.to_thread(
+                    self._source.cleanup_processed, retention_days, now_dt
+                )
+            except Exception as exc:  # noqa: BLE001 - очистка файлов не роняет цикл
+                logger.warning("Очистка обработанных WAV не выполнена (%s)", type(exc).__name__)
         self._last_cleanup = now
         self._cleanup_retry_at = None
         if removed or removed_files:
@@ -293,6 +304,8 @@ class SpeechWorker:
 
     async def run_once(self) -> None:
         """Один цикл: heartbeat, очистка, не более одного готового WAV из источника."""
+        if self._source is None:
+            return
         self.write_heartbeat("ready")
         now = self._clock()
         await self._maybe_cleanup(now)
@@ -533,12 +546,299 @@ class SpeechWorker:
         await self._finish_run(clip, run, complete_success=True)
         self.write_heartbeat("ready")
 
+    async def _record_microphone_run(
+        self,
+        run: VoiceCommandRun,
+        *,
+        sleep: Callable[[float], Awaitable[None]],
+    ) -> bool:
+        """Записать запуск с микрофона; повторы идут с тем же run.id (идемпотентно)."""
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                await self._run_store.add(run)
+                return True
+            except DatabaseError as exc:
+                if attempts >= self._settings.speech_max_attempts:
+                    logger.warning(
+                        "Не удалось сохранить запуск с микрофона (source=microphone, %s)",
+                        type(exc).__name__,
+                    )
+                    await self._debug_log(
+                        "warning",
+                        "Не удалось сохранить голосовой запуск",
+                        {
+                            "stage": "record_run",
+                            "source": "microphone",
+                            "error_type": type(exc).__name__,
+                        },
+                        dedup_key=f"record_run:microphone:{type(exc).__name__}",
+                    )
+                    return False
+                backoff = min(
+                    self._settings.speech_retry_backoff_seconds * (2 ** (attempts - 1)),
+                    _MAX_RETRY_BACKOFF_SECONDS,
+                )
+                logger.warning(
+                    "Не удалось сохранить запуск с микрофона (%s), повтор через %.1f с",
+                    type(exc).__name__,
+                    backoff,
+                )
+                await sleep(backoff)
+            except ValueError as exc:
+                logger.warning("Некорректная запись голосового запуска (%s)", type(exc).__name__)
+                return False
+
+    async def _record_microphone_result(
+        self,
+        event_id: uuid.UUID,
+        result: PipelineResult,
+        *,
+        sleep: Callable[[float], Awaitable[None]],
+    ) -> None:
+        run = VoiceCommandRun(
+            id=event_id,
+            source="microphone",
+            status=result.status,
+            wake_model=self._wake_model_label,
+            stt_model=self._stt_model_label,
+            transcript=(result.transcript or "")[:_MAX_TEXT_LENGTH] or None,
+            wake_score=result.wake_score,
+            audio_duration_seconds=result.input_duration_seconds,
+            command_duration_seconds=result.command_duration_seconds,
+            latency_ms=dict(result.latency_ms),
+            created_at=datetime.fromtimestamp(self._clock(), tz=UTC),
+        )
+        await self._record_microphone_run(run, sleep=sleep)
+
+    async def _handle_microphone_outcome(
+        self,
+        *,
+        event_id: uuid.UUID,
+        outcome: CapturedSpeech | PipelineResult,
+        sleep: Callable[[float], Awaitable[None]],
+    ) -> None:
+        started = time.perf_counter()
+        self.write_heartbeat("busy")
+        if isinstance(outcome, PipelineResult):
+            await self._record_microphone_result(event_id, outcome, sleep=sleep)
+            return
+        segmenter = self._segmenter
+        if segmenter is None:
+            logger.warning("Потоковый сегментер не настроен")
+            return
+        result: PipelineResult | None = None
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                result = await asyncio.to_thread(segmenter.transcribe_captured, outcome)
+                break
+            except Exception as exc:  # noqa: BLE001 - классифицируется, воркер не падает
+                error_code = _error_code(exc)
+                error_type = type(exc).__name__
+                if _is_retryable(exc) and attempts < self._settings.speech_max_attempts:
+                    backoff = min(
+                        self._settings.speech_retry_backoff_seconds * (2 ** (attempts - 1)),
+                        _MAX_RETRY_BACKOFF_SECONDS,
+                    )
+                    logger.warning(
+                        "Временная ошибка распознавания с микрофона (%s), повтор через %.1f с",
+                        error_code,
+                        backoff,
+                    )
+                    await self._debug_log(
+                        "warning",
+                        "Временная ошибка распознавания с микрофона",
+                        {
+                            "stage": "microphone_stt",
+                            "reason": error_code,
+                            "error_type": error_type,
+                            "attempt": attempts,
+                        },
+                        dedup_key=f"microphone_stt:{error_code}:{error_type}",
+                    )
+                    await sleep(backoff)
+                    continue
+                logger.warning("Команда с микрофона не распознана: %s (%s)", error_code, error_type)
+                await self._debug_log(
+                    "warning",
+                    "Ошибка распознавания с микрофона",
+                    {
+                        "stage": "microphone_stt",
+                        "reason": error_code,
+                        "error_type": error_type,
+                        "attempt": attempts,
+                    },
+                    dedup_key=f"microphone_stt:{error_code}:{error_type}",
+                )
+                run = VoiceCommandRun(
+                    id=event_id,
+                    source="microphone",
+                    status="error",
+                    wake_model=self._wake_model_label,
+                    stt_model=self._stt_model_label,
+                    error=error_code,
+                    wake_score=outcome.wake_score,
+                    audio_duration_seconds=outcome.input_duration_seconds,
+                    command_duration_seconds=outcome.command_duration_seconds,
+                    latency_ms={
+                        "wake_ms": outcome.wake_ms,
+                        "vad_ms": outcome.vad_ms,
+                        "total_ms": round(outcome.wake_ms + outcome.vad_ms, 2),
+                    },
+                    created_at=datetime.fromtimestamp(self._clock(), tz=UTC),
+                )
+                await self._record_microphone_run(run, sleep=sleep)
+                return
+        if result is None:
+            return
+        if result.status == "ok":
+            await self._handle_microphone_recognized(
+                event_id, outcome, result, started, sleep=sleep
+            )
+            return
+        await self._record_microphone_result(event_id, result, sleep=sleep)
+
+    async def _handle_microphone_recognized(
+        self,
+        event_id: uuid.UUID,
+        captured: CapturedSpeech,
+        result: PipelineResult,
+        started: float,
+        *,
+        sleep: Callable[[float], Awaitable[None]],
+    ) -> None:
+        transcript = result.transcript or ""
+        self.write_heartbeat("busy")
+        handler_started = time.perf_counter()
+        try:
+            conversation: ConversationResult = await self._handle_text(transcript)
+        except Exception as exc:  # noqa: BLE001 - сбой мозга/LLM/БД не роняет воркер
+            error_code = "handler_error"
+            logger.warning("Ошибка обработки голосовой команды (%s)", type(exc).__name__)
+            await self._debug_log(
+                "warning",
+                "Ошибка обработки голосовой команды",
+                {"stage": "conversation", "error_type": type(exc).__name__},
+                dedup_key=f"conversation:{type(exc).__name__}",
+            )
+            latency = dict(result.latency_ms)
+            latency["brain_ms"] = round((time.perf_counter() - handler_started) * 1000.0, 2)
+            latency["total_ms"] = self._base_latency(started)["total_ms"]
+            run = VoiceCommandRun(
+                id=event_id,
+                source="microphone",
+                status="error",
+                wake_model=self._wake_model_label,
+                stt_model=self._stt_model_label,
+                transcript=transcript[:_MAX_TEXT_LENGTH] or None,
+                error=error_code,
+                wake_score=result.wake_score,
+                audio_duration_seconds=captured.input_duration_seconds,
+                command_duration_seconds=result.command_duration_seconds,
+                latency_ms=latency,
+                created_at=datetime.fromtimestamp(self._clock(), tz=UTC),
+            )
+            await self._record_microphone_run(run, sleep=sleep)
+            return
+        brain_ms = round((time.perf_counter() - handler_started) * 1000.0, 2)
+        latency = dict(result.latency_ms)
+        latency["brain_ms"] = brain_ms
+        latency["total_ms"] = self._base_latency(started)["total_ms"]
+        answer = conversation.answer
+        voice_message_id = None
+        if conversation.voice is not None and conversation.voice.status == "queued":
+            voice_message_id = conversation.voice.message_id
+        run = VoiceCommandRun(
+            id=event_id,
+            source="microphone",
+            status="ok",
+            wake_model=self._wake_model_label,
+            stt_model=self._stt_model_label,
+            transcript=transcript[:_MAX_TEXT_LENGTH] or None,
+            reply=answer.reply[:_MAX_TEXT_LENGTH],
+            answer_status=answer.status,
+            voice_message_id=voice_message_id,
+            wake_score=result.wake_score,
+            audio_duration_seconds=captured.input_duration_seconds,
+            command_duration_seconds=result.command_duration_seconds,
+            latency_ms=latency,
+            created_at=datetime.fromtimestamp(self._clock(), tz=UTC),
+        )
+        await self._record_microphone_run(run, sleep=sleep)
+
+    async def _run_microphone_forever(
+        self,
+        *,
+        stop_event: asyncio.Event | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        microphone = self._microphone
+        segmenter = self._segmenter
+        if microphone is None or segmenter is None:
+            raise RuntimeError("источник-микрофон и сегментер не настроены")
+        await microphone.start()
+        self.write_heartbeat("ready")
+        current_epoch: int | None = None
+        frames_since_heartbeat = 0
+        try:
+            while stop_event is None or not stop_event.is_set():
+                frame = await microphone.get_frame(timeout=self._settings.speech_poll_seconds)
+                if frame is None:
+                    self.write_heartbeat("ready")
+                    frames_since_heartbeat = 0
+                    await self._maybe_cleanup(self._clock())
+                    continue
+                if current_epoch is None:
+                    current_epoch = frame.epoch
+                elif frame.epoch != current_epoch:
+                    current_epoch = frame.epoch
+                    await asyncio.to_thread(segmenter.reset)
+                    logger.info("Поток с микрофона перезапущен — состояние сегментера сброшено")
+                try:
+                    outcome = await asyncio.to_thread(segmenter.feed, frame.data)
+                except Exception as exc:  # noqa: BLE001 - ошибка кадра не роняет воркер
+                    logger.warning("Кадр с микрофона не обработан (%s)", type(exc).__name__)
+                    await self._debug_log(
+                        "warning",
+                        "Ошибка обработки кадра микрофона",
+                        {
+                            "stage": "microphone_frame",
+                            "error_type": type(exc).__name__,
+                        },
+                        dedup_key=f"microphone_frame:{type(exc).__name__}",
+                    )
+                    await asyncio.to_thread(segmenter.reset)
+                    continue
+                if outcome is not None:
+                    event_id = uuid.uuid4()
+                    self.write_heartbeat("busy")
+                    await self._handle_microphone_outcome(
+                        event_id=event_id, outcome=outcome, sleep=sleep
+                    )
+                    self.write_heartbeat("ready")
+                    frames_since_heartbeat = 0
+                    await self._maybe_cleanup(self._clock())
+                    continue
+                frames_since_heartbeat += 1
+                if frames_since_heartbeat >= _MICROPHONE_HEARTBEAT_FRAMES:
+                    frames_since_heartbeat = 0
+                    self.write_heartbeat("ready")
+                    await self._maybe_cleanup(self._clock())
+        finally:
+            await microphone.stop()
+
     async def run_forever(
         self,
         *,
         stop_event: asyncio.Event | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
+        if self._microphone is not None:
+            await self._run_microphone_forever(stop_event=stop_event, sleep=sleep)
+            return
         poll_seconds = self._settings.speech_poll_seconds
         while stop_event is None or not stop_event.is_set():
             try:
@@ -605,19 +905,35 @@ async def run(
         await database.close()
         return 1
 
-    source = DirectorySpeechSource(
-        settings.speech_inbox_dir, max_bytes=settings.speech_max_audio_bytes
-    )
-    try:
-        source.ensure_ready()
-    except OSError as exc:
-        logger.error("Каталог inbox недоступен (%s)", type(exc).__name__)
-        await debug_log.error(
-            "Каталог inbox недоступен",
-            {"stage": "source_init", "error_type": type(exc).__name__},
+    source: DirectorySpeechSource | None = None
+    microphone: MicrophoneSpeechSource | None = None
+    segmenter: StreamingSpeechSegmenter | None = None
+    if settings.speech_audio_source == "microphone":
+        microphone = MicrophoneSpeechSource(
+            settings.speech_microphone_source,
+            buffer_seconds=settings.speech_microphone_buffer_seconds,
+            gain_db=settings.speech_microphone_gain_db,
+            reconnect_backoff_seconds=(settings.speech_microphone_reconnect_backoff_seconds),
+            reconnect_max_backoff_seconds=(
+                settings.speech_microphone_reconnect_max_backoff_seconds
+            ),
         )
-        await database.close()
-        return 1
+        segmenter = pipeline.create_segmenter()
+        logger.info("Источник аудио: микрофон (%s)", settings.speech_microphone_source)
+    else:
+        source = DirectorySpeechSource(
+            settings.speech_inbox_dir, max_bytes=settings.speech_max_audio_bytes
+        )
+        try:
+            source.ensure_ready()
+        except OSError as exc:
+            logger.error("Каталог inbox недоступен (%s)", type(exc).__name__)
+            await debug_log.error(
+                "Каталог inbox недоступен",
+                {"stage": "source_init", "error_type": type(exc).__name__},
+            )
+            await database.close()
+            return 1
 
     frigate = FrigateClient(settings.frigate_url, settings.frigate_timeout_seconds)
     ai_provider: DeepSeekProvider | None = None
@@ -655,6 +971,8 @@ async def run(
     worker = SpeechWorker(
         settings=settings,
         source=source,
+        microphone=microphone,
+        segmenter=segmenter,
         pipeline=pipeline,
         run_store=run_store,
         handle_text=handle_text,
@@ -668,6 +986,7 @@ async def run(
                 "status": "started",
                 "brain_mode": settings.speech_brain_mode,
                 "enqueue_voice": settings.speech_enqueue_voice,
+                "audio_source": settings.speech_audio_source,
             },
         )
         await worker.run_forever(stop_event=stop_event, sleep=sleep)

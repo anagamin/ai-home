@@ -277,6 +277,24 @@ main-поток `living_room` (`subtype=0`, detect 1280×720), встроенн�
   исправления прав heartbeat пишется, контейнер healthy. Модели и globals — по
   `infra/models/speech-models.json`; порядок включения и синтетический тест — `docs/deployment.md`,
   раздел 0.5, замеры — `docs/hardware.md`.
+- **Захват с USB-микрофона (ADR-0015; задеплоено 01.01.2027, бэкап `pre-mic-20270101T114644Z`):**
+  `speech-worker` (`Dockerfile.speech` + `pulseaudio-utils`, `parec`) читает явный Pulse-источник
+  `ME6S` (`SPEECH_AUDIO_SOURCE=microphone` и `SPEECH_MICROPHONE_SOURCE` в `.env`; остальные
+  `SPEECH_MICROPHONE_*` — дефолты: 30 с очередь, backoff 1→30 с, gain 0.0), кадры 80 мс PCM16
+  16 кГц mono → `StreamingSpeechSegmenter` (wake/VAD с сохранением состояния, пороги как у batch)
+  → `voice_command_runs` (`source='microphone'`, стабильный uuid события при retry; `no_wake` на
+  тишину не пишется); аудио только в RAM. В `infra/compose.yaml` (= серверный `compose.yaml`)
+  добавлены read-only монтирования `/run/user/1000/pulse/native` → `/run/pulse/native` и
+  `/home/house/.config/pulse/cookie` → `/run/pulse/cookie`, `PULSE_SERVER=unix:/run/pulse/native`,
+  `PULSE_COOKIE=/run/pulse/cookie`; без host-network/privileged/root, UID 10001 сохранён.
+  На сервере сокет `0666`, cookie `0600 house` не читается UID 10001 (warning libpulse в stderr,
+  stderr `parec` → `/dev/null`), но PipeWire-Pulse 1.4.2 принимает локальное подключение из
+  контейнера (проверено `pactl info`/`parec`). Деплой 01.01.2027: пересобран/пересоздан только
+  `speech-worker` (`running/healthy`, restarts=0, heartbeat `ready`, RAM 453,3 MiB / 1 GiB,
+  `pactl list source-outputs` — `ai-house-speech-worker` на `ME6S`, smoke-RMS −72,45 dBFS / пик
+  −62,01 dBFS, БД/состояния не менялись). Откат: `SPEECH_AUDIO_SOURCE=inbox` + пересоздание
+  `speech-worker` (порядок — `docs/deployment.md`, раздел 0.6). Живой wake word/фраза и
+  воспроизведение ответа не проверялись.
 
 ## Новые переменные окружения (в `.env` на сервере)
 

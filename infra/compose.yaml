@@ -4,9 +4,12 @@
 # на сервер 27.12.2026 — см. docs/current-state.md); голосовой контур:
 # voice-notifier (Dockerfile.voice) и сокет хост-агента /srv/ai-house/data/voice-agent
 # (infra/voice-agent/) задеплоены 28.12.2026.
-# Подготовлены в репозитории (НЕ задеплоены на сервер, ADR-0014):
 # homeassistant (только пример конфига infra/homeassistant/) и speech-worker
-# (Dockerfile.speech, голосовой ввод wake word + STT; модели монтируются :ro).
+# (Dockerfile.speech, голосовой ввод wake word + STT; модели монтируются :ro)
+# задеплоены 28.12.2026 (ADR-0014); 01.01.2027 speech-worker включён и получил
+# захват с USB-микрофона через parec (ADR-0015) — read-only монтирования
+# Pulse-сокета и cookie пользователя house (без host-network/privileged/root,
+# UID 10001). Серверный /srv/ai-house/app/compose.yaml синхронизирован с этим файлом.
 #
 # Секреты передаются через переменные окружения (файл .env в каталоге проекта
 # при запуске `docker compose up`); в этот файл их не писать.
@@ -256,10 +259,12 @@ services:
       start_period: 60s
 
   speech-worker:
-    # Голосовой ввод (ADR-0014): wake word (openWakeWord ONNX) → VAD (Silero)
+    # Голосовой ввод (ADR-0014/ADR-0015): wake word (openWakeWord ONNX) → VAD (Silero)
     # → STT (GigaAM v4 через onnx-asr) → Conversation Service.
-    # Источник сейчас — WAV в /run/speech-worker/inbox (данные хоста
-    # /srv/ai-house/data/speech-worker); модели монтируются /models:ro.
+    # Источник аудио: WAV в /run/speech-worker/inbox (SPEECH_AUDIO_SOURCE=inbox,
+    # по умолчанию) или поток с USB-микрофона через parec (SPEECH_AUDIO_SOURCE=microphone);
+    # модели монтируются /models:ro. Для микрофона — только Pulse-сокет и cookie
+    # пользователя house (read-only), без host-network/privileged/root, UID 10001.
     # По умолчанию SPEECH_ENABLED=false и SPEECH_BRAIN_MODE=deterministic;
     # постановка ответа в voice_messages только при SPEECH_ENQUEUE_VOICE=true
     # (по умолчанию false — реального воспроизведения на колонке нет).
@@ -278,9 +283,15 @@ services:
       - .env
     environment:
       HF_HUB_OFFLINE: "1"
+      PULSE_SERVER: "unix:/run/pulse/native"
+      PULSE_COOKIE: "/run/pulse/cookie"
     volumes:
       - /srv/ai-house/models:/models:ro
       - /srv/ai-house/data/speech-worker:/run/speech-worker
+      # Только Pulse-сокет и cookie пользователя house (UID 1000); файлы
+      # монтируются read-only, каталоги /run/user/1000 и ~/.config/pulse не видны.
+      - /run/user/1000/pulse/native:/run/pulse/native:ro
+      - /home/house/.config/pulse/cookie:/run/pulse/cookie:ro
     tmpfs:
       - "/tmp:size=64m"
     mem_limit: 1024m

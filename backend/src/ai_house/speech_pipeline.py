@@ -15,6 +15,7 @@ from typing import Literal
 
 from ai_house.audio_io import (
     TARGET_SAMPLE_RATE,
+    InvalidAudioError,
     pcm_duration_seconds,
     validate_pcm16,
 )
@@ -61,6 +62,264 @@ def _ms_since(started: float) -> float:
     return round((time.perf_counter() - started) * 1000.0, 2)
 
 
+@dataclass(frozen=True)
+class CapturedSpeech:
+    """Захваченная потоковым сегментером команда (PCM16 16 кГц mono в RAM)."""
+
+    pcm: bytes
+    wake_score: float
+    wake_ms: float
+    vad_ms: float
+    input_duration_seconds: float
+    command_duration_seconds: float
+
+
+def _validate_detector_config(
+    *,
+    wake_threshold: float,
+    vad_threshold: float,
+    preroll_ms: int,
+    pause_ms: int,
+    min_speech_ms: int,
+    max_command_seconds: float,
+) -> None:
+    if not 0.0 <= wake_threshold <= 1.0:
+        raise ValueError("wake_threshold должен быть в диапазоне 0..1")
+    if not 0.0 <= vad_threshold <= 1.0:
+        raise ValueError("vad_threshold должен быть в диапазоне 0..1")
+    if preroll_ms < 0 or pause_ms < 0 or min_speech_ms < 0:
+        raise ValueError("длительности VAD не могут быть отрицательными")
+    if max_command_seconds <= 0:
+        raise ValueError("max_command_seconds должен быть положительным")
+
+
+def _transcribe_pcm(stt: SpeechRecognizer, pcm: bytes) -> tuple[str, float]:
+    """Вызвать STT для уже захваченного PCM и нормализовать пробелы в тексте."""
+    started = time.perf_counter()
+    raw_transcript = stt.transcribe(pcm, TARGET_SAMPLE_RATE)
+    stt_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    return " ".join(raw_transcript.split()), stt_ms
+
+
+def _transcribe_captured_result(stt: SpeechRecognizer, captured: CapturedSpeech) -> PipelineResult:
+    """Результат STT для захваченной команды (ok/empty_transcript)."""
+    if not isinstance(captured, CapturedSpeech) or not captured.pcm:
+        raise InvalidAudioError("нет захваченного PCM для STT")
+    transcript, stt_ms = _transcribe_pcm(stt, captured.pcm)
+    latency_ms = {
+        "wake_ms": captured.wake_ms,
+        "vad_ms": captured.vad_ms,
+        "stt_ms": stt_ms,
+        "total_ms": round(captured.wake_ms + captured.vad_ms + stt_ms, 2),
+    }
+    if not transcript:
+        return PipelineResult(
+            status="empty_transcript",
+            transcript=None,
+            wake_score=captured.wake_score,
+            wake_detected=True,
+            speech_detected=True,
+            input_duration_seconds=captured.input_duration_seconds,
+            command_duration_seconds=captured.command_duration_seconds,
+            latency_ms=latency_ms,
+        )
+    return PipelineResult(
+        status="ok",
+        transcript=transcript,
+        wake_score=captured.wake_score,
+        wake_detected=True,
+        speech_detected=True,
+        input_duration_seconds=captured.input_duration_seconds,
+        command_duration_seconds=captured.command_duration_seconds,
+        latency_ms=latency_ms,
+    )
+
+
+class StreamingSpeechSegmenter:
+    """Потоковый wake word → VAD с тем же состоянием/порогами, что batch-путь.
+
+    На вход подаются произвольные куски PCM16 mono 16 кГц (обычно кадры 80 мс);
+    состояние детекторов сохраняется между вызовами `feed()`. При обнаружении
+    wake word и захвате команды `feed()` возвращает `CapturedSpeech` (транскрипция —
+    через `transcribe_captured()`) либо готовый `PipelineResult` со статусом
+    `no_speech`; без wake word возвращает `None`. Аудио не покидает RAM.
+    """
+
+    def __init__(
+        self,
+        *,
+        wake_word: WakeWordDetector,
+        vad: VadDetector,
+        stt: SpeechRecognizer,
+        wake_threshold: float = 0.5,
+        vad_threshold: float = 0.5,
+        preroll_ms: int = 300,
+        pause_ms: int = 700,
+        max_command_seconds: float = 15.0,
+        min_speech_ms: int = 200,
+    ) -> None:
+        _validate_detector_config(
+            wake_threshold=wake_threshold,
+            vad_threshold=vad_threshold,
+            preroll_ms=preroll_ms,
+            pause_ms=pause_ms,
+            min_speech_ms=min_speech_ms,
+            max_command_seconds=max_command_seconds,
+        )
+        self._wake = wake_word
+        self._vad = vad
+        self._stt = stt
+        self._wake_threshold = wake_threshold
+        self._vad_threshold = vad_threshold
+        self._preroll_bytes = int(preroll_ms * TARGET_SAMPLE_RATE / 1000) * _BYTES_PER_SAMPLE
+        self._pause_ms = float(pause_ms)
+        self._max_command_bytes = int(max_command_seconds * TARGET_SAMPLE_RATE) * _BYTES_PER_SAMPLE
+        self._max_command_ms = max_command_seconds * 1000.0
+        self._min_speech_ms = float(min_speech_ms)
+        self._pending = bytearray()
+        self._listening = True
+        self._wake_score: float | None = None
+        self._wake_ms = 0.0
+        self._vad_ms = 0.0
+        self._input_bytes = 0
+        self._speech_started = False
+        self._speech_ms = 0.0
+        self._silence_ms = 0.0
+        self._elapsed_wait_ms = 0.0
+        self._captured = bytearray()
+        self._preroll = bytearray()
+        self.reset()
+
+    def reset(self) -> None:
+        """Сбросить состояние wake/VAD и буферы (новый поток/переподключение)."""
+        self._pending.clear()
+        self._wake.reset()
+        self._vad.reset()
+        self._listening = True
+        self._wake_score = None
+        self._wake_ms = 0.0
+        self._vad_ms = 0.0
+        self._input_bytes = 0
+        self._speech_started = False
+        self._speech_ms = 0.0
+        self._silence_ms = 0.0
+        self._elapsed_wait_ms = 0.0
+        self._captured.clear()
+        self._preroll.clear()
+
+    def feed(self, chunk: bytes) -> CapturedSpeech | PipelineResult | None:
+        """Подать очередной кусок PCM; вернуть событие завершения или None."""
+        if not isinstance(chunk, bytes) or len(chunk) % _BYTES_PER_SAMPLE != 0:
+            raise InvalidAudioError("PCM16: пустые или нечётные данные")
+        if not chunk:
+            return None
+        self._pending.extend(chunk)
+        if self._listening:
+            self._feed_wake()
+            if self._listening:
+                return None
+        return self._feed_vad()
+
+    def _feed_wake(self) -> None:
+        while len(self._pending) >= WAKE_FRAME_BYTES:
+            frame = bytes(self._pending[:WAKE_FRAME_BYTES])
+            del self._pending[:WAKE_FRAME_BYTES]
+            self._input_bytes += len(frame)
+            started = time.perf_counter()
+            score = self._wake.process_frame(frame)
+            self._wake_ms += (time.perf_counter() - started) * 1000.0
+            if score < self._wake_threshold:
+                continue
+            self._wake_score = round(score, 6)
+            self._listening = False
+            self._vad.reset()
+            self._speech_started = False
+            self._speech_ms = 0.0
+            self._silence_ms = 0.0
+            self._elapsed_wait_ms = 0.0
+            self._captured.clear()
+            self._preroll.clear()
+            self._vad_ms = 0.0
+            break
+
+    def _feed_vad(self) -> CapturedSpeech | PipelineResult | None:
+        while len(self._pending) >= VAD_FRAME_BYTES:
+            frame = bytes(self._pending[:VAD_FRAME_BYTES])
+            del self._pending[:VAD_FRAME_BYTES]
+            self._input_bytes += len(frame)
+            started = time.perf_counter()
+            score = self._vad.score(frame)
+            self._vad_ms += (time.perf_counter() - started) * 1000.0
+            frame_duration_ms = len(frame) / _BYTES_PER_SAMPLE / TARGET_SAMPLE_RATE * 1000.0
+            if not self._speech_started:
+                self._elapsed_wait_ms += frame_duration_ms
+                if score >= self._vad_threshold:
+                    self._speech_started = True
+                    self._speech_ms += frame_duration_ms
+                    self._captured.extend(self._preroll)
+                    self._captured.extend(frame)
+                    self._preroll.clear()
+                else:
+                    self._preroll.extend(frame)
+                    if self._preroll_bytes == 0:
+                        self._preroll.clear()
+                    elif len(self._preroll) > self._preroll_bytes:
+                        del self._preroll[: len(self._preroll) - self._preroll_bytes]
+            else:
+                self._captured.extend(frame)
+                if score >= self._vad_threshold:
+                    self._speech_ms += frame_duration_ms
+                    self._silence_ms = 0.0
+                else:
+                    self._silence_ms += frame_duration_ms
+            if self._speech_started and len(self._captured) >= self._max_command_bytes:
+                del self._captured[self._max_command_bytes :]
+                return self._finish_capture()
+            if self._speech_started and self._silence_ms >= self._pause_ms:
+                return self._finish_capture()
+            if not self._speech_started and self._elapsed_wait_ms >= self._max_command_ms:
+                return self._finish_capture()
+        return None
+
+    def _finish_capture(self) -> CapturedSpeech | PipelineResult:
+        wake_score = self._wake_score if self._wake_score is not None else 0.0
+        wake_ms = round(self._wake_ms, 2)
+        vad_ms = round(self._vad_ms, 2)
+        input_duration = round(self._input_bytes / (_BYTES_PER_SAMPLE * TARGET_SAMPLE_RATE), 3)
+        if self._speech_started and self._speech_ms >= self._min_speech_ms:
+            command_audio = bytes(self._captured[: self._max_command_bytes])
+            outcome: CapturedSpeech | PipelineResult = CapturedSpeech(
+                pcm=command_audio,
+                wake_score=wake_score,
+                wake_ms=wake_ms,
+                vad_ms=vad_ms,
+                input_duration_seconds=input_duration,
+                command_duration_seconds=round(pcm_duration_seconds(command_audio), 3),
+            )
+        else:
+            outcome = PipelineResult(
+                status="no_speech",
+                transcript=None,
+                wake_score=wake_score,
+                wake_detected=True,
+                speech_detected=False,
+                input_duration_seconds=input_duration,
+                command_duration_seconds=0.0,
+                latency_ms={
+                    "wake_ms": wake_ms,
+                    "vad_ms": vad_ms,
+                    "stt_ms": 0.0,
+                    "total_ms": round(wake_ms + vad_ms, 2),
+                },
+            )
+        self.reset()
+        return outcome
+
+    def transcribe_captured(self, captured: CapturedSpeech) -> PipelineResult:
+        """Транскрибировать уже захваченную команду, переиспользуя STT пайплайна."""
+        return _transcribe_captured_result(self._stt, captured)
+
+
 class SpeechPipeline:
     """Wake word → VAD → STT с bounded-захватом команды."""
 
@@ -77,25 +336,52 @@ class SpeechPipeline:
         max_command_seconds: float = 15.0,
         min_speech_ms: int = 200,
     ) -> None:
-        if not 0.0 <= wake_threshold <= 1.0:
-            raise ValueError("wake_threshold должен быть в диапазоне 0..1")
-        if not 0.0 <= vad_threshold <= 1.0:
-            raise ValueError("vad_threshold должен быть в диапазоне 0..1")
-        if preroll_ms < 0 or pause_ms < 0 or min_speech_ms < 0:
-            raise ValueError("длительности VAD не могут быть отрицательными")
-        if max_command_seconds <= 0:
-            raise ValueError("max_command_seconds должен быть положительным")
+        _validate_detector_config(
+            wake_threshold=wake_threshold,
+            vad_threshold=vad_threshold,
+            preroll_ms=preroll_ms,
+            pause_ms=pause_ms,
+            min_speech_ms=min_speech_ms,
+            max_command_seconds=max_command_seconds,
+        )
         self._wake = wake_word
         self._vad = vad
         self._stt = stt
         self._wake_threshold = wake_threshold
         self._vad_threshold = vad_threshold
+        self._preroll_ms = preroll_ms
+        self._pause_ms_config = pause_ms
         self._preroll_bytes = int(preroll_ms * TARGET_SAMPLE_RATE / 1000) * _BYTES_PER_SAMPLE
         self._pause_ms = float(pause_ms)
+        self._max_command_seconds = max_command_seconds
         self._max_command_bytes = int(max_command_seconds * TARGET_SAMPLE_RATE) * _BYTES_PER_SAMPLE
         self._max_command_ms = max_command_seconds * 1000.0
+        self._min_speech_ms_config = min_speech_ms
         self._min_speech_ms = float(min_speech_ms)
         self._lock = threading.Lock()
+
+    def create_segmenter(self) -> StreamingSpeechSegmenter:
+        """Потоковый сегментер с теми же детекторами/порогами (для микрофона)."""
+        return StreamingSpeechSegmenter(
+            wake_word=self._wake,
+            vad=self._vad,
+            stt=self._stt,
+            wake_threshold=self._wake_threshold,
+            vad_threshold=self._vad_threshold,
+            preroll_ms=self._preroll_ms,
+            pause_ms=self._pause_ms_config,
+            max_command_seconds=self._max_command_seconds,
+            min_speech_ms=self._min_speech_ms_config,
+        )
+
+    def transcribe_captured(self, captured: CapturedSpeech) -> PipelineResult:
+        """Транскрибировать уже захваченную команду (без параллельного inference)."""
+        if not self._lock.acquire(blocking=False):
+            raise SpeechPipelineBusyError("предыдущая голосовая команда ещё обрабатывается")
+        try:
+            return _transcribe_captured_result(self._stt, captured)
+        finally:
+            self._lock.release()
 
     def load(self) -> None:
         """Загрузить/проверить модели заранее (готовность воркера)."""
@@ -227,10 +513,7 @@ class SpeechPipeline:
             del captured[self._max_command_bytes :]
         command_audio = bytes(captured)
         command_duration = pcm_duration_seconds(command_audio)
-        stt_started = time.perf_counter()
-        raw_transcript = self._stt.transcribe(command_audio, TARGET_SAMPLE_RATE)
-        stt_ms = round((time.perf_counter() - stt_started) * 1000.0, 2)
-        transcript = " ".join(raw_transcript.split())
+        transcript, stt_ms = _transcribe_pcm(self._stt, command_audio)
         total_ms = _ms_since(started)
         latency_ms = {
             "wake_ms": wake_ms,

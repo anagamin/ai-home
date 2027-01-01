@@ -215,6 +215,23 @@ _DEFAULT_SPEECH_RETENTION_DAYS = 30
 _SPEECH_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _SPEECH_REVISION_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _SPEECH_QUANTIZATION_RE = re.compile(r"^[a-z0-9]{1,16}$")
+# --- Захват микрофона (speech-worker, ADR-0015) ---
+_SPEECH_AUDIO_SOURCES = frozenset({"inbox", "microphone"})
+_DEFAULT_SPEECH_AUDIO_SOURCE = "inbox"
+_DEFAULT_SPEECH_MICROPHONE_SOURCE = "alsa_input.usb-ME6S_MS_N-B_R-UN__3db_ME6S-00.mono-fallback"
+_SPEECH_MICROPHONE_SOURCE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,256}$")
+_MIN_SPEECH_MICROPHONE_BUFFER_SECONDS = 1
+_MAX_SPEECH_MICROPHONE_BUFFER_SECONDS = 120
+_DEFAULT_SPEECH_MICROPHONE_BUFFER_SECONDS = 30
+_MIN_SPEECH_MICROPHONE_RECONNECT_BACKOFF_SECONDS = 0.1
+_MAX_SPEECH_MICROPHONE_RECONNECT_BACKOFF_SECONDS = 60.0
+_DEFAULT_SPEECH_MICROPHONE_RECONNECT_BACKOFF_SECONDS = 1.0
+_MIN_SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS = 0.1
+_MAX_SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS = 300.0
+_DEFAULT_SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS = 30.0
+_MIN_SPEECH_MICROPHONE_GAIN_DB = -60.0
+_MAX_SPEECH_MICROPHONE_GAIN_DB = 60.0
+_DEFAULT_SPEECH_MICROPHONE_GAIN_DB = 0.0
 
 
 class SettingsError(ValueError):
@@ -345,6 +362,16 @@ class Settings:
     speech_inbox_dir: str = _DEFAULT_SPEECH_INBOX_DIR
     speech_heartbeat_path: str = _DEFAULT_SPEECH_HEARTBEAT_PATH
     speech_retention_days: int = _DEFAULT_SPEECH_RETENTION_DAYS
+    speech_audio_source: Literal["inbox", "microphone"] = _DEFAULT_SPEECH_AUDIO_SOURCE
+    speech_microphone_source: str = _DEFAULT_SPEECH_MICROPHONE_SOURCE
+    speech_microphone_buffer_seconds: int = _DEFAULT_SPEECH_MICROPHONE_BUFFER_SECONDS
+    speech_microphone_reconnect_backoff_seconds: float = (
+        _DEFAULT_SPEECH_MICROPHONE_RECONNECT_BACKOFF_SECONDS
+    )
+    speech_microphone_reconnect_max_backoff_seconds: float = (
+        _DEFAULT_SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS
+    )
+    speech_microphone_gain_db: float = _DEFAULT_SPEECH_MICROPHONE_GAIN_DB
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -902,6 +929,52 @@ class Settings:
             _MIN_SPEECH_RETENTION_DAYS,
             _MAX_SPEECH_RETENTION_DAYS,
         )
+        speech_audio_source_raw = (
+            source.get("SPEECH_AUDIO_SOURCE", "").strip().lower() or _DEFAULT_SPEECH_AUDIO_SOURCE
+        )
+        if speech_audio_source_raw not in _SPEECH_AUDIO_SOURCES:
+            raise SettingsError("SPEECH_AUDIO_SOURCE должен быть inbox или microphone")
+        speech_audio_source: Literal["inbox", "microphone"] = (
+            "inbox" if speech_audio_source_raw == "inbox" else "microphone"
+        )
+        speech_microphone_source = (
+            source.get("SPEECH_MICROPHONE_SOURCE", "").strip() or _DEFAULT_SPEECH_MICROPHONE_SOURCE
+        )
+        if _SPEECH_MICROPHONE_SOURCE_RE.fullmatch(speech_microphone_source) is None:
+            raise SettingsError("SPEECH_MICROPHONE_SOURCE: недопустимое имя Pulse-источника")
+        speech_microphone_buffer_seconds = _parse_int_range(
+            source.get("SPEECH_MICROPHONE_BUFFER_SECONDS", ""),
+            _DEFAULT_SPEECH_MICROPHONE_BUFFER_SECONDS,
+            "SPEECH_MICROPHONE_BUFFER_SECONDS",
+            _MIN_SPEECH_MICROPHONE_BUFFER_SECONDS,
+            _MAX_SPEECH_MICROPHONE_BUFFER_SECONDS,
+        )
+        speech_microphone_reconnect_backoff = _parse_float_range(
+            source.get("SPEECH_MICROPHONE_RECONNECT_BACKOFF_SECONDS", ""),
+            _DEFAULT_SPEECH_MICROPHONE_RECONNECT_BACKOFF_SECONDS,
+            "SPEECH_MICROPHONE_RECONNECT_BACKOFF_SECONDS",
+            _MIN_SPEECH_MICROPHONE_RECONNECT_BACKOFF_SECONDS,
+            _MAX_SPEECH_MICROPHONE_RECONNECT_BACKOFF_SECONDS,
+        )
+        speech_microphone_reconnect_max_backoff = _parse_float_range(
+            source.get("SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS", ""),
+            _DEFAULT_SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS,
+            "SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS",
+            _MIN_SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS,
+            _MAX_SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS,
+        )
+        if speech_microphone_reconnect_max_backoff < speech_microphone_reconnect_backoff:
+            raise SettingsError(
+                "SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS должен быть не меньше "
+                "SPEECH_MICROPHONE_RECONNECT_BACKOFF_SECONDS"
+            )
+        speech_microphone_gain_db = _parse_float_range(
+            source.get("SPEECH_MICROPHONE_GAIN_DB", ""),
+            _DEFAULT_SPEECH_MICROPHONE_GAIN_DB,
+            "SPEECH_MICROPHONE_GAIN_DB",
+            _MIN_SPEECH_MICROPHONE_GAIN_DB,
+            _MAX_SPEECH_MICROPHONE_GAIN_DB,
+        )
         if voice_notify_enabled:
             if not voice_agent_token:
                 raise SettingsError("VOICE_AGENT_TOKEN обязателен при VOICE_NOTIFY_ENABLED=true")
@@ -1006,6 +1079,14 @@ class Settings:
             speech_inbox_dir=speech_inbox_dir,
             speech_heartbeat_path=speech_heartbeat_path,
             speech_retention_days=speech_retention_days,
+            speech_audio_source=speech_audio_source,
+            speech_microphone_source=speech_microphone_source,
+            speech_microphone_buffer_seconds=speech_microphone_buffer_seconds,
+            speech_microphone_reconnect_backoff_seconds=(speech_microphone_reconnect_backoff),
+            speech_microphone_reconnect_max_backoff_seconds=(
+                speech_microphone_reconnect_max_backoff
+            ),
+            speech_microphone_gain_db=speech_microphone_gain_db,
         )
 
 

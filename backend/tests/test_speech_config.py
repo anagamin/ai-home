@@ -50,6 +50,15 @@ def test_speech_defaults_disabled_and_local_paths() -> None:
     assert settings.speech_inbox_dir == "/run/speech-worker/inbox"
     assert settings.speech_heartbeat_path == "/run/speech-worker/heartbeat"
     assert settings.speech_retention_days == 30
+    assert settings.speech_audio_source == "inbox"
+    assert (
+        settings.speech_microphone_source
+        == "alsa_input.usb-ME6S_MS_N-B_R-UN__3db_ME6S-00.mono-fallback"
+    )
+    assert settings.speech_microphone_buffer_seconds == 30
+    assert settings.speech_microphone_reconnect_backoff_seconds == 1.0
+    assert settings.speech_microphone_reconnect_max_backoff_seconds == 30.0
+    assert settings.speech_microphone_gain_db == 0.0
 
 
 def test_speech_custom_values() -> None:
@@ -82,6 +91,12 @@ def test_speech_custom_values() -> None:
             "SPEECH_INBOX_DIR": "/data/inbox",
             "SPEECH_HEARTBEAT_PATH": "/data/heartbeat",
             "SPEECH_RETENTION_DAYS": "7",
+            "SPEECH_AUDIO_SOURCE": "microphone",
+            "SPEECH_MICROPHONE_SOURCE": "usb_mic.custom-source-1",
+            "SPEECH_MICROPHONE_BUFFER_SECONDS": "15",
+            "SPEECH_MICROPHONE_RECONNECT_BACKOFF_SECONDS": "2.5",
+            "SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS": "120",
+            "SPEECH_MICROPHONE_GAIN_DB": "3.5",
         }
     )
     assert settings.speech_enabled is True
@@ -100,6 +115,12 @@ def test_speech_custom_values() -> None:
     assert settings.speech_max_command_seconds == 10.0
     assert settings.speech_inbox_dir == "/data/inbox"
     assert settings.speech_retention_days == 7
+    assert settings.speech_audio_source == "microphone"
+    assert settings.speech_microphone_source == "usb_mic.custom-source-1"
+    assert settings.speech_microphone_buffer_seconds == 15
+    assert settings.speech_microphone_reconnect_backoff_seconds == 2.5
+    assert settings.speech_microphone_reconnect_max_backoff_seconds == 120.0
+    assert settings.speech_microphone_gain_db == 3.5
 
 
 @pytest.mark.parametrize(
@@ -134,11 +155,34 @@ def test_speech_custom_values() -> None:
         ("SPEECH_STT_MODEL_NAME", "bad/name"),
         ("SPEECH_STT_MODEL_REVISION", "bad revision!"),
         ("SPEECH_STT_QUANTIZATION", "INT8!"),
+        ("SPEECH_AUDIO_SOURCE", "default"),
+        ("SPEECH_MICROPHONE_SOURCE", "@DEFAULT_SOURCE@"),
+        ("SPEECH_MICROPHONE_SOURCE", "bad source"),
+        ("SPEECH_MICROPHONE_SOURCE", "alsa\nsource"),
+        ("SPEECH_MICROPHONE_BUFFER_SECONDS", "0"),
+        ("SPEECH_MICROPHONE_BUFFER_SECONDS", "121"),
+        ("SPEECH_MICROPHONE_RECONNECT_BACKOFF_SECONDS", "0.05"),
+        ("SPEECH_MICROPHONE_RECONNECT_BACKOFF_SECONDS", "61"),
+        ("SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS", "0"),
+        ("SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS", "301"),
+        ("SPEECH_MICROPHONE_GAIN_DB", "-61"),
+        ("SPEECH_MICROPHONE_GAIN_DB", "61"),
+        ("SPEECH_MICROPHONE_GAIN_DB", "nan"),
     ],
 )
 def test_speech_invalid_values(name: str, value: str) -> None:
     with pytest.raises(SettingsError, match=name):
         settings_from({name: value})
+
+
+def test_speech_microphone_max_backoff_must_cover_initial_backoff() -> None:
+    with pytest.raises(SettingsError, match="SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS"):
+        settings_from(
+            {
+                "SPEECH_MICROPHONE_RECONNECT_BACKOFF_SECONDS": "5",
+                "SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS": "2",
+            }
+        )
 
 
 def test_speech_wake_model_can_be_gigaam_v4_plus_v3_revision() -> None:

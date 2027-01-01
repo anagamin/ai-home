@@ -11,6 +11,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Pulse-клиент `parec` для захвата с USB-микрофона через PipeWire/Pulse
+# (ADR-0015); без torch/ffmpeg.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pulseaudio-utils \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY pyproject.toml README.md ./
 COPY src ./src
 
