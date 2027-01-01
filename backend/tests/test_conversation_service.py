@@ -6,14 +6,21 @@ import asyncio
 from datetime import UTC, datetime
 
 import pytest
-from conftest import FakeCameraGateway, make_settings
+from conftest import (
+    FakeAIProvider,
+    FakeCameraGateway,
+    call_turn,
+    make_settings,
+    text_turn,
+    tool_call,
+)
 
 from ai_house.conversation_service import handle_text_message
 from ai_house.conversations import InMemoryConversationStore
 from ai_house.db import DatabaseUnavailableError
 from ai_house.debug_log import DebugLogger, InMemoryDebugLogStore
 from ai_house.service import ChatAnswer
-from ai_house.states import InMemoryStateStore
+from ai_house.states import InMemoryStateStore, StatesUnavailableError
 from ai_house.voice_messages import InMemoryVoiceMessageStore
 
 NOW = datetime(2026, 12, 28, 12, 0, 0, tzinfo=UTC)
@@ -197,6 +204,39 @@ def test_speak_enqueue_db_failure_returns_enqueue_failed_and_debug_log() -> None
     assert entries[0].message == "chat_voice_enqueue_failed"
     assert entries[0].details["error_type"] == "DatabaseUnavailableError"
     assert "секрет" not in str(entries[0].details)
+
+
+def test_watch_home_tool_failure_is_not_spoken() -> None:
+    store = InMemoryVoiceMessageStore()
+    states = InMemoryStateStore(
+        {"watch_home": True}, failure=StatesUnavailableError("БД недоступна")
+    )
+    ai = FakeAIProvider(
+        [
+            call_turn(tool_call("set_watch_home", '{"enabled": false}')),
+            text_turn("Слежение за домом выключено."),
+        ]
+    )
+    result = _run(
+        handle_text_message(
+            "выключить слежение за домом",
+            settings=make_settings(voice_notify_enabled=True),
+            frigate=FakeCameraGateway(),
+            ai=ai,
+            conversations=InMemoryConversationStore(),
+            states=states,
+            notifications=None,
+            voice_messages=store,
+            speak=True,
+            source="speech",
+            now=NOW,
+        )
+    )
+    assert result.answer.status == "error"
+    assert result.answer.reply == "Не удалось изменить состояние: хранилище состояний недоступно."
+    assert result.voice is not None
+    assert result.voice.status == "not_applicable"
+    assert asyncio.run(store.due_messages(NOW)) == []
 
 
 def test_answer_fn_error_propagates() -> None:

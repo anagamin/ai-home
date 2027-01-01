@@ -219,6 +219,30 @@ def test_describe_camera_spec_includes_cat_zoom_camera() -> None:
     assert enum == ["living_room", "living_room_cat", "outdoor"]
 
 
+def test_describe_camera_spec_includes_coop_camera() -> None:
+    allowed = frozenset({"living_room", "living_room_cat", "outdoor", "coop"})
+    spec = tool_specs(allowed)[1]
+    enum = spec["function"]["parameters"]["properties"]["camera"]["enum"]
+    assert enum == ["living_room", "living_room_cat", "outdoor", "coop"]
+
+
+def test_describe_camera_coop_ok() -> None:
+    frame = CameraFrame(data=b"\xff\xd8coop-jpeg", mime_type="image/jpeg")
+    frigate = FakeCameraGateway(frames={"coop": frame})
+    ai = FakeAIProvider(image_reply="Куры на насесте")
+    result = run_tool(
+        "describe_camera",
+        json.dumps({"camera": "coop", "question": "Что видно в курятнике?"}),
+        frigate=frigate,
+        ai=ai,
+        cloud_vision_cameras=frozenset({"coop"}),
+    )
+    body = json.loads(result)
+    assert body == {"ok": True, "camera": "coop", "description": "Куры на насесте"}
+    assert frigate.frame_requests == ["coop"]
+    assert ai.image_calls == [(b"\xff\xd8coop-jpeg", "image/jpeg", "Что видно в курятнике?")]
+
+
 # --- Состояния дома (get_home_states / set_watch_home) ---
 
 

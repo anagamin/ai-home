@@ -129,6 +129,10 @@ def test_cloud_vision_cameras_parse() -> None:
     assert with_spaces.cloud_vision_cameras == frozenset({"living_room", "outdoor"})
     with_cat = settings_from({"CLOUD_VISION_CAMERAS": "living_room,living_room_cat,outdoor"})
     assert with_cat.cloud_vision_cameras == frozenset({"living_room", "living_room_cat", "outdoor"})
+    with_coop = settings_from({"CLOUD_VISION_CAMERAS": "living_room,living_room_cat,outdoor,coop"})
+    assert with_coop.cloud_vision_cameras == frozenset(
+        {"living_room", "living_room_cat", "outdoor", "coop"}
+    )
 
 
 def test_cloud_vision_cameras_empty_by_default() -> None:

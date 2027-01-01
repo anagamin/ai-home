@@ -735,6 +735,18 @@ def test_get_cameras_ok_titles_and_online() -> None:
     }
 
 
+def test_get_cameras_includes_coop_title() -> None:
+    frigate = FakeCameraGateway(
+        cameras={"living_room": True, "living_room_cat": True, "outdoor": True, "coop": True}
+    )
+    client = make_client(frigate)
+    login(client)
+    response = client.get("/api/cameras")
+    assert response.status_code == 200
+    cameras = {item["id"]: item for item in response.json()["cameras"]}
+    assert cameras["coop"] == {"id": "coop", "title": "Курятник", "online": True}
+
+
 def test_get_cameras_unavailable_503() -> None:
     frigate = FakeCameraGateway(cameras_error=FrigateUnavailableError("Frigate не отвечает"))
     client = make_client(frigate)

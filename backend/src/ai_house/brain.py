@@ -12,12 +12,12 @@ from ai_house.config import Settings
 from ai_house.conversations import ConversationStore
 from ai_house.db import DatabaseError
 from ai_house.frigate import CameraGateway
-from ai_house.intents import parse_count_request, parse_watch_home_request
+from ai_house.intents import WatchHomeAction, parse_count_request, parse_watch_home_request
 from ai_house.llm import CHAT_SYSTEM_PROMPT, AIError, AIProvider, AssistantTurn, ToolCall
 from ai_house.notification_events import NotificationEventStore
 from ai_house.service import ChatAnswer, answer_chat, answer_watch_home
-from ai_house.states import StateStore
-from ai_house.tools import execute_tool, tool_specs
+from ai_house.states import WATCH_HOME, StateStore
+from ai_house.tools import SET_WATCH_HOME_NAME, execute_tool, tool_specs
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +97,23 @@ async def _run_tool(
         return json.dumps(
             {"ok": False, "error": "внутренняя ошибка инструмента"}, ensure_ascii=False
         )
+
+
+def _watch_home_change_confirmed(result_json: str, action: WatchHomeAction) -> bool:
+    """Результат set_watch_home подтверждает намерение действия enable/disable."""
+    try:
+        result: object = json.loads(result_json)
+    except ValueError:
+        return False
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        return False
+    state = result.get("state")
+    if not isinstance(state, dict) or state.get("key") != WATCH_HOME:
+        return False
+    value = state.get("value")
+    if not isinstance(value, bool):
+        return False
+    return value is (action == "enable")
 
 
 async def answer_with_ai(
@@ -196,6 +213,11 @@ async def _answer_with_llm(
     messages.extend(history)
     messages.append({"role": "user", "content": text})
     tools = tool_specs(settings.cloud_vision_cameras, notifications=notifications)
+    watch_action = parse_watch_home_request(text)
+    watch_intent: WatchHomeAction | None = (
+        watch_action if watch_action in ("enable", "disable") else None
+    )
+    watch_confirmed = False
 
     def finalize(answer: ChatAnswer) -> ChatAnswer:
         return _degrade_history_status(answer, history_failed)
@@ -205,6 +227,8 @@ async def _answer_with_llm(
         rounds += 1
         if rounds == settings.llm_max_tool_rounds + 1:
             logger.warning("Превышен лимит раундов LLM (лимит=%s)", settings.llm_max_tool_rounds)
+            if watch_intent is not None and watch_confirmed:
+                return finalize(await answer_watch_home(watch_intent, states))
             return finalize(ChatAnswer(_TOO_MANY_ROUNDS_REPLY, "error"))
         try:
             turn = await ai.chat(messages, tools)
@@ -213,6 +237,13 @@ async def _answer_with_llm(
             return finalize(await _fallback_answer(text, frigate, states))
         if not turn.tool_calls:
             content = (turn.content or "").strip()
+            if watch_intent is not None and not watch_confirmed:
+                logger.warning(
+                    "LLM-ответ не подтверждён изменением %s (действие=%s)",
+                    WATCH_HOME,
+                    watch_intent,
+                )
+                return finalize(await answer_watch_home(watch_intent, states))
             if not content:
                 logger.warning("AI-провайдер вернул пустой ответ (раундов=%s)", rounds)
                 return finalize(ChatAnswer(_EMPTY_CONTENT_REPLY, "error"))
@@ -231,4 +262,6 @@ async def _answer_with_llm(
                 house_timezone=settings.house_timezone,
             )
             logger.info("Инструмент %s выполнен (раунд=%s)", call.name, rounds)
+            if call.name == SET_WATCH_HOME_NAME and watch_intent is not None:
+                watch_confirmed = _watch_home_change_confirmed(result, watch_intent)
             messages.append({"role": "tool", "tool_call_id": call.id, "content": result})

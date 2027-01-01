@@ -491,6 +491,147 @@ def test_fallback_watch_home_answer_saved_to_history() -> None:
     ]
 
 
+def test_no_ai_infinitive_disables_watch_home() -> None:
+    states = InMemoryStateStore({"watch_home": True})
+    answer = brain_answer("выключить слежение за домом", ai=None, states=states)
+    assert answer.status == "ok"
+    assert answer.reply == "Слежение за домом выключено: уведомления приходить не будут."
+    assert asyncio.run(states.get_state("watch_home")).value is False
+
+
+def test_ai_error_falls_back_to_infinitive_disable_watch_home() -> None:
+    states = InMemoryStateStore({"watch_home": True})
+    ai = FakeAIProvider([AIUnavailableError("нет сети")])
+    answer = brain_answer("выключить слежение за домом", ai=ai, states=states)
+    assert answer.status == "ok"
+    assert answer.reply == "Слежение за домом выключено: уведомления приходить не будут."
+    assert asyncio.run(states.get_state("watch_home")).value is False
+
+
+@pytest.mark.parametrize(
+    ("text", "initial", "expected", "false_reply"),
+    [
+        ("включить слежение", False, True, "Слежение за домом включено."),
+        ("выключить слежение", True, False, "Слежение за домом выключено."),
+    ],
+)
+def test_llm_watch_home_text_without_tool_call_is_not_trusted(
+    text: str, initial: bool, expected: bool, false_reply: str
+) -> None:
+    conversations = InMemoryConversationStore()
+    states = InMemoryStateStore({"watch_home": initial})
+    ai = FakeAIProvider([text_turn(false_reply)])
+    answer = brain_answer(text, ai=ai, states=states, conversations=conversations)
+    assert answer.status == "ok"
+    assert answer.reply != false_reply
+    assert asyncio.run(states.get_state("watch_home")).value is expected
+    stored = stored_messages(conversations)
+    assert stored[-1]["content"] == answer.reply
+    assert false_reply not in [message["content"] for message in stored]
+
+
+def test_llm_watch_home_wrong_tool_value_is_corrected() -> None:
+    states = InMemoryStateStore({"watch_home": True})
+    ai = FakeAIProvider(
+        [
+            call_turn(tool_call("set_watch_home", '{"enabled": true}')),
+            text_turn("Слежение за домом выключено."),
+        ]
+    )
+    answer = brain_answer("выключить слежение", ai=ai, states=states)
+    assert answer.status == "ok"
+    assert answer.reply == "Слежение за домом выключено: уведомления приходить не будут."
+    assert asyncio.run(states.get_state("watch_home")).value is False
+
+
+def test_llm_watch_home_tool_error_returns_honest_error() -> None:
+    conversations = InMemoryConversationStore()
+    states = InMemoryStateStore(
+        {"watch_home": True}, failure=StatesUnavailableError("БД недоступна")
+    )
+    ai = FakeAIProvider(
+        [
+            call_turn(tool_call("set_watch_home", '{"enabled": false}')),
+            text_turn("Слежение за домом выключено."),
+        ]
+    )
+    answer = brain_answer("выключить слежение", ai=ai, states=states, conversations=conversations)
+    assert answer.status == "error"
+    assert answer.reply == "Не удалось изменить состояние: хранилище состояний недоступно."
+    assert stored_messages(conversations) == []
+
+
+def test_llm_watch_home_failed_arguments_fall_back_to_deterministic_change() -> None:
+    states = InMemoryStateStore({"watch_home": True})
+    ai = FakeAIProvider(
+        [
+            call_turn(tool_call("set_watch_home", '{"enabled": "false"}')),
+            text_turn("Слежение за домом выключено."),
+        ]
+    )
+    answer = brain_answer("выключить слежение", ai=ai, states=states)
+    assert answer.status == "ok"
+    assert answer.reply == "Слежение за домом выключено: уведомления приходить не будут."
+    assert asyncio.run(states.get_state("watch_home")).value is False
+
+
+@pytest.mark.parametrize(
+    "last_arguments",
+    ['{"enabled": true}', '{"enabled": "bad"}'],
+)
+def test_llm_watch_home_last_tool_result_is_checked(last_arguments: str) -> None:
+    states = InMemoryStateStore({"watch_home": True})
+    ai = FakeAIProvider(
+        [
+            call_turn(tool_call("set_watch_home", '{"enabled": false}', call_id="c1")),
+            call_turn(tool_call("set_watch_home", last_arguments, call_id="c2")),
+            text_turn("Слежение за домом выключено."),
+        ]
+    )
+    answer = brain_answer("выключить слежение", ai=ai, states=states)
+    assert answer.status == "ok"
+    assert answer.reply == "Слежение за домом выключено: уведомления приходить не будут."
+    assert asyncio.run(states.get_state("watch_home")).value is False
+
+
+def test_llm_watch_home_idempotent_tool_result_is_confirmed() -> None:
+    states = InMemoryStateStore({"watch_home": False})
+    ai = FakeAIProvider(
+        [
+            call_turn(tool_call("set_watch_home", '{"enabled": false}')),
+            text_turn("Слежение за домом выключено."),
+        ]
+    )
+    answer = brain_answer("выключить слежение", ai=ai, states=states)
+    assert answer.status == "ok"
+    assert answer.reply == "Слежение за домом выключено."
+    assert asyncio.run(states.get_state("watch_home")).value is False
+
+
+def test_llm_watch_home_confirmed_before_round_limit_returns_confirmation() -> None:
+    states = InMemoryStateStore({"watch_home": True})
+    settings = make_settings(llm_max_tool_rounds=1)
+    ai = FakeAIProvider([call_turn(tool_call("set_watch_home", '{"enabled": false}'))])
+    answer = brain_answer("выключить слежение", ai=ai, states=states, settings=settings)
+    assert answer.status == "ok"
+    assert answer.reply == "Слежение за домом выключено: уведомления приходить не будут."
+    assert asyncio.run(states.get_state("watch_home")).value is False
+
+
+def test_llm_watch_home_unconfirmed_fallback_degrades_on_history_error() -> None:
+    states = InMemoryStateStore({"watch_home": True})
+    ai = FakeAIProvider([text_turn("Слежение за домом выключено.")])
+    answer = brain_answer(
+        "выключить слежение",
+        ai=ai,
+        states=states,
+        conversations=FailingReadConversationStore(),
+    )
+    assert answer.status == "partial"
+    assert answer.reply == "Слежение за домом выключено: уведомления приходить не будут."
+    assert asyncio.run(states.get_state("watch_home")).value is False
+
+
 # --- Деградация при сбоях хранилища истории ---
 
 

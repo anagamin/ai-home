@@ -114,6 +114,128 @@ def test_watch_home_status_phrases() -> None:
         assert parse_watch_home_request(text) == "status", text
 
 
+def test_watch_home_infinitive_commands() -> None:
+    for text in (
+        "выключить слежение за домом",
+        "отключить слежение",
+        "выключить охрану",
+        "выключить сигнализацию",
+        "Выключить, пожалуйста, слежение за домом!",
+    ):
+        assert parse_watch_home_request(text) == "disable", text
+    for text in (
+        "включить слежение",
+        "включить слежение за домом",
+        "включить охрану",
+        "включить сигнализацию",
+        "Включить слежение!",
+    ):
+        assert parse_watch_home_request(text) == "enable", text
+
+
+def test_watch_home_negated_commands_are_not_actions() -> None:
+    for text in (
+        "не выключи слежение",
+        "не выключай слежение",
+        "не включи слежение",
+        "не включай слежение",
+        "не выключай слежение за домом",
+    ):
+        assert parse_watch_home_request(text) is None, text
+    assert parse_watch_home_request("не следи за домом") == "disable"
+
+
+def test_watch_home_advice_question_is_not_action() -> None:
+    for text in (
+        "стоит ли выключить слежение",
+        "нужно ли включать слежение",
+        "Стоит ли отключить слежение за домом?",
+        "Нужно ли включить слежение?",
+    ):
+        assert parse_watch_home_request(text) is None, text
+
+
+def test_watch_home_negated_with_inserted_words_are_not_actions() -> None:
+    for text in (
+        "не надо выключить слежение",
+        "не нужно выключить слежение",
+        "не стоит выключить слежение",
+        "не надо выключать слежение",
+        "не нужно выключать слежение",
+        "не будем выключать слежение",
+        "не смей выключать слежение",
+    ):
+        assert parse_watch_home_request(text) is None, text
+
+
+def test_watch_home_question_and_advice_forms_are_not_actions() -> None:
+    for text in (
+        "можно выключить слежение?",
+        "стоит выключить слежение?",
+        "выключить ли слежение?",
+        "включить ли слежение?",
+        "можно выключить слежение",
+        "стоит выключить слежение",
+        "нужно включить слежение",
+        "надо включить слежение",
+        "следует выключить слежение",
+    ):
+        assert parse_watch_home_request(text) is None, text
+
+
+def test_watch_home_negation_is_limited_to_clause() -> None:
+    assert parse_watch_home_request("не выключай свет, проверь сигнализацию") == "status"
+
+
+def test_watch_home_advice_after_address_is_not_action() -> None:
+    for text in (
+        "Нафаня, можно выключить слежение",
+        "Нафаня, надо включить слежение",
+    ):
+        assert parse_watch_home_request(text) is None, text
+
+
+def test_watch_home_negations_with_nelzya_are_not_actions() -> None:
+    for text in (
+        "нельзя выключить слежение",
+        "нельзя включать слежение",
+        "слежение нельзя выключить",
+    ):
+        assert parse_watch_home_request(text) is None, text
+
+
+def test_watch_home_how_question_is_not_action() -> None:
+    for text in (
+        "как выключить слежение",
+        "как включить слежение",
+    ):
+        assert parse_watch_home_request(text) is None, text
+    assert parse_watch_home_request("проверь слежение") == "status"
+
+
+def test_watch_home_imperfective_commands() -> None:
+    for text in (
+        "выключай слежение",
+        "выключайте охрану",
+        "отключай сигнализацию",
+        "выключать слежение",
+        "отключать охрану",
+    ):
+        assert parse_watch_home_request(text) == "disable", text
+    for text in (
+        "включай слежение",
+        "включайте охрану",
+        "включать сигнализацию",
+    ):
+        assert parse_watch_home_request(text) == "enable", text
+    assert parse_watch_home_request("слежение за домом выключить") == "disable"
+    assert parse_watch_home_request("слежение за домом включить") == "enable"
+
+
+def test_watch_home_mixed_clause_keeps_watch_action() -> None:
+    assert parse_watch_home_request("выключи слежение и включи музыку") == "disable"
+
+
 def test_watch_home_not_matched() -> None:
     for text in (
         "включи свет в зале",

@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
 
 from ai_house.frigate import CameraGateway, FrigateError
-from ai_house.intents import LIVING_ROOM, LIVING_ROOM_CAT, OUTDOOR
+from ai_house.intents import COOP, LIVING_ROOM, LIVING_ROOM_CAT, OUTDOOR
 from ai_house.llm import AIError, AIProvider
 from ai_house.notification_events import NotificationEvent, NotificationEventStore
 from ai_house.states import STATE_DEFINITIONS, WATCH_HOME, StateError, StateStore
@@ -24,13 +24,14 @@ from ai_house.states import STATE_DEFINITIONS, WATCH_HOME, StateError, StateStor
 logger = logging.getLogger(__name__)
 
 CAMERAS = (LIVING_ROOM, OUTDOOR)
-DESCRIBE_CAMERAS = (LIVING_ROOM, LIVING_ROOM_CAT, OUTDOOR)
+DESCRIBE_CAMERAS = (LIVING_ROOM, LIVING_ROOM_CAT, OUTDOOR, COOP)
 _QUESTION_MAX_LENGTH = 500
 
 _CAMERA_HINTS = {
     "living_room": "зал/гостиная",
     "living_room_cat": "окно (зона кота)",
     "outdoor": "улица/двор",
+    "coop": "курятник/насест",
 }
 
 COUNT_PEOPLE_NAME = "count_people"
@@ -82,7 +83,8 @@ def describe_camera_spec(allowed_cameras: frozenset[str]) -> dict[str, object]:
             "name": DESCRIBE_CAMERA_NAME,
             "description": (
                 "Описывает по текущему кадру камеры, что происходит в кадре. Используйте "
-                "для вопросов вида «что сейчас в зале / на улице / в окне», когда важно увидеть "
+                "для вопросов вида «что сейчас в зале / на улице / в окне / в курятнике», когда "
+                "важно увидеть "
                 "подробности, а не только количество людей."
             ),
             "parameters": {

@@ -9,6 +9,7 @@ from typing import Literal
 LIVING_ROOM = "living_room"
 LIVING_ROOM_CAT = "living_room_cat"
 OUTDOOR = "outdoor"
+COOP = "coop"
 
 DEFAULT_CAMERAS = (LIVING_ROOM, OUTDOOR)
 
@@ -17,6 +18,7 @@ CAMERA_TITLES: dict[str, str] = {
     LIVING_ROOM: "Зал",
     LIVING_ROOM_CAT: "Окно",
     OUTDOOR: "Улица",
+    COOP: "Курятник",
 }
 
 WatchHomeAction = Literal["enable", "disable", "status"]
@@ -35,19 +37,33 @@ _PEOPLE_RE = re.compile(r"\b(?:человек|человека|людей|люд
 _LIVING_ROOM_RE = re.compile(r"\b(?:зал(?:а|у|е|ом)?|гостин(?:ая|ой|ую))\b")
 _OUTDOOR_RE = re.compile(r"\b(?:улиц(?:а|ы|е|у|ей)?|двор(?:а|е|у|ом)?|снаружи)\b")
 
-# Порядок проверок важен: сначала выключение («не следи…» содержит «следи за домом»),
-# затем включение, затем вопросы о состоянии.
+# Порядок проверок важен: сначала отрицания и вопросы, затем выключение
+# («не следи…» содержит «следи за домом»), включение и вопросы о состоянии.
+_WATCH_OBJECT_RE = r"(?:слежени\w*|охран\w*|сигнализаци\w*)"
+_WATCH_VERB_SUFFIX = r"(?:и(?:те)?|ить|ай(?:те)?|ать)"
+_WATCH_DISABLE_VERB_RE = rf"(?:выключ|отключ){_WATCH_VERB_SUFFIX}"
+_WATCH_ENABLE_VERB_RE = rf"включ{_WATCH_VERB_SUFFIX}"
+_WATCH_CHANGE_VERB_RE = rf"(?:выключ|отключ|включ){_WATCH_VERB_SUFFIX}"
+_WATCH_NEGATED_COMMAND_RE = re.compile(
+    r"\bне\s+"
+    r"(?:(?:надо|нужно|стоит|следует|будем|будьте|смей(?:те)?)\s+)?"
+    rf"{_WATCH_CHANGE_VERB_RE}\b.*\b{_WATCH_OBJECT_RE}\b"
+    rf"|\bнельзя\s+{_WATCH_CHANGE_VERB_RE}\b.*\b{_WATCH_OBJECT_RE}\b"
+    rf"|\b{_WATCH_OBJECT_RE}\b.*\bнельзя\s+{_WATCH_CHANGE_VERB_RE}\b"
+)
 _WATCH_DISABLE_RE = re.compile(
     r"\b(?:переста\w*|хватит)\b.*\bследить\b"
-    r"|\b(?:выключи|отключи)(?:те)?\b.*\b(?:слежени\w*|охран\w*|сигнализацию)\b"
+    rf"|\b{_WATCH_DISABLE_VERB_RE}\b.*\b{_WATCH_OBJECT_RE}\b"
     r"|\b(?:сними|снимите|снять)\b.*\bс охран\w*\b"
     r"|\bне следи(?:те)?\b.*\bза домом\b"
+    rf"|\b{_WATCH_OBJECT_RE}\b.*\b{_WATCH_DISABLE_VERB_RE}\b"
 )
 _WATCH_ENABLE_RE = re.compile(
     r"\bследи\b.*\bза домом\b"
-    r"|\bвключи(?:те)?\b.*\b(?:слежени\w*|охрану|сигнализацию)\b"
+    rf"|\b{_WATCH_ENABLE_VERB_RE}\b.*\b{_WATCH_OBJECT_RE}\b"
     r"|\bпостав\w*\b.*\bна охрану\b"
     r"|\bначн\w*\b.*\bследить\b"
+    rf"|\b{_WATCH_OBJECT_RE}\b.*\b{_WATCH_ENABLE_VERB_RE}\b"
 )
 _WATCH_STATUS_RE = re.compile(
     r"\bследи(?:шь|т|те)\b.*\bза домом\b"
@@ -55,6 +71,31 @@ _WATCH_STATUS_RE = re.compile(
     r"|\b(?:слежени\w*|охран\w*|сигнализаци\w*)\b.*\b(?:включен|выключен)\w*\b"
     r"|\b(?:включен|выключен)\w*\b.*\b(?:слежени\w*|охран\w*|сигнализаци\w*)\b"
 )
+_WATCH_QUESTION_RE = re.compile(r"\b(?:ли|как)\b")
+_WATCH_LEADING_ADVICE_RE = re.compile(r"^(?:можно|стоит|нужно|надо|следует)\b")
+_POLITENESS_RE = re.compile(r"[\s,]*\bпожалуйста\b[\s,]*", re.IGNORECASE)
+_CLAUSE_SPLIT_RE = re.compile(r"[,\.!\?;:]+")
+
+
+def _watch_clauses(cleaned_text: str) -> list[str]:
+    """Нормализованные клаузы: действия и отрицания не связываются через знаки."""
+    clauses: list[str] = []
+    for part in _CLAUSE_SPLIT_RE.split(cleaned_text):
+        normalized_part = normalize_text(part)
+        if normalized_part:
+            clauses.append(normalized_part)
+    return clauses
+
+
+def _is_watch_question_or_advice(text: str, clauses: list[str]) -> bool:
+    """Вопрос/совет («выключить ли…», «можно выключить…», «как выключить…») — не команда."""
+    if "?" in text:
+        return True
+    return any(
+        _WATCH_QUESTION_RE.search(clause) is not None
+        or _WATCH_LEADING_ADVICE_RE.search(clause) is not None
+        for clause in clauses
+    )
 
 
 def normalize_text(text: str) -> str:
@@ -86,16 +127,26 @@ def parse_count_request(text: str) -> CountRequest | None:
 def parse_watch_home_request(text: str) -> WatchHomeAction | None:
     """Фраза о слежении за домом → enable/disable/status; прочий текст → None.
 
-    Включение: «следи за домом», «включи слежение/охрану/сигнализацию»,
-    «поставь на охрану». Выключение: «перестань следить», «выключи слежение»,
-    «сними с охраны», «не следи за домом». Вопрос: «ты следишь за домом»,
-    «слежение/охрана/сигнализация включена», «включена ли сигнализация».
+    Включение: «следи за домом», «включи/включить слежение/охрану/сигнализацию»,
+    «поставь на охрану». Выключение: «перестань следить»,
+    «выключи/выключить/отключить слежение», «сними с охраны», «не следи за домом».
+    Вопрос: «ты следишь за домом», «слежение/охрана/сигнализация включена»,
+    «включена ли сигнализация». Вопросы-советы («выключить ли слежение»,
+    «можно выключить слежение», «как выключить слежение») и отрицания команд
+    («не выключай слежение», «не надо выключить слежение», «нельзя выключить
+    слежение») действиями не считаются; отрицание, вопрос и действие проверяются
+    в пределах одной клаузы.
     """
-    normalized = normalize_text(text)
-    if _WATCH_DISABLE_RE.search(normalized):
-        return "disable"
-    if _WATCH_ENABLE_RE.search(normalized):
-        return "enable"
+    cleaned_text = _POLITENESS_RE.sub(" ", text)
+    normalized = normalize_text(cleaned_text)
+    clauses = _watch_clauses(cleaned_text)
+    if any(_WATCH_NEGATED_COMMAND_RE.search(clause) for clause in clauses):
+        return None
+    if not _is_watch_question_or_advice(text, clauses):
+        if any(_WATCH_DISABLE_RE.search(clause) for clause in clauses):
+            return "disable"
+        if any(_WATCH_ENABLE_RE.search(clause) for clause in clauses):
+            return "enable"
     if _WATCH_STATUS_RE.search(normalized):
         return "status"
     return None

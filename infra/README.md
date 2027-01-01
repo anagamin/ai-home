@@ -13,7 +13,7 @@
 | Файл | Назначение |
 |---|---|
 | `compose.yaml` | Production-версия compose-проекта `ai-house`: 10 задеплоенных сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier, vision-scenarios, voice-notifier, homeassistant и speech-worker; синхронизирована с серверной версией, задеплоена 28.12.2026) |
-| `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input); с 28.12.2026 синхронизирован с сервером: `living_room` — main-поток `subtype=0`, detect 1280×720 (апскейл 2560×1440 и per-camera motion/filters отменены), встроенный `go2rtc` (потоки `living_room_cat_source` и кроп-поток `living_room_cat` через VAAPI) и отдельная камера `living_room_cat` 1620×480 с зонами `cat_await`/`cat_plant` (per-camera `objects.track` `living_room` на сервере в пример не дублируется) |
+| `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input); с 28.12.2026 синхронизирован с сервером: `living_room` — main-поток `subtype=0`, detect 1280×720 (апскейл 2560×1440 и per-camera motion/filters отменены), встроенный `go2rtc` (потоки `living_room_cat_source` и кроп-поток `living_room_cat` через VAAPI) и отдельная камера `living_room_cat` 1620×480 с зонами `cat_await`/`cat_plant` (per-camera `objects.track` `living_room` на сервере в пример не дублируется); с 01.01.2027 добавлена камера `coop` (курятник, IP 192.168.1.119, main-поток `subtype=0` 1920×1080, роли `record`+`detect`, detect 1280×720 @5fps, глобальные настройки) |
 | `mosquitto/config/mosquitto.conf` | Точная копия серверного конфига Mosquitto 2.0.23 |
 | `mosquitto/config/acl` | ACL: пользователь `frigate`, `topic readwrite frigate/#` |
 | `voice-agent/ai-house-voice-agent.service` | systemd --user юнит хост-агента (`python3 -m ai_house.voice_agent`, пользователь `house`, Unix-сокет) |
@@ -144,6 +144,17 @@
   видео-уведомлениям за эпизоды событий; включена на сервере 26.12.2026 (проверено:
   `record.enabled: true` в `/api/config`, записи в `/srv/ai-house/media/frigate/recordings`
   появились).
+  С 01.01.2027 в примере и на сервере добавлена камера **`coop`** («Курятник», IP
+  `192.168.1.119`, модель как у `living_room`): main-поток `subtype=0` (HEVC 1920×1080
+  20 fps + pcm_alaw), роли `[record, detect]`, detect 1280×720 @5fps, без per-camera
+  переопределений (глобальные `objects`/`filters`/`motion`/`review`/`record`/`snapshots`).
+  В `FRIGATE_NOTIFY_CAMERAS` (`living_room,outdoor`) камера **не входит** — уведомления
+  `frigate-notifier` при `watch_home=true` по курятнику не отправляются; в
+  `CLOUD_VISION_CAMERAS` добавлена (`living_room,living_room_cat,outdoor,coop`) — доступна
+  `describe_camera` (веб-чат, Telegram, speech-worker) и vision-проверке сценариев.
+  Факт деплоя 01.01.2027: бэкап `pre-coop-20270101T153513Z`, `frigate` перезапущен
+  (healthy), 6 backend-образов пересобраны/пересозданы, все 10 сервисов up,
+  `webchat` healthy; замеры нагрузки — `docs/current-state.md`.
 - **`mosquitto/config/passwd`** в репозиторий НЕ входит (секрет): файл с хэшами паролей
   генерируется/обновляется на сервере утилитой `mosquitto_passwd`. Конфиг и ACL — копии серверных.
 - **`.env`** — только на сервере; в репозитории его заменяет [../backend/.env.example](../backend/.env.example).

@@ -192,6 +192,14 @@ def test_system_prompts_keep_base_and_safety_rules() -> None:
     assert "AI House" not in IMAGE_SYSTEM_PROMPT
 
 
+def test_system_prompt_covers_infinitive_watch_home_commands() -> None:
+    assert "включить слежение" in CHAT_SYSTEM_PROMPT
+    assert "выключить слежение" in CHAT_SYSTEM_PROMPT
+    assert "отключить слежение" in CHAT_SYSTEM_PROMPT
+    assert "при ok=false" in CHAT_SYSTEM_PROMPT
+    assert "не заявляй об успехе" in CHAT_SYSTEM_PROMPT
+
+
 def test_custom_base_url_and_model() -> None:
     requests: list[httpx.Request] = []
 

@@ -332,4 +332,21 @@ cameras:
       width: 640
       height: 720
 
+  coop:
+    # Курятник (насест), IP 192.168.1.119; та же модель/потоки, что у living_room:
+    # main-поток subtype=0 (HEVC 1920×1080 20 fps + pcm_alaw), input для record и
+    # detect один и тот же; наследует глобальные objects/filters/motion/review/
+    # record/snapshots (per-camera переопределений нет).
+    ffmpeg:
+      inputs:
+        - path: "rtsp://<RTSP_USER>:<RTSP_PASSWORD>@192.168.1.119:554/ch=1&subtype=0"
+          roles:
+            - record
+            - detect
+    detect:
+      enabled: true
+      fps: 5
+      width: 1280
+      height: 720
+
 version: 0.18-0

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from ai_house.intents import LIVING_ROOM, LIVING_ROOM_CAT, OUTDOOR
+from ai_house.intents import COOP, LIVING_ROOM, LIVING_ROOM_CAT, OUTDOOR
 from ai_house.voice_tts import (
     VOICE_TTS_MODEL_ID_PATTERN,
     VOICE_TTS_SAMPLE_RATES,
@@ -33,7 +33,7 @@ _MIN_LLM_MAX_TOKENS = 1
 _MAX_LLM_MAX_TOKENS = 8192
 _DEFAULT_LLM_MAX_TOKENS = 1024
 _MAX_LLM_SYSTEM_PROMPT_EXTRA_LENGTH = 4000
-_KNOWN_CAMERAS = frozenset({LIVING_ROOM, LIVING_ROOM_CAT, OUTDOOR})
+_KNOWN_CAMERAS = frozenset({LIVING_ROOM, LIVING_ROOM_CAT, OUTDOOR, COOP})
 _DEFAULT_HOUSE_TIMEZONE = "Europe/Moscow"
 _DEFAULT_TELEGRAM_API_BASE_URL = "https://api.telegram.org"
 _DEFAULT_TELEGRAM_POLL_TIMEOUT_SECONDS = 25  # < 30, чтобы контейнер успевал останавливаться
