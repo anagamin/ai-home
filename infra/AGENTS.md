@@ -27,7 +27,7 @@
 ## Ресурсы и надёжность
 
 - **Ограничения CPU/RAM для тяжёлых сервисов** (Frigate, llama.cpp, Whisper) — в рамках бюджета RAM сервера (фактически **~7,7 GiB**; целевой стек ~10–13,2 ГБ не помещается, см. [docs/hardware.md](../docs/hardware.md)); иначе один сервис может положить остальные.
-- Healthchecks — для всех долгоживущих сервисов; restart-политики (`restart: unless-stopped` или эквивалент). Сейчас в compose healthcheck задан у `postgres` и `webchat`; у `frigate` — встроенный в образ; у `mosquitto`/`telegram-bot`/`frigate-notifier`/`vision-scenarios`/`voice-notifier` — целевое правило, ещё не выполнено.
+- Healthchecks — для всех долгоживущих сервисов; restart-политики (`restart: unless-stopped` или эквивалент). Сейчас в compose healthcheck задан у `postgres`, `webchat`, `homeassistant` (manifest.json) и `speech-worker` (heartbeat); у `frigate` — встроенный в образ; у `mosquitto`/`telegram-bot`/`frigate-notifier`/`vision-scenarios`/`voice-notifier` — целевое правило, ещё не выполнено.
 - Логирование: `logging: driver: json-file` с `max-size`/`max-file` **для каждого сервиса** (лимиты — по [docs/data-retention.md](../docs/data-retention.md)).
 
 Пример фрагмента (принцип, без версий):

@@ -90,7 +90,12 @@ class FlakyPipeline:
 
 
 def ok_result(
-    *, transcript: str = "проверь слежение за домом", command_seconds: float = 1.0
+    *,
+    transcript: str = "проверь слежение за домом",
+    command_seconds: float = 1.0,
+    wake_ms: float = 10.0,
+    vad_ms: float = 5.0,
+    stt_ms: float = 100.0,
 ) -> PipelineResult:
     return PipelineResult(
         status="ok",
@@ -100,8 +105,20 @@ def ok_result(
         speech_detected=True,
         input_duration_seconds=2.0,
         command_duration_seconds=command_seconds,
-        latency_ms={"wake_ms": 10.0, "vad_ms": 5.0, "stt_ms": 100.0, "total_ms": 115.0},
+        latency_ms={
+            "wake_ms": wake_ms,
+            "vad_ms": vad_ms,
+            "stt_ms": stt_ms,
+            "total_ms": round(wake_ms + vad_ms + stt_ms, 2),
+        },
     )
+
+
+def assert_microphone_total_includes_brain(latency: dict[str, float]) -> None:
+    brain_ms = latency["brain_ms"]
+    assert brain_ms > 0.0
+    expected = latency["wake_ms"] + latency["vad_ms"] + latency["stt_ms"] + brain_ms
+    assert latency["total_ms"] == pytest.approx(expected, abs=0.011)
 
 
 def wav_clip(name: str = "cmd.wav", seconds: float = 1.0) -> AudioClip:
@@ -613,6 +630,7 @@ def make_micro_worker(
     segmenter: FakeSegmenter | None = None,
     run_store: InMemoryVoiceCommandRunStore | None = None,
     handler=None,
+    handler_delay: float = 0.0,
     settings_overrides: dict[str, object] | None = None,
     monotonic=None,
 ):
@@ -628,6 +646,8 @@ def make_micro_worker(
 
     async def default_handler(text: str) -> ConversationResult:
         handler_calls.append(text)
+        if handler_delay:
+            await asyncio.sleep(handler_delay)
         return ConversationResult(
             answer=ChatAnswer("Да, слежение за домом включено.", "ok"),
             voice=VoiceQueueResult(status="queued", message_id=uuid.uuid4(), truncated=False),
@@ -658,9 +678,18 @@ def test_microphone_loop_records_ok_run_with_stable_event_id(
     microphone.stop_event = stop
     segmenter = FakeSegmenter(
         outcomes=[captured_speech()],
-        transcribe_outcomes=[ok_result(transcript="проверь слежение за домом")],
+        transcribe_outcomes=[
+            ok_result(
+                transcript="проверь слежение за домом",
+                wake_ms=7.0,
+                vad_ms=3.0,
+                stt_ms=50.0,
+            )
+        ],
     )
-    worker, store, calls = make_micro_worker(tmp_path, microphone=microphone, segmenter=segmenter)
+    worker, store, calls = make_micro_worker(
+        tmp_path, microphone=microphone, segmenter=segmenter, handler_delay=0.03
+    )
 
     async def fake_sleep(_: float) -> None:
         return None
@@ -675,9 +704,7 @@ def test_microphone_loop_records_ok_run_with_stable_event_id(
     assert run.transcript == "проверь слежение за домом"
     assert run.reply == "Да, слежение за домом включено."
     assert run.voice_message_id is not None
-    assert run.latency_ms["total_ms"] >= (
-        run.latency_ms["wake_ms"] + run.latency_ms["vad_ms"] + run.latency_ms["stt_ms"]
-    )
+    assert_microphone_total_includes_brain(run.latency_ms)
     assert microphone.started is True
     assert microphone.stopped is True
     assert segmenter.feed_calls == [make_pcm(0.08)]
@@ -870,9 +897,10 @@ def test_microphone_handler_error_records_error_run(tmp_path) -> None:
     event_id = uuid.UUID("66666666-6666-4666-8666-666666666666")
 
     async def failing_handler(_text: str) -> ConversationResult:
+        await asyncio.sleep(0.03)
         raise RuntimeError("llm down")
 
-    segmenter = FakeSegmenter(transcribe_outcomes=[ok_result()])
+    segmenter = FakeSegmenter(transcribe_outcomes=[ok_result(wake_ms=7.0, vad_ms=3.0, stt_ms=50.0)])
     worker, store, _ = make_micro_worker(tmp_path, segmenter=segmenter, handler=failing_handler)
 
     async def fake_sleep(_: float) -> None:
@@ -890,6 +918,7 @@ def test_microphone_handler_error_records_error_run(tmp_path) -> None:
     assert run.status == "error"
     assert run.error == "handler_error"
     assert run.transcript == "проверь слежение за домом"
+    assert_microphone_total_includes_brain(run.latency_ms)
 
 
 def test_microphone_empty_transcript_recorded_without_handler(tmp_path) -> None:

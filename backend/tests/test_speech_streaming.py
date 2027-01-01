@@ -256,6 +256,7 @@ def test_pipeline_transcribe_captured_uses_stt_and_normalizes_text() -> None:
     assert result.transcript == "привет дом"
     assert result.latency_ms["wake_ms"] == 12.0
     assert result.latency_ms["vad_ms"] == 34.0
+    assert result.latency_ms["total_ms"] == pytest.approx(12.0 + 34.0 + result.latency_ms["stt_ms"])
     assert stt.calls == [captured.pcm]
 
 
