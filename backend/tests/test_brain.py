@@ -530,6 +530,28 @@ def test_llm_watch_home_text_without_tool_call_is_not_trusted(
     assert false_reply not in [message["content"] for message in stored]
 
 
+@pytest.mark.parametrize(
+    ("text", "initial", "reply"),
+    [
+        ("выключить слежение нельзя", True, "Слежение остаётся включённым."),
+        ("слежение выключать нельзя", True, "Слежение остаётся включённым."),
+        ("не надо выключать слежение", True, "Слежение остаётся включённым."),
+        ("включать слежение нельзя", False, "Слежение остаётся выключенным."),
+    ],
+)
+def test_llm_negated_watch_home_command_does_not_change_state(
+    text: str, initial: bool, reply: str
+) -> None:
+    conversations = InMemoryConversationStore()
+    states = InMemoryStateStore({"watch_home": initial})
+    ai = FakeAIProvider([text_turn(reply)])
+    answer = brain_answer(text, ai=ai, states=states, conversations=conversations)
+    assert answer.status == "ok"
+    assert answer.reply == reply
+    assert asyncio.run(states.get_state("watch_home")).value is initial
+    assert stored_messages(conversations)[-1]["content"] == reply
+
+
 def test_llm_watch_home_wrong_tool_value_is_corrected() -> None:
     states = InMemoryStateStore({"watch_home": True})
     ai = FakeAIProvider(

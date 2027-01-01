@@ -40,16 +40,21 @@ _OUTDOOR_RE = re.compile(r"\b(?:улиц(?:а|ы|е|у|ей)?|двор(?:а|е|�
 # Порядок проверок важен: сначала отрицания и вопросы, затем выключение
 # («не следи…» содержит «следи за домом»), включение и вопросы о состоянии.
 _WATCH_OBJECT_RE = r"(?:слежени\w*|охран\w*|сигнализаци\w*)"
+_WATCH_OBJECT_PATTERN_RE = re.compile(rf"\b{_WATCH_OBJECT_RE}\b")
 _WATCH_VERB_SUFFIX = r"(?:и(?:те)?|ить|ай(?:те)?|ать)"
 _WATCH_DISABLE_VERB_RE = rf"(?:выключ|отключ){_WATCH_VERB_SUFFIX}"
 _WATCH_ENABLE_VERB_RE = rf"включ{_WATCH_VERB_SUFFIX}"
 _WATCH_CHANGE_VERB_RE = rf"(?:выключ|отключ|включ){_WATCH_VERB_SUFFIX}"
-_WATCH_NEGATED_COMMAND_RE = re.compile(
-    r"\bне\s+"
-    r"(?:(?:надо|нужно|стоит|следует|будем|будьте|смей(?:те)?)\s+)?"
-    rf"{_WATCH_CHANGE_VERB_RE}\b.*\b{_WATCH_OBJECT_RE}\b"
-    rf"|\bнельзя\s+{_WATCH_CHANGE_VERB_RE}\b.*\b{_WATCH_OBJECT_RE}\b"
-    rf"|\b{_WATCH_OBJECT_RE}\b.*\bнельзя\s+{_WATCH_CHANGE_VERB_RE}\b"
+_WATCH_CHANGE_VERB_PATTERN_RE = re.compile(rf"\b{_WATCH_CHANGE_VERB_RE}\b")
+# Отрицание команды в любом порядке слов клаузы: «не выключай…»,
+# «не надо/не нужно/не стоит выключать…», «выключить слежение нельзя».
+_WATCH_NEGATED_VERB_RE = re.compile(
+    rf"\bне\s+(?:(?:надо|нужно|стоит|следует|будем|будьте|смей(?:те)?)\s+)?"
+    rf"{_WATCH_CHANGE_VERB_RE}\b"
+)
+_WATCH_NEGATION_RE = re.compile(
+    r"\bнельзя\b"
+    r"|\bне\s+(?:надо|нужно|стоит|следует|будем|будьте|смей(?:те)?)\b"
 )
 _WATCH_DISABLE_RE = re.compile(
     r"\b(?:переста\w*|хватит)\b.*\bследить\b"
@@ -87,14 +92,23 @@ def _watch_clauses(cleaned_text: str) -> list[str]:
     return clauses
 
 
-def _is_watch_question_or_advice(text: str, clauses: list[str]) -> bool:
-    """Вопрос/совет («выключить ли…», «можно выключить…», «как выключить…») — не команда."""
-    if "?" in text:
-        return True
-    return any(
+def _is_watch_advice_clause(clause: str) -> bool:
+    """Клауза-вопрос/совет («выключить ли…», «можно выключить…», «как выключить…»)."""
+    return (
         _WATCH_QUESTION_RE.search(clause) is not None
         or _WATCH_LEADING_ADVICE_RE.search(clause) is not None
-        for clause in clauses
+    )
+
+
+def _is_watch_negated_clause(clause: str) -> bool:
+    """Отрицание команды изменения в клаузе при наличии объекта слежения."""
+    if _WATCH_OBJECT_PATTERN_RE.search(clause) is None:
+        return False
+    if _WATCH_CHANGE_VERB_PATTERN_RE.search(clause) is None:
+        return False
+    return (
+        _WATCH_NEGATED_VERB_RE.search(clause) is not None
+        or _WATCH_NEGATION_RE.search(clause) is not None
     )
 
 
@@ -134,19 +148,22 @@ def parse_watch_home_request(text: str) -> WatchHomeAction | None:
     «включена ли сигнализация». Вопросы-советы («выключить ли слежение»,
     «можно выключить слежение», «как выключить слежение») и отрицания команд
     («не выключай слежение», «не надо выключить слежение», «нельзя выключить
-    слежение») действиями не считаются; отрицание, вопрос и действие проверяются
-    в пределах одной клаузы.
+    слежение», «выключить слежение нельзя», «слежение выключать нельзя»)
+    действиями не считаются. Отрицание, вопрос-совет и действие проверяются
+    в пределах одной клаузы (знаки препинания разделяют клаузы); вопросительный
+    знак делает вопросом весь текст.
     """
     cleaned_text = _POLITENESS_RE.sub(" ", text)
     normalized = normalize_text(cleaned_text)
     clauses = _watch_clauses(cleaned_text)
-    if any(_WATCH_NEGATED_COMMAND_RE.search(clause) for clause in clauses):
-        return None
-    if not _is_watch_question_or_advice(text, clauses):
-        if any(_WATCH_DISABLE_RE.search(clause) for clause in clauses):
-            return "disable"
-        if any(_WATCH_ENABLE_RE.search(clause) for clause in clauses):
-            return "enable"
+    if "?" not in text:
+        for clause in clauses:
+            if _is_watch_negated_clause(clause) or _is_watch_advice_clause(clause):
+                continue
+            if _WATCH_DISABLE_RE.search(clause):
+                return "disable"
+            if _WATCH_ENABLE_RE.search(clause):
+                return "enable"
     if _WATCH_STATUS_RE.search(normalized):
         return "status"
     return None

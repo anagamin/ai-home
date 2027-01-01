@@ -200,8 +200,31 @@ def test_watch_home_negations_with_nelzya_are_not_actions() -> None:
         "нельзя выключить слежение",
         "нельзя включать слежение",
         "слежение нельзя выключить",
+        "выключить слежение нельзя",
+        "выключи слежение нельзя",
+        "слежение выключать нельзя",
+        "слежение выключить нельзя",
+        "включать слежение нельзя",
+        "включить слежение нельзя",
+        "слежение включать нельзя",
+        "выключать слежение не надо",
+        "слежение не нужно выключать",
+        "выключить слежение не нужно",
+        "включать слежение не надо",
+        "слежение не надо включать",
+        "выключить слежение нельзя, это опасно",
     ):
         assert parse_watch_home_request(text) is None, text
+
+
+def test_watch_home_negation_does_not_suppress_action_in_other_clause() -> None:
+    assert parse_watch_home_request("не выключай слежение, включи охрану") == "enable"
+    assert parse_watch_home_request("выключать слежение нельзя, выключи охрану") == "disable"
+
+
+def test_watch_home_explicit_commands_still_work() -> None:
+    assert parse_watch_home_request("выключи слежение") == "disable"
+    assert parse_watch_home_request("включи слежение") == "enable"
 
 
 def test_watch_home_how_question_is_not_action() -> None:
