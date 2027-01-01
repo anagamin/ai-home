@@ -348,5 +348,13 @@ cameras:
       fps: 5
       width: 1280
       height: 720
+    zones:
+      # Гнездовой блок 2×2 в кадре coop (ADR-0016): bird-события в nest
+      # считаются визитами курицы; подсчёт яиц — после quiet без активных птиц.
+      nest:
+        coordinates: "0.41,0.21,0.80,0.21,0.82,0.90,0.42,0.93"
+        inertia: 3
+        objects:
+          - bird
 
 version: 0.18-0

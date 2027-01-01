@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -232,6 +233,30 @@ _DEFAULT_SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS = 30.0
 _MIN_SPEECH_MICROPHONE_GAIN_DB = -60.0
 _MAX_SPEECH_MICROPHONE_GAIN_DB = 60.0
 _DEFAULT_SPEECH_MICROPHONE_GAIN_DB = 0.0
+# --- Учёт яиц в курятнике (egg-tracker, ADR-0016) ---
+_DEFAULT_EGG_TRACKER_ENABLED = False
+_DEFAULT_EGG_CAMERA = COOP
+_DEFAULT_EGG_ZONE = "nest"
+_EGG_ZONE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_DEFAULT_EGG_POLL_SECONDS = 5.0
+_MIN_EGG_POLL_SECONDS = 0.5
+_MAX_EGG_POLL_SECONDS = 60.0
+_DEFAULT_EGG_QUIET_SECONDS = 120.0
+_DEFAULT_EGG_RETRY_SECONDS = 300.0
+_DEFAULT_EGG_MIN_CONFIDENCE = 0.7
+_DEFAULT_EGG_MAX_VISION_CALLS_PER_HOUR = 20
+_MIN_EGG_MAX_VISION_CALLS_PER_HOUR = 1
+_MAX_EGG_MAX_VISION_CALLS_PER_HOUR = 1000
+_DEFAULT_EGG_IDLE_COUNT_HOURS = 6.0
+_DEFAULT_EGG_NIGHT_RECOUNT_HOUR = 23
+_DEFAULT_EGG_RETENTION_DAYS = 30
+_MIN_EGG_RETENTION_DAYS = 1
+_MAX_EGG_RETENTION_DAYS = 365
+_DEFAULT_EGG_PHOTO_MAX_ATTEMPTS = 10
+_MIN_EGG_PHOTO_MAX_ATTEMPTS = 1
+_MAX_EGG_PHOTO_MAX_ATTEMPTS = 1000
+_DEFAULT_EGG_PHOTO_DIR = "/srv/ai-house/data/eggs"
+_MAX_EGG_VISION_PROMPT_LENGTH = 4000
 
 
 class SettingsError(ValueError):
@@ -372,6 +397,21 @@ class Settings:
         _DEFAULT_SPEECH_MICROPHONE_RECONNECT_MAX_BACKOFF_SECONDS
     )
     speech_microphone_gain_db: float = _DEFAULT_SPEECH_MICROPHONE_GAIN_DB
+    # Учёт яиц в курятнике (egg-tracker, ADR-0016): по умолчанию выключен.
+    egg_tracker_enabled: bool = _DEFAULT_EGG_TRACKER_ENABLED
+    egg_camera: str = _DEFAULT_EGG_CAMERA
+    egg_zone: str = _DEFAULT_EGG_ZONE
+    egg_poll_seconds: float = _DEFAULT_EGG_POLL_SECONDS
+    egg_quiet_seconds: float = _DEFAULT_EGG_QUIET_SECONDS
+    egg_retry_seconds: float = _DEFAULT_EGG_RETRY_SECONDS
+    egg_min_confidence: float = _DEFAULT_EGG_MIN_CONFIDENCE
+    egg_max_vision_calls_per_hour: int = _DEFAULT_EGG_MAX_VISION_CALLS_PER_HOUR
+    egg_idle_count_hours: float = _DEFAULT_EGG_IDLE_COUNT_HOURS
+    egg_night_recount_hour: int = _DEFAULT_EGG_NIGHT_RECOUNT_HOUR
+    egg_retention_days: int = _DEFAULT_EGG_RETENTION_DAYS
+    egg_photo_max_attempts: int = _DEFAULT_EGG_PHOTO_MAX_ATTEMPTS
+    egg_photo_dir: str = _DEFAULT_EGG_PHOTO_DIR
+    egg_vision_prompt: str = ""
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -975,6 +1015,89 @@ class Settings:
             _MIN_SPEECH_MICROPHONE_GAIN_DB,
             _MAX_SPEECH_MICROPHONE_GAIN_DB,
         )
+        egg_tracker_enabled = _parse_bool(
+            source.get("EGG_TRACKER_ENABLED", ""), "EGG_TRACKER_ENABLED"
+        )
+        egg_camera = source.get("EGG_CAMERA", "").strip() or _DEFAULT_EGG_CAMERA
+        if egg_camera not in _KNOWN_CAMERAS:
+            known = ", ".join(sorted(_KNOWN_CAMERAS))
+            raise SettingsError(
+                f"EGG_CAMERA: неизвестная камера {egg_camera!r} (допустимо: {known})"
+            )
+        egg_zone = source.get("EGG_ZONE", "").strip() or _DEFAULT_EGG_ZONE
+        if _EGG_ZONE_RE.fullmatch(egg_zone) is None:
+            raise SettingsError("EGG_ZONE: недопустимый формат зоны (1..64, [A-Za-z0-9_-])")
+        egg_poll_seconds = _parse_float_range(
+            source.get("EGG_POLL_SECONDS", ""),
+            _DEFAULT_EGG_POLL_SECONDS,
+            "EGG_POLL_SECONDS",
+            _MIN_EGG_POLL_SECONDS,
+            _MAX_EGG_POLL_SECONDS,
+        )
+        egg_quiet_seconds = _parse_float_nonnegative(
+            source.get("EGG_QUIET_SECONDS", ""),
+            _DEFAULT_EGG_QUIET_SECONDS,
+            "EGG_QUIET_SECONDS",
+        )
+        egg_retry_seconds = _parse_float_positive(
+            source.get("EGG_RETRY_SECONDS", ""),
+            _DEFAULT_EGG_RETRY_SECONDS,
+            "EGG_RETRY_SECONDS",
+        )
+        egg_min_confidence = _parse_float_range(
+            source.get("EGG_MIN_CONFIDENCE", ""),
+            _DEFAULT_EGG_MIN_CONFIDENCE,
+            "EGG_MIN_CONFIDENCE",
+            0.0,
+            1.0,
+        )
+        egg_max_vision_calls = _parse_int_range(
+            source.get("EGG_MAX_VISION_CALLS_PER_HOUR", ""),
+            _DEFAULT_EGG_MAX_VISION_CALLS_PER_HOUR,
+            "EGG_MAX_VISION_CALLS_PER_HOUR",
+            _MIN_EGG_MAX_VISION_CALLS_PER_HOUR,
+            _MAX_EGG_MAX_VISION_CALLS_PER_HOUR,
+        )
+        egg_idle_count_hours = _parse_float_positive(
+            source.get("EGG_IDLE_COUNT_HOURS", ""),
+            _DEFAULT_EGG_IDLE_COUNT_HOURS,
+            "EGG_IDLE_COUNT_HOURS",
+        )
+        egg_night_recount_hour = _parse_int_range_zero(
+            source.get("EGG_NIGHT_RECOUNT_HOUR", ""),
+            _DEFAULT_EGG_NIGHT_RECOUNT_HOUR,
+            "EGG_NIGHT_RECOUNT_HOUR",
+            0,
+            23,
+        )
+        egg_retention_days = _parse_int_range(
+            source.get("EGG_RETENTION_DAYS", ""),
+            _DEFAULT_EGG_RETENTION_DAYS,
+            "EGG_RETENTION_DAYS",
+            _MIN_EGG_RETENTION_DAYS,
+            _MAX_EGG_RETENTION_DAYS,
+        )
+        egg_photo_max_attempts = _parse_int_range(
+            source.get("EGG_PHOTO_MAX_ATTEMPTS", ""),
+            _DEFAULT_EGG_PHOTO_MAX_ATTEMPTS,
+            "EGG_PHOTO_MAX_ATTEMPTS",
+            _MIN_EGG_PHOTO_MAX_ATTEMPTS,
+            _MAX_EGG_PHOTO_MAX_ATTEMPTS,
+        )
+        egg_photo_dir = _parse_abs_path(
+            source.get("EGG_PHOTO_DIR", ""),
+            _DEFAULT_EGG_PHOTO_DIR,
+            "EGG_PHOTO_DIR",
+        )
+        egg_vision_prompt = _parse_prompt_text(
+            source.get("EGG_VISION_PROMPT", ""),
+            "EGG_VISION_PROMPT",
+            _MAX_EGG_VISION_PROMPT_LENGTH,
+        )
+        if egg_tracker_enabled and egg_camera not in cloud_vision_cameras:
+            raise SettingsError(
+                "EGG_CAMERA должна входить в CLOUD_VISION_CAMERAS при EGG_TRACKER_ENABLED=true"
+            )
         if voice_notify_enabled:
             if not voice_agent_token:
                 raise SettingsError("VOICE_AGENT_TOKEN обязателен при VOICE_NOTIFY_ENABLED=true")
@@ -1087,6 +1210,20 @@ class Settings:
                 speech_microphone_reconnect_max_backoff
             ),
             speech_microphone_gain_db=speech_microphone_gain_db,
+            egg_tracker_enabled=egg_tracker_enabled,
+            egg_camera=egg_camera,
+            egg_zone=egg_zone,
+            egg_poll_seconds=egg_poll_seconds,
+            egg_quiet_seconds=egg_quiet_seconds,
+            egg_retry_seconds=egg_retry_seconds,
+            egg_min_confidence=egg_min_confidence,
+            egg_max_vision_calls_per_hour=egg_max_vision_calls,
+            egg_idle_count_hours=egg_idle_count_hours,
+            egg_night_recount_hour=egg_night_recount_hour,
+            egg_retention_days=egg_retention_days,
+            egg_photo_max_attempts=egg_photo_max_attempts,
+            egg_photo_dir=egg_photo_dir,
+            egg_vision_prompt=egg_vision_prompt,
         )
 
 
@@ -1134,24 +1271,44 @@ def _parse_int_range(raw: str, default: int, name: str, minimum: int, maximum: i
     return value
 
 
+def _parse_int_range_zero(raw: str, default: int, name: str, minimum: int, maximum: int) -> int:
+    """Целое из диапазона, допускающего ноль (например, час 0..23)."""
+    stripped = raw.strip()
+    if not stripped:
+        value = default
+    else:
+        try:
+            value = int(stripped)
+        except ValueError as exc:
+            raise SettingsError(f"{name} должен быть целым числом") from exc
+    if not minimum <= value <= maximum:
+        raise SettingsError(f"{name} должен быть в диапазоне от {minimum} до {maximum}")
+    return value
+
+
+def _parse_prompt_text(raw: str, name: str, max_length: int) -> str:
+    """Текст промпта: trim по краям, внутренние \\n/\\t сохраняются; пусто — пусто.
+
+    Текст значения в сообщение об ошибке не попадает.
+    """
+    if any(ch == "\x00" or (ch not in ("\n", "\t") and not ch.isprintable()) for ch in raw):
+        raise SettingsError(
+            f"{name}: недопустимые управляющие символы (кроме переводов строки и табуляции)"
+        )
+    value = raw.strip()
+    if not value:
+        return ""
+    if len(value) > max_length:
+        raise SettingsError(f"{name}: не более {max_length} символов")
+    return value
+
+
 def _parse_system_prompt_extra(raw: str) -> str:
     """Дополнение к системному промпту: trim по краям, внутренние \\n/\\t сохраняются.
 
     Пусто — без дополнения. Текст значения в сообщение об ошибке не попадает.
     """
-    if any(ch == "\x00" or (ch not in ("\n", "\t") and not ch.isprintable()) for ch in raw):
-        raise SettingsError(
-            "LLM_SYSTEM_PROMPT_EXTRA: недопустимые управляющие символы "
-            "(кроме переводов строки и табуляции)"
-        )
-    value = raw.strip()
-    if not value:
-        return ""
-    if len(value) > _MAX_LLM_SYSTEM_PROMPT_EXTRA_LENGTH:
-        raise SettingsError(
-            f"LLM_SYSTEM_PROMPT_EXTRA: не более {_MAX_LLM_SYSTEM_PROMPT_EXTRA_LENGTH} символов"
-        )
-    return value
+    return _parse_prompt_text(raw, "LLM_SYSTEM_PROMPT_EXTRA", _MAX_LLM_SYSTEM_PROMPT_EXTRA_LENGTH)
 
 
 def _parse_cameras(raw: str) -> frozenset[str]:
@@ -1236,6 +1393,34 @@ def _parse_float(raw: str, default: float, name: str) -> float:
         raise SettingsError(f"{name} должен быть числом") from exc
     if value <= 0:
         raise SettingsError(f"{name} должен быть положительным")
+    return value
+
+
+def _parse_float_positive(raw: str, default: float, name: str) -> float:
+    """Конечное число > 0 (без верхней границы); пусто — дефолт."""
+    stripped = raw.strip()
+    if not stripped:
+        return default
+    try:
+        value = float(stripped)
+    except ValueError as exc:
+        raise SettingsError(f"{name} должен быть числом") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise SettingsError(f"{name} должен быть положительным числом")
+    return value
+
+
+def _parse_float_nonnegative(raw: str, default: float, name: str) -> float:
+    """Конечное число >= 0 (без верхней границы); пусто — дефолт."""
+    stripped = raw.strip()
+    if not stripped:
+        return default
+    try:
+        value = float(stripped)
+    except ValueError as exc:
+        raise SettingsError(f"{name} должен быть числом") from exc
+    if not math.isfinite(value) or value < 0:
+        raise SettingsError(f"{name} должен быть неотрицательным числом")
     return value
 
 

@@ -263,6 +263,7 @@ def test_plan_applies_package_migrations_in_order() -> None:
         "0011_conversation_messages",
         "0012_notification_events",
         "0013_voice_command_runs",
+        "0014_eggs",
     ]
     assert all(migration.checksum == migration_checksum(migration.sql) for migration in plan)
 
@@ -281,6 +282,47 @@ def test_load_migrations_includes_voice_command_runs() -> None:
     assert "char_length(error) <= 500" in sql
     assert "jsonb_typeof(latency_ms) = 'object'" in sql
     assert "ON voice_command_runs (created_at)" in sql
+
+
+def test_load_migrations_includes_eggs() -> None:
+    migrations = load_migrations()
+    assert "0014_eggs" in migrations
+    sql = migrations["0014_eggs"]
+    for table in (
+        "coop_visits",
+        "coop_egg_counts",
+        "coop_egg_state",
+        "coop_lay_events",
+        "coop_collections",
+        "coop_daily_stats",
+    ):
+        assert f"CREATE TABLE IF NOT EXISTS {table}" in sql
+    assert "frigate_event_id text NOT NULL UNIQUE" in sql
+    assert "ended_at timestamptz NOT NULL CHECK (ended_at >= started_at)" in sql
+    assert "status IN ('accepted','pending','rejected','ignored')" in sql
+    assert "outcome IN ('lay','collection','unchanged','unknown')" in sql
+    assert "jsonb_typeof(raw) = 'object'" in sql
+    assert "status text NOT NULL DEFAULT 'ignored'" in sql
+    assert "outcome text NOT NULL DEFAULT 'unknown'" in sql
+    assert "id smallint PRIMARY KEY CHECK (id = 1)" in sql
+    assert "pending_count_id uuid REFERENCES coop_egg_counts(id) ON DELETE SET NULL" in sql
+    assert "INSERT INTO coop_egg_state (id, day) VALUES (1, CURRENT_DATE)" in sql
+    assert "ON CONFLICT (id) DO NOTHING" in sql
+    assert "ON DELETE CASCADE" in sql
+    assert "method IN ('manual','auto')" in sql
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS coop_single_pending_count_idx" in sql
+    assert "ON coop_egg_counts ((status)) WHERE status = 'pending'" in sql
+    assert "coop_egg_counts (counted_at)" in sql
+    assert "coop_lay_events (laid_at)" in sql
+    assert "coop_visits (ended_at)" in sql
+    assert "coop_collections (collected_at)" in sql
+    assert "photo_file ~" in sql
+    assert "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" in sql
+    assert "photo_attempts integer NOT NULL DEFAULT 0 CHECK (photo_attempts >= 0)" in sql
+    assert "photo_next_attempt_at timestamptz" in sql
+    assert "completed_at timestamptz" in sql
+    assert "night_attempts integer NOT NULL DEFAULT 0 CHECK (night_attempts >= 0)" in sql
+    assert "night_attempt_day date" in sql
 
 
 def test_load_migrations_empty_dir(tmp_path) -> None:

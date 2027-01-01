@@ -497,6 +497,85 @@
     overflow-y: auto;
   }
   .debug-more { display: flex; justify-content: center; padding: 12px 0 4px; }
+
+  /* Страница «Курятник» */
+  #coop-page { overflow-y: auto; padding: 14px 2px; }
+  #coop-page h2 { margin: 0; font-size: 17px; }
+  #coop-page h3 { margin: 16px 0 8px; font-size: 15px; }
+  .coop-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .coop-summary {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+  }
+  .coop-stat { font-size: 16px; font-weight: 600; }
+  .coop-last { font-size: 13px; color: var(--muted); }
+  .coop-message {
+    min-height: 18px;
+    margin: 8px 0;
+    font-size: 13px;
+    color: var(--muted);
+    overflow-wrap: break-word;
+  }
+  .coop-pending {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    background: var(--panel);
+    border: 1px solid var(--system);
+    border-radius: var(--radius);
+    padding: 14px;
+    margin: 10px 0;
+  }
+  .coop-pending.hidden { display: none; }
+  .coop-pending h3 { margin: 0; }
+  .coop-pending-photo {
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    border-radius: 10px;
+    background: #000;
+    display: block;
+  }
+  .coop-pending-line { font-size: 14px; }
+  .coop-pending-reason {
+    font-size: 13px;
+    color: var(--muted);
+    line-height: 1.4;
+    overflow-wrap: break-word;
+  }
+  .coop-pending-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .coop-list { display: flex; flex-direction: column; gap: 8px; }
+  .coop-lay, .coop-day {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+    font-size: 13px;
+  }
+  .coop-thumb {
+    width: 96px;
+    max-width: 96px;
+    height: auto;
+    border-radius: 8px;
+    background: #000;
+    flex-shrink: 0;
+    display: block;
+  }
+  .coop-lay-info { min-width: 0; line-height: 1.4; overflow-wrap: break-word; }
 </style>
 </head>
 <body>
@@ -520,6 +599,7 @@
     <button type="button" class="nav-button" data-page="chat" aria-current="page">Чат</button>
     <button type="button" class="nav-button" data-page="states">Состояния</button>
     <button type="button" class="nav-button" data-page="cameras">Камеры</button>
+    <button type="button" class="nav-button" data-page="coop">Курятник</button>
     <button type="button" class="nav-button" data-page="scenarios">Сценарии</button>
     <button type="button" class="nav-button" data-page="debug">Отладка</button>
   </nav>
@@ -555,6 +635,24 @@
   <section id="cameras-page" class="page hidden" aria-label="Камеры">
     <h2>Камеры</h2>
     <div id="cameras-list"></div>
+  </section>
+
+  <section id="coop-page" class="page hidden" aria-label="Курятник">
+    <div class="coop-header">
+      <h2>Курятник</h2>
+      <button type="button" id="coop-collect-button" class="primary-button">Собрал яйца</button>
+    </div>
+    <div class="coop-summary">
+      <div id="coop-current" class="coop-stat">Сейчас лежит: —</div>
+      <div id="coop-laid-today" class="coop-stat">Сегодня снесли: —</div>
+      <div id="coop-last-count" class="coop-last">Последний подсчёт: —</div>
+    </div>
+    <div id="coop-message" class="coop-message" aria-live="polite"></div>
+    <div id="coop-pending" class="coop-pending hidden"></div>
+    <h3>Недавно снесли</h3>
+    <div id="coop-lays" class="coop-list"></div>
+    <h3>История по дням</h3>
+    <div id="coop-days" class="coop-list"></div>
   </section>
 
   <section id="scenarios-page" class="page hidden" aria-label="Сценарии">
@@ -644,6 +742,7 @@
           <option value="vision-scenarios">vision-scenarios</option>
           <option value="frigate-notifier">frigate-notifier</option>
           <option value="telegram-bot">telegram-bot</option>
+          <option value="egg-tracker">egg-tracker</option>
         </select>
       </label>
     </div>
@@ -811,6 +910,206 @@ var AIHouseChatLogic = (function () {
 })();
 </script>
 <script>
+var AIHouseCoopLogic = (function () {
+  "use strict";
+
+  // Чистая логика вкладки «Курятник» без DOM: нормализация ответа overview,
+  // форматирование, сортировка, payload подтверждения и URL фото.
+  var PHOTO_NAME_RE = /^(visit|count)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/;
+
+  function isObject(value) {
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function nonNegInt(value) {
+    if (typeof value !== "number" || !isFinite(value) || value < 0) { return null; }
+    return Math.trunc(value);
+  }
+
+  function nullableString(value) {
+    return typeof value === "string" && value ? value : null;
+  }
+
+  function nullableNumber(value) {
+    return typeof value === "number" && isFinite(value) ? value : null;
+  }
+
+  function normalizePending(value) {
+    if (!isObject(value) || typeof value.id !== "string" || !value.id) { return null; }
+    return {
+      id: value.id,
+      counted_at: typeof value.counted_at === "string" ? value.counted_at : "",
+      eggs: nonNegInt(value.eggs),
+      confidence: nullableNumber(value.confidence),
+      current_before: nonNegInt(value.current_before) || 0,
+      reason: typeof value.reason === "string" ? value.reason : null,
+      photo_url: nullableString(value.photo_url)
+    };
+  }
+
+  function normalizeLay(value) {
+    if (!isObject(value) || typeof value.id !== "string" || !value.id) { return null; }
+    return {
+      id: value.id,
+      laid_at: typeof value.laid_at === "string" ? value.laid_at : "",
+      visit_id: nullableString(value.visit_id),
+      count_id: typeof value.count_id === "string" ? value.count_id : "",
+      delta: typeof value.delta === "number" && isFinite(value.delta)
+        ? Math.trunc(value.delta)
+        : null,
+      eggs_after: nonNegInt(value.eggs_after),
+      photo_url: nullableString(value.photo_url)
+    };
+  }
+
+  function normalizeDay(value) {
+    if (!isObject(value) || typeof value.day !== "string" || !value.day) { return null; }
+    return {
+      day: value.day,
+      laid_count: nonNegInt(value.laid_count) || 0,
+      final_eggs: nonNegInt(value.final_eggs),
+      updated_at: typeof value.updated_at === "string" ? value.updated_at : ""
+    };
+  }
+
+  function sortLays(lays) {
+    if (!Array.isArray(lays)) { return []; }
+    var copy = lays.filter(function (item) { return isObject(item); }).slice();
+    copy.sort(function (a, b) {
+      var at = Date.parse(a.laid_at);
+      var bt = Date.parse(b.laid_at);
+      if (!isNaN(at) && !isNaN(bt) && at !== bt) { return bt - at; }
+      var as = typeof a.laid_at === "string" ? a.laid_at : "";
+      var bs = typeof b.laid_at === "string" ? b.laid_at : "";
+      if (as !== bs) { return as < bs ? 1 : -1; }
+      var aid = typeof a.id === "string" ? a.id : "";
+      var bid = typeof b.id === "string" ? b.id : "";
+      return aid < bid ? 1 : (aid > bid ? -1 : 0);
+    });
+    return copy;
+  }
+
+  function sortDays(days) {
+    if (!Array.isArray(days)) { return []; }
+    var copy = days.filter(function (item) { return isObject(item); }).slice();
+    copy.sort(function (a, b) {
+      var as = typeof a.day === "string" ? a.day : "";
+      var bs = typeof b.day === "string" ? b.day : "";
+      if (as === bs) { return 0; }
+      return as < bs ? 1 : -1;
+    });
+    return copy;
+  }
+
+  function normalizeOverview(data) {
+    if (!isObject(data) || !isObject(data.state)) { return null; }
+    var state = data.state;
+    var lays = [];
+    if (Array.isArray(data.lays)) {
+      data.lays.forEach(function (item) {
+        var normalized = normalizeLay(item);
+        if (normalized) { lays.push(normalized); }
+      });
+    }
+    var days = [];
+    if (Array.isArray(data.days)) {
+      data.days.forEach(function (item) {
+        var normalized = normalizeDay(item);
+        if (normalized) { days.push(normalized); }
+      });
+    }
+    return {
+      state: {
+        initialized: state.initialized === true,
+        current_eggs: nonNegInt(state.current_eggs) || 0,
+        laid_today: nonNegInt(state.laid_today) || 0,
+        day: typeof state.day === "string" ? state.day : "",
+        dirty: state.dirty === true,
+        last_count_at: nullableString(state.last_count_at),
+        last_visit_end_at: nullableString(state.last_visit_end_at),
+        next_count_at: nullableString(state.next_count_at)
+      },
+      pending: normalizePending(data.pending),
+      lays: sortLays(lays),
+      days: sortDays(days),
+      house_timezone: typeof data.house_timezone === "string" ? data.house_timezone : ""
+    };
+  }
+
+  function formatEggCount(value) {
+    if (typeof value !== "number" || !isFinite(value) || value < 0) { return "—"; }
+    return String(Math.trunc(value));
+  }
+
+  function formatConfidence(value) {
+    if (typeof value !== "number" || !isFinite(value) || value < 0 || value > 1) {
+      return "—";
+    }
+    return Math.round(value * 100) + "%";
+  }
+
+  function buildPendingPayload(accept) {
+    return { accept: accept === true };
+  }
+
+  function photoUrl(name) {
+    if (typeof name !== "string" || !PHOTO_NAME_RE.test(name)) { return ""; }
+    return "/api/coop/photos/" + encodeURIComponent(name);
+  }
+
+  function formatLocalTime(iso, timeZone) {
+    if (typeof iso !== "string" || !iso) { return ""; }
+    var date = new Date(iso);
+    if (isNaN(date.getTime())) { return ""; }
+    var options = {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23"
+    };
+    if (typeof timeZone === "string" && timeZone) {
+      options.timeZone = timeZone;
+    }
+    try {
+      var formatter = new Intl.DateTimeFormat("ru-RU", options);
+      if (typeof formatter.formatToParts === "function") {
+        var parts = {};
+        formatter.formatToParts(date).forEach(function (part) {
+          parts[part.type] = part.value;
+        });
+        if (parts.year && parts.month && parts.day && parts.hour
+            && parts.minute && parts.second) {
+          return parts.day + "." + parts.month + "." + parts.year + " "
+            + parts.hour + ":" + parts.minute + ":" + parts.second;
+        }
+      }
+      return formatter.format(date);
+    } catch (e) {
+      try {
+        return date.toLocaleString("ru-RU");
+      } catch (err) {
+        return "";
+      }
+    }
+  }
+
+  return {
+    PHOTO_NAME_RE: PHOTO_NAME_RE,
+    normalizeOverview: normalizeOverview,
+    formatEggCount: formatEggCount,
+    formatConfidence: formatConfidence,
+    buildPendingPayload: buildPendingPayload,
+    photoUrl: photoUrl,
+    sortLays: sortLays,
+    sortDays: sortDays,
+    formatLocalTime: formatLocalTime
+  };
+})();
+</script>
+<script>
 (function () {
   "use strict";
 
@@ -867,6 +1166,16 @@ var AIHouseChatLogic = (function () {
   var debugSourceFilter = document.getElementById("debug-source-filter");
   var debugLoadMoreButton = document.getElementById("debug-load-more");
 
+  var coopPage = document.getElementById("coop-page");
+  var coopCurrentEl = document.getElementById("coop-current");
+  var coopLaidTodayEl = document.getElementById("coop-laid-today");
+  var coopLastCountEl = document.getElementById("coop-last-count");
+  var coopCollectButton = document.getElementById("coop-collect-button");
+  var coopMessage = document.getElementById("coop-message");
+  var coopPendingBox = document.getElementById("coop-pending");
+  var coopLays = document.getElementById("coop-lays");
+  var coopDays = document.getElementById("coop-days");
+
   // Идентификатор диалога: один на браузер, в localStorage
   // (crypto.randomUUID недоступен по HTTP; при запрете localStorage — в переменной).
   function generateConversationId() {
@@ -918,6 +1227,8 @@ var AIHouseChatLogic = (function () {
     debugNotice.textContent = "";
     debugNextBeforeId = null;
     updateDebugControls();
+    stopCoop();
+    resetCoopView();
     loginError.textContent = "";
     passwordInput.value = "";
     appView.classList.add("hidden");
@@ -941,6 +1252,7 @@ var AIHouseChatLogic = (function () {
     chat: chatPage,
     states: statesPage,
     cameras: camerasPage,
+    coop: coopPage,
     scenarios: scenariosPage,
     debug: debugPage
   };
@@ -978,6 +1290,11 @@ var AIHouseChatLogic = (function () {
     } else {
       stopDebug();
     }
+    if (name === "coop") {
+      loadCoopOverview(false);
+    } else {
+      stopCoop();
+    }
   }
 
   navButtons.forEach(function (button) {
@@ -986,7 +1303,7 @@ var AIHouseChatLogic = (function () {
     });
   });
 
-  // Текст пользователя/сервера выводится только через textContent — без innerHTML.
+  // Текст пользователя/сервера выводится только через textContent — без HTML-вставок.
   function addMessage(kind, text) {
     var wrapper = document.createElement("div");
     wrapper.className = "message " + kind;
@@ -2195,6 +2512,584 @@ var AIHouseChatLogic = (function () {
   });
   scenarioForm.addEventListener("submit", submitScenarioForm);
 
+  /* Страница «Курятник» */
+
+  var COOP_POLL_MS = 10000;
+  var coopGeneration = 0;
+  var coopLoadToken = 0;
+  var coopInFlight = false;
+  var coopAutoTimer = null;
+  var coopTimezone = "";
+  var coopCollectBusy = false;
+  var coopPendingBusy = false;
+  var coopLaysSignature = null;
+  var coopDaysSignature = null;
+  var coopPendingSignature = null;
+
+  function isCoopPageActive() {
+    return !appView.classList.contains("hidden")
+      && !coopPage.classList.contains("hidden");
+  }
+
+  function canCoopAutoRefresh() {
+    return isCoopPageActive() && !document.hidden;
+  }
+
+  function clearCoopAutoTimer() {
+    if (coopAutoTimer !== null) {
+      window.clearTimeout(coopAutoTimer);
+      coopAutoTimer = null;
+    }
+  }
+
+  function scheduleCoopAutoRefresh() {
+    clearCoopAutoTimer();
+    if (!canCoopAutoRefresh()) { return; }
+    coopAutoTimer = window.setTimeout(function () {
+      coopAutoTimer = null;
+      loadCoopOverview(true);
+    }, COOP_POLL_MS);
+  }
+
+  function stopCoop() {
+    coopGeneration += 1;
+    coopLoadToken += 1;
+    coopInFlight = false;
+    coopCollectBusy = false;
+    coopPendingBusy = false;
+    clearCoopAutoTimer();
+  }
+
+  function resetCoopSummary() {
+    coopCurrentEl.textContent = "Сейчас лежит: —";
+    coopLaidTodayEl.textContent = "Сегодня снесли: —";
+    coopLastCountEl.textContent = "Последний подсчёт: —";
+  }
+
+  function resetCoopView() {
+    coopTimezone = "";
+    coopLaysSignature = null;
+    coopDaysSignature = null;
+    coopPendingSignature = null;
+    clearElement(coopLays);
+    clearElement(coopDays);
+    clearElement(coopPendingBox);
+    coopPendingBox.classList.add("hidden");
+    coopMessage.textContent = "";
+    resetCoopSummary();
+    coopCollectButton.disabled = false;
+  }
+
+  function updateCoopSummary(state) {
+    coopCurrentEl.textContent = "Сейчас лежит: " + AIHouseCoopLogic.formatEggCount(
+      state.current_eggs
+    );
+    coopLaidTodayEl.textContent = "Сегодня снесли: " + AIHouseCoopLogic.formatEggCount(
+      state.laid_today
+    );
+    var lastCount = state.last_count_at
+      ? AIHouseCoopLogic.formatLocalTime(state.last_count_at, coopTimezone)
+      : "";
+    coopLastCountEl.textContent = "Последний подсчёт: " + (lastCount || "—");
+    coopCollectButton.disabled = coopCollectBusy;
+  }
+
+  function renderCoopListLoading(container) {
+    clearElement(container);
+    var box = document.createElement("div");
+    box.className = "state-status";
+    var hint = document.createElement("div");
+    hint.className = "loading-hint";
+    hint.textContent = "Загрузка…";
+    box.appendChild(hint);
+    container.appendChild(box);
+  }
+
+  function renderCoopLoading() {
+    coopLaysSignature = null;
+    coopDaysSignature = null;
+    coopPendingSignature = null;
+    clearElement(coopPendingBox);
+    coopPendingBox.classList.add("hidden");
+    resetCoopSummary();
+    renderCoopListLoading(coopLays);
+    clearElement(coopDays);
+  }
+
+  function renderCoopError(message) {
+    coopLaysSignature = null;
+    coopDaysSignature = null;
+    coopPendingSignature = null;
+    clearElement(coopPendingBox);
+    coopPendingBox.classList.add("hidden");
+    resetCoopSummary();
+    clearElement(coopDays);
+    clearElement(coopLays);
+    var box = document.createElement("div");
+    box.className = "state-status";
+    var text = document.createElement("div");
+    text.className = "error-text";
+    text.textContent = message;
+    var retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "retry-button";
+    retry.textContent = "Повторить";
+    retry.addEventListener("click", function () { loadCoopOverview(false); });
+    box.appendChild(text);
+    box.appendChild(retry);
+    coopLays.appendChild(box);
+  }
+
+  function formatCoopDay(day) {
+    if (typeof day !== "string") { return "—"; }
+    var parts = day.split("-");
+    if (parts.length !== 3) { return day; }
+    return parts[2] + "." + parts[1] + "." + parts[0];
+  }
+
+  function buildCoopLayNode(lay) {
+    var row = document.createElement("div");
+    row.className = "coop-lay";
+    if (lay.photo_url) {
+      var img = document.createElement("img");
+      img.className = "coop-thumb";
+      img.loading = "lazy";
+      img.setAttribute("loading", "lazy");
+      img.alt = "Фото визита";
+      img.src = lay.photo_url;
+      row.appendChild(img);
+    }
+    var info = document.createElement("div");
+    info.className = "coop-lay-info";
+    var deltaText = typeof lay.delta === "number"
+      ? (lay.delta > 0 ? "+" + lay.delta : String(lay.delta))
+      : "?";
+    var timeText = AIHouseCoopLogic.formatLocalTime(lay.laid_at, coopTimezone) || "—";
+    var eggsText = lay.eggs_after === null || lay.eggs_after === undefined
+      ? "—"
+      : AIHouseCoopLogic.formatEggCount(lay.eggs_after);
+    var line = deltaText + " · " + timeText + " · сейчас " + eggsText;
+    if (!lay.visit_id) {
+      line += " · обнаружено при пересчёте";
+    }
+    info.textContent = line;
+    row.appendChild(info);
+    return row;
+  }
+
+  function buildCoopDayNode(day) {
+    var row = document.createElement("div");
+    row.className = "coop-day";
+    var finalText = day.final_eggs === null || day.final_eggs === undefined
+      ? "—"
+      : AIHouseCoopLogic.formatEggCount(day.final_eggs);
+    row.textContent = formatCoopDay(day.day)
+      + " · снесено: " + AIHouseCoopLogic.formatEggCount(day.laid_count)
+      + " · осталось: " + finalText;
+    return row;
+  }
+
+  function renderKeyedCoopList(container, items, keyFn, contentFn, buildFn) {
+    var existing = {};
+    Array.prototype.forEach.call(container.children, function (node) {
+      var key = node.getAttribute("data-key");
+      if (key && !existing[key]) { existing[key] = node; }
+    });
+    var desired = [];
+    items.forEach(function (item) {
+      var key = keyFn(item);
+      var contentKey = contentFn(item);
+      var node = existing[key];
+      if (node && node.getAttribute("data-content-key") === contentKey) {
+        desired.push(node);
+        return;
+      }
+      if (node && node.parentNode === container) {
+        container.removeChild(node);
+      }
+      node = buildFn(item);
+      node.setAttribute("data-key", key);
+      node.setAttribute("data-content-key", contentKey);
+      desired.push(node);
+    });
+    // Удаляем устаревшие узлы; переиспользуемые остаются в DOM без пересоздания.
+    Array.prototype.slice.call(container.children).forEach(function (node) {
+      if (desired.indexOf(node) === -1) {
+        container.removeChild(node);
+      }
+    });
+    for (var i = 0; i < desired.length; i += 1) {
+      var current = container.children[i] || null;
+      if (current !== desired[i]) {
+        container.insertBefore(desired[i], current);
+      }
+    }
+    while (container.children.length > desired.length) {
+      container.removeChild(container.lastChild);
+    }
+  }
+
+  function renderCoopLays(lays) {
+    var signature = lays.map(function (lay) {
+      return [
+        lay.id,
+        lay.photo_url || "",
+        lay.laid_at,
+        lay.visit_id || "",
+        lay.delta === null ? "" : lay.delta,
+        lay.eggs_after === null ? "" : lay.eggs_after
+      ].join("|");
+    }).join(";");
+    if (signature === coopLaysSignature && coopLays.childElementCount) {
+      return;
+    }
+    coopLaysSignature = signature;
+    if (!lays.length) {
+      clearElement(coopLays);
+      var empty = document.createElement("div");
+      empty.className = "state-status";
+      empty.textContent = "Пока пусто";
+      coopLays.appendChild(empty);
+      return;
+    }
+    renderKeyedCoopList(
+      coopLays,
+      lays,
+      function (lay) { return lay.id + "|" + (lay.photo_url || ""); },
+      function (lay) {
+        return [
+          lay.laid_at,
+          lay.visit_id || "",
+          lay.delta === null ? "" : lay.delta,
+          lay.eggs_after === null ? "" : lay.eggs_after,
+          coopTimezone
+        ].join("|");
+      },
+      buildCoopLayNode
+    );
+  }
+
+  function renderCoopDays(days) {
+    var signature = days.map(function (day) {
+      return [
+        day.day,
+        day.laid_count,
+        day.final_eggs === null ? "" : day.final_eggs
+      ].join("|");
+    }).join(";");
+    if (signature === coopDaysSignature && coopDays.childElementCount) {
+      return;
+    }
+    coopDaysSignature = signature;
+    if (!days.length) {
+      clearElement(coopDays);
+      var empty = document.createElement("div");
+      empty.className = "state-status";
+      empty.textContent = "Истории пока нет";
+      coopDays.appendChild(empty);
+      return;
+    }
+    renderKeyedCoopList(
+      coopDays,
+      days,
+      function (day) { return day.day; },
+      function (day) {
+        return [
+          day.laid_count,
+          day.final_eggs === null ? "" : day.final_eggs
+        ].join("|");
+      },
+      buildCoopDayNode
+    );
+  }
+
+  function setCoopPendingButtonsDisabled(disabled) {
+    Array.prototype.forEach.call(
+      coopPendingBox.querySelectorAll("button"),
+      function (button) { button.disabled = disabled; }
+    );
+  }
+
+  function renderCoopPending(pending) {
+    var signature = pending
+      ? [
+        pending.id,
+        pending.counted_at,
+        pending.eggs === null ? "" : pending.eggs,
+        pending.confidence === null ? "" : pending.confidence,
+        pending.current_before,
+        pending.reason || "",
+        pending.photo_url || ""
+      ].join("|")
+      : "";
+    if (signature === coopPendingSignature) { return; }
+    coopPendingSignature = signature;
+    clearElement(coopPendingBox);
+    if (!pending) {
+      coopPendingBox.classList.add("hidden");
+      return;
+    }
+    coopPendingBox.classList.remove("hidden");
+    var title = document.createElement("h3");
+    title.textContent = "Требуется проверка";
+    coopPendingBox.appendChild(title);
+    if (pending.photo_url) {
+      var img = document.createElement("img");
+      img.className = "coop-pending-photo";
+      img.loading = "lazy";
+      img.setAttribute("loading", "lazy");
+      img.alt = "Кадр проверки подсчёта";
+      img.src = pending.photo_url;
+      coopPendingBox.appendChild(img);
+    }
+    var eggsLine = document.createElement("div");
+    eggsLine.className = "coop-pending-line";
+    eggsLine.textContent = "Яиц в гнезде: " + AIHouseCoopLogic.formatEggCount(pending.eggs);
+    coopPendingBox.appendChild(eggsLine);
+    var confLine = document.createElement("div");
+    confLine.className = "coop-pending-line";
+    confLine.textContent = "Уверенность: " + AIHouseCoopLogic.formatConfidence(
+      pending.confidence
+    );
+    coopPendingBox.appendChild(confLine);
+    if (pending.reason) {
+      var reason = document.createElement("div");
+      reason.className = "coop-pending-reason";
+      reason.textContent = pending.reason;
+      coopPendingBox.appendChild(reason);
+    }
+    var actions = document.createElement("div");
+    actions.className = "coop-pending-actions";
+    var confirm = document.createElement("button");
+    confirm.type = "button";
+    confirm.className = "primary-button";
+    confirm.textContent = "Подтвердить";
+    confirm.disabled = coopPendingBusy;
+    confirm.addEventListener("click", function () {
+      resolveCoopPending(pending.id, true);
+    });
+    var reject = document.createElement("button");
+    reject.type = "button";
+    reject.className = "retry-button";
+    reject.textContent = "Отклонить";
+    reject.disabled = coopPendingBusy;
+    reject.addEventListener("click", function () {
+      resolveCoopPending(pending.id, false);
+    });
+    actions.appendChild(confirm);
+    actions.appendChild(reject);
+    coopPendingBox.appendChild(actions);
+  }
+
+  function renderCoopOverview(overview) {
+    coopCollectButton.disabled = coopCollectBusy;
+    updateCoopSummary(overview.state);
+    renderCoopPending(overview.pending);
+    renderCoopLays(overview.lays);
+    renderCoopDays(overview.days);
+  }
+
+  function finishCoopRequest() {
+    coopInFlight = false;
+    scheduleCoopAutoRefresh();
+  }
+
+  function coopLoadFailed(isAuto, message) {
+    if (isAuto) {
+      coopMessage.textContent = "Не удалось обновить данные: " + message;
+      finishCoopRequest();
+      return;
+    }
+    coopMessage.textContent = "";
+    renderCoopError(message);
+    finishCoopRequest();
+  }
+
+  function loadCoopOverview(isAuto) {
+    if (isAuto && (!canCoopAutoRefresh() || coopInFlight)) { return; }
+    var gen = coopGeneration;
+    var token = ++coopLoadToken;
+    coopInFlight = true;
+    clearCoopAutoTimer();
+    if (!isAuto) {
+      coopMessage.textContent = "";
+      renderCoopLoading();
+    }
+    fetch("/api/coop/overview", { credentials: "same-origin" })
+      .then(function (response) {
+        if (token !== coopLoadToken || gen !== coopGeneration) { return null; }
+        if (response.status === 401) {
+          showLogin();
+          return null;
+        }
+        if (!response.ok) {
+          return response.json().catch(function () { return null; }).then(function (data) {
+            if (token !== coopLoadToken || gen !== coopGeneration) { return; }
+            coopLoadFailed(
+              isAuto,
+              formatApiError(data, "Не удалось загрузить данные курятника")
+            );
+          });
+        }
+        return response.json().catch(function () { return null; }).then(function (data) {
+          if (token !== coopLoadToken || gen !== coopGeneration) { return; }
+          var overview = AIHouseCoopLogic.normalizeOverview(data);
+          if (!overview) {
+            coopLoadFailed(isAuto, "Некорректный ответ сервера");
+            return;
+          }
+          if (!isCoopPageActive()) {
+            finishCoopRequest();
+            return;
+          }
+          coopTimezone = overview.house_timezone;
+          coopMessage.textContent = "";
+          renderCoopOverview(overview);
+          finishCoopRequest();
+        });
+      })
+      .catch(function () {
+        if (token !== coopLoadToken || gen !== coopGeneration) { return; }
+        coopLoadFailed(isAuto, "Не удалось связаться с сервером");
+      });
+  }
+
+  function reloadCoopAfterMutation() {
+    coopLoadToken += 1;
+    coopInFlight = false;
+    clearCoopAutoTimer();
+    if (!isCoopPageActive()) { return; }
+    loadCoopOverview(true);
+  }
+
+  function collectEggs() {
+    if (coopCollectBusy) { return; }
+    if (!window.confirm("Собрать яйца? Текущее количество будет сброшено в 0.")) { return; }
+    var gen = coopGeneration;
+    coopCollectBusy = true;
+    coopCollectButton.disabled = true;
+    coopMessage.textContent = "";
+    fetch("/api/coop/collected", {
+      method: "POST",
+      credentials: "same-origin"
+    })
+      .then(function (response) {
+        if (gen !== coopGeneration) { return null; }
+        if (response.status === 401) {
+          showLogin();
+          return null;
+        }
+        if (!response.ok) {
+          return response.json().catch(function () { return null; }).then(function (data) {
+            if (gen !== coopGeneration) { return; }
+            coopCollectBusy = false;
+            coopCollectButton.disabled = false;
+            coopMessage.textContent = formatApiError(
+              data,
+              "Не удалось отметить сбор яиц"
+            );
+            reloadCoopAfterMutation();
+          });
+        }
+        return response.json().catch(function () { return null; }).then(function (data) {
+          if (gen !== coopGeneration) { return; }
+          coopCollectBusy = false;
+          coopCollectButton.disabled = false;
+          if (!data || !data.state) {
+            coopMessage.textContent = "Некорректный ответ сервера";
+            return;
+          }
+          var overview = AIHouseCoopLogic.normalizeOverview({
+            state: data.state,
+            pending: null,
+            lays: [],
+            days: [],
+            house_timezone: coopTimezone
+          });
+          if (overview) {
+            updateCoopSummary(overview.state);
+          }
+          coopMessage.textContent = "Сбор яиц отмечен";
+          reloadCoopAfterMutation();
+        });
+      })
+      .catch(function () {
+        if (gen !== coopGeneration) { return; }
+        coopCollectBusy = false;
+        coopCollectButton.disabled = false;
+        coopMessage.textContent = "Не удалось связаться с сервером";
+      });
+  }
+
+  function resolveCoopPending(pendingId, accept) {
+    if (coopPendingBusy) { return; }
+    var gen = coopGeneration;
+    coopPendingBusy = true;
+    setCoopPendingButtonsDisabled(true);
+    coopMessage.textContent = "";
+    fetch("/api/coop/pending/" + encodeURIComponent(pendingId) + "/confirm", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(AIHouseCoopLogic.buildPendingPayload(accept))
+    })
+      .then(function (response) {
+        if (gen !== coopGeneration) { return null; }
+        if (response.status === 401) {
+          showLogin();
+          return null;
+        }
+        if (!response.ok) {
+          return response.json().catch(function () { return null; }).then(function (data) {
+            if (gen !== coopGeneration) { return; }
+            coopPendingBusy = false;
+            setCoopPendingButtonsDisabled(false);
+            var fallback = response.status === 404
+              ? "Проверка не найдена"
+              : (response.status === 409
+                ? "Проверка уже обработана или устарела"
+                : "Не удалось сохранить решение");
+            coopMessage.textContent = formatApiError(data, fallback);
+            reloadCoopAfterMutation();
+          });
+        }
+        return response.json().catch(function () { return null; }).then(function (data) {
+          if (gen !== coopGeneration) { return; }
+          coopPendingBusy = false;
+          setCoopPendingButtonsDisabled(false);
+          if (!data || !data.state) {
+            coopMessage.textContent = "Некорректный ответ сервера";
+            return;
+          }
+          if (data.resolution === "already_resolved") {
+            coopMessage.textContent = "Решение уже было применено";
+          } else if (accept) {
+            coopMessage.textContent = "Проверка подтверждена";
+          } else {
+            coopMessage.textContent = "Проверка отклонена";
+          }
+          reloadCoopAfterMutation();
+        });
+      })
+      .catch(function () {
+        if (gen !== coopGeneration) { return; }
+        coopPendingBusy = false;
+        setCoopPendingButtonsDisabled(false);
+        coopMessage.textContent = "Не удалось связаться с сервером";
+      });
+  }
+
+  coopCollectButton.addEventListener("click", collectEggs);
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      clearCoopAutoTimer();
+      return;
+    }
+    if (!isCoopPageActive() || coopInFlight) { return; }
+    clearCoopAutoTimer();
+    loadCoopOverview(true);
+  });
+
   /* Страница «Отладка» */
 
   var DEBUG_AUTO_REFRESH_MS = 10000;
@@ -2638,6 +3533,8 @@ var AIHouseChatLogic = (function () {
         debugNotice.textContent = "";
         debugNextBeforeId = null;
         updateDebugControls();
+        stopCoop();
+        resetCoopView();
         showLogin();
       })
       .catch(function () {

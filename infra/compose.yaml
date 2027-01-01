@@ -110,6 +110,7 @@ services:
     # GID 10002 = группа voice-agent на хосте (см. infra/voice-agent/README.md).
     volumes:
       - /srv/ai-house/data/voice-agent:/run/voice-agent
+      - /srv/ai-house/data/eggs:/srv/ai-house/data/eggs:ro
     group_add:
       - "10002"
     mem_limit: 256m
@@ -188,6 +189,32 @@ services:
     # Без портов: сам опрашивает Frigate API, LLM/Telegram и пишет в БД.
     # Стартовое значение 192m (по аналогии с frigate-notifier); замерить
     # фактическое потребление на сервере после деплоя (Pillow-кроп кадра).
+    mem_limit: 192m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  egg-tracker:
+    # Учёт яиц в курятнике (ADR-0016): bird-события Frigate (зона nest) →
+    # визиты/фото → vision-подсчёт свежего кадра latest.jpg (модуль backend;
+    # env-переменные EGG_* — см. backend/.env.example). Независим от watch_home.
+    build:
+      context: ./backend
+    container_name: ai-house-egg-tracker
+    restart: unless-stopped
+    command: ["python", "-m", "ai_house.egg_tracker"]
+    depends_on:
+      frigate:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    # Каталог фото visit_/count_*.jpg; запись только у egg-tracker, webchat — :ro.
+    volumes:
+      - /srv/ai-house/data/eggs:/srv/ai-house/data/eggs:rw
     mem_limit: 192m
     logging:
       driver: json-file

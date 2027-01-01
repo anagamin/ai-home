@@ -12,8 +12,8 @@
 
 | Файл | Назначение |
 |---|---|
-| `compose.yaml` | Production-версия compose-проекта `ai-house`: 10 задеплоенных сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier, vision-scenarios, voice-notifier, homeassistant и speech-worker; синхронизирована с серверной версией, задеплоена 28.12.2026) |
-| `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input); с 28.12.2026 синхронизирован с сервером: `living_room` — main-поток `subtype=0`, detect 1280×720 (апскейл 2560×1440 и per-camera motion/filters отменены), встроенный `go2rtc` (потоки `living_room_cat_source` и кроп-поток `living_room_cat` через VAAPI) и отдельная камера `living_room_cat` 1620×480 с зонами `cat_await`/`cat_plant` (per-camera `objects.track` `living_room` на сервере в пример не дублируется); с 01.01.2027 добавлена камера `coop` (курятник, IP 192.168.1.119, main-поток `subtype=0` 1920×1080, роли `record`+`detect`, detect 1280×720 @5fps, глобальные настройки) |
+| `compose.yaml` | Production-версия compose-проекта `ai-house`: 11 задеплоенных сервисов (mosquitto, frigate, postgres, webchat, telegram-bot, frigate-notifier, vision-scenarios, egg-tracker, voice-notifier, homeassistant и speech-worker; синхронизирована с серверной версией, `egg-tracker` задеплоен 01.01.2027) |
+| `frigate/config/config.example.yml` | Пример конфига Frigate 0.18.4 с плейсхолдерами вместо учётных данных; включает изменения этапа: широкий `objects.track` (COCO-91), `objects.filters`, `review.alerts.labels`, `snapshots.quality: 90`, **`record.enabled: true`** (запись detect-потока для видео-уведомлений — роли `record`+`detect` на одном input); с 28.12.2026 синхронизирован с сервером: `living_room` — main-поток `subtype=0`, detect 1280×720 (апскейл 2560×1440 и per-camera motion/filters отменены), встроенный `go2rtc` (потоки `living_room_cat_source` и кроп-поток `living_room_cat` через VAAPI) и отдельная камера `living_room_cat` 1620×480 с зонами `cat_await`/`cat_plant` (per-camera `objects.track` `living_room` на сервере в пример не дублируется); с 01.01.2027 добавлена камера `coop` (курятник, IP 192.168.1.119, main-поток `subtype=0` 1920×1080, роли `record`+`detect`, detect 1280×720 @5fps, глобальные настройки) и зона `nest` у `coop` (`coordinates "0.41,0.21,0.80,0.21,0.82,0.90,0.42,0.93"`, `inertia: 3`, `objects: [bird]`; ADR-0016) |
 | `mosquitto/config/mosquitto.conf` | Точная копия серверного конфига Mosquitto 2.0.23 |
 | `mosquitto/config/acl` | ACL: пользователь `frigate`, `topic readwrite frigate/#` |
 | `voice-agent/ai-house-voice-agent.service` | systemd --user юнит хост-агента (`python3 -m ai_house.voice_agent`, пользователь `house`, Unix-сокет) |
@@ -52,9 +52,10 @@
   [../docs/current-state.md](../docs/current-state.md), раздел 7. Порядок деплоя, бэкапы,
   скачивание моделей и синтетический тест — [../docs/deployment.md](../docs/deployment.md),
   раздел 0.5.
-- **`compose.yaml`** — production-версия, синхронизированная с сервером: 10 сервисов
+- **`compose.yaml`** — production-версия, синхронизированная с сервером: 11 сервисов
   (`mosquitto`, `frigate`, `postgres`, `webchat`, `telegram-bot`, `frigate-notifier`,
-  `vision-scenarios` — сценарии камер, ADR-0010, `voice-notifier` — голосовые
+  `vision-scenarios` — сценарии камер, ADR-0010, `egg-tracker` — учёт яиц в курятнике,
+  ADR-0016, `voice-notifier` — голосовые
   уведомления, ADR-0011, `homeassistant` и `speech-worker` — ADR-0014). **`vision-scenarios` задеплоен 27.12.2026** (бэкап
   `pre-scenarios-20261227T150758Z`, `docker compose config -q` — OK), **29.12.2026 vision-проверка
   сценариев переведена на полный кадр события** (коммиты `b411090`/`c002b1d`, бэкап
@@ -110,8 +111,10 @@
   (ключ `alice_connected`) — 28.12.2026; **0010 `voice_messages`** (очередь озвучки ответов
   веб-чата), **0011 `conversation_messages`** (общая история диалога webchat/Telegram, ключ `main`),
   **0012 `notification_events`** (лента доставленных уведомлений), **0013 `voice_command_runs`**
-  (учёт запусков голосового ввода, retention 30 дней) — 28.12.2026; всего применены
-  0001–0013, повторный `migrate` — «новых миграций нет». **Миграции forward-only; откат кода зависит от
+  (учёт запусков голосового ввода, retention 30 дней) — 28.12.2026; **0014 `eggs`** (таблицы
+  учёта яиц `coop_visits`/`coop_egg_counts`/`coop_egg_state`/`coop_lay_events`/`coop_collections`/`coop_daily_stats`,
+  retention 30 дней, `coop_daily_stats` — бессрочно) — 01.01.2027; всего применены
+  0001–0014, повторный `migrate` — «новых миграций нет». **Миграции forward-only; откат кода зависит от
   целевого образа**: (i) откат на образ, собранный после 0004, но до 0005,
   совместим со схемой 0005, но запускать `python -m ai_house.migrate` из такого
   кода нельзя — мигратор упадёт с ошибкой unknown_in_db (в `schema_migrations`
@@ -311,6 +314,26 @@ main-поток `living_room` (`subtype=0`, detect 1280×720), встроенн�
   `speech-worker` (порядок — `docs/deployment.md`, раздел 0.6). Живой wake word/фраза и
   воспроизведение ответа не проверялись.
 
+## Сервис egg-tracker (задеплоен 01.01.2027)
+
+`egg-tracker` (ADR-0016; задеплоен 01.01.2027, бэкап `pre-eggs-20270101T191432Z`,
+миграция `0014_eggs` применена, `schema_migrations` 0001–0014): тот же backend-образ,
+`command: python -m ai_house.egg_tracker`, `container_name: ai-house-egg-tracker`, без портов,
+`mem_limit: 192m`, `logging` json-file 10m×3, `depends_on` `frigate` (started) и `postgres`
+(healthy), том `/srv/ai-house/data/eggs:/srv/ai-house/data/eggs:rw`. В `webchat` добавлен тот же
+каталог `/srv/ai-house/data/eggs:/srv/ai-house/data/eggs:ro` (API отдаёт фото только на чтение;
+очистка — только в `egg-tracker`). Каталог `/srv/ai-house/data/eggs` создан заранее с владельцем
+`10001:10001` и правами `750`. В `.env` на сервере задан только `EGG_TRACKER_ENABLED=true`
+(остальные `EGG_*` — дефолты из `backend/.env.example`/`config.py`); при `EGG_TRACKER_ENABLED=false`
+воркер завершается с кодом 0 — не оставлять его запущенным с `restart: unless-stopped` (иначе
+restart-loop), проверять одноразовым `docker compose run --rm --no-deps egg-tracker`. На сервере
+running, restarts=0, OOM=false, ~39 MiB / 192 MiB; `webchat` healthy; 11 сервисов up; bootstrap-подсчёты 19:20 и 19:25 UTC вернули `occluded=true` (`eggs=0`, `confidence=0.55` и `0.71`,
+`status=ignored`, `outcome=unknown`) — `initialized=false`, повтор через `EGG_RETRY_SECONDS`
+(`next_count_at=19:30:08 UTC`); живой подсчёт яиц и событие bird в зоне `nest` ещё не проверялись. В `frigate/config/config.example.yml`
+у камеры `coop` зона `nest` (`coordinates "0.41,0.21,0.80,0.21,0.82,0.90,0.42,0.93"`,
+`inertia: 3`, `objects: [bird]`) синхронизирована с сервером и проверена по кадру 1280×720
+(покрывает гнездовой блок 2×2).
+
 ## Новые переменные окружения (в `.env` на сервере)
 
 PostgreSQL (см. [../backend/.env.example](../backend/.env.example), там же значения по умолчанию):
@@ -345,6 +368,15 @@ Frigate-notifier (имена по постановке этапа; актуал�
 - `VISION_SCENARIOS_MAX_ATTEMPTS` (по умолчанию `5`, 1..20)
 - `VISION_SCENARIOS_DWELL_GAP_SECONDS` (по умолчанию `10.0`, 1..3600)
 - `VISION_SCENARIOS_SNAPSHOT_WAIT_SECONDS` (по умолчанию `300.0`, 0..3600 — таймаут ожидания снимка события для vision после dwell)
+
+Учёт яиц (`egg-tracker`, ADR-0016; задеплоен 01.01.2027; на сервере задан только
+`EGG_TRACKER_ENABLED=true`, остальные `EGG_*` — дефолты кода/примера):
+
+- `EGG_TRACKER_ENABLED` (`false`), `EGG_CAMERA` (`coop`, при включении обязана быть в `CLOUD_VISION_CAMERAS`), `EGG_ZONE` (`nest`)
+- `EGG_POLL_SECONDS` (`5.0`, 0.5..60), `EGG_QUIET_SECONDS` (`120`, ≥0), `EGG_RETRY_SECONDS` (`300`, >0)
+- `EGG_MIN_CONFIDENCE` (`0.7`, 0..1), `EGG_MAX_VISION_CALLS_PER_HOUR` (`20`, 1..1000)
+- `EGG_IDLE_COUNT_HOURS` (`6`, >0), `EGG_NIGHT_RECOUNT_HOUR` (`23`, 0..23)
+- `EGG_RETENTION_DAYS` (`30`, 1..365), `EGG_PHOTO_MAX_ATTEMPTS` (`10`, 1..1000), `EGG_PHOTO_DIR` (`/srv/ai-house/data/eggs`), `EGG_VISION_PROMPT` (пусто — встроенный промпт, ≤4000 символов)
 
 Для vision-проверки дополнительно используются `CLOUD_VISION_CAMERAS` (allowlist камер)
 и `LLM_API_KEY`/`LLM_*`; для доставки — `TELEGRAM_BOT_TOKEN` и `TELEGRAM_ALLOWED_USER_IDS`.

@@ -43,6 +43,17 @@ from ai_house.debug_log import (
     DebugLogStore,
     PostgresDebugLogStore,
 )
+from ai_house.egg_photos import EggPhotoStore, validate_photo_name
+from ai_house.eggs import (
+    CoopDailyStats,
+    CoopEggCount,
+    CoopEggState,
+    CoopLayEvent,
+    EggConflictError,
+    EggNotFoundError,
+    EggStore,
+    PostgresEggStore,
+)
 from ai_house.frigate import (
     CameraGateway,
     CameraInfo,
@@ -116,6 +127,10 @@ _DEBUG_LOG_DEFAULT_LIMIT = 100
 _DEBUG_LOG_MAX_LIMIT = 200
 _VOICE_AGENT_UNAVAILABLE_DETAIL = "Голосовой агент недоступен"
 _VOICE_AGENT_BAD_RESPONSE_DETAIL = "Голосовой агент вернул некорректный ответ"
+_COOP_STORE_UNAVAILABLE_DETAIL = "Хранилище курятника недоступно"
+_COOP_NOT_FOUND_DETAIL = "Запись проверки не найдена"
+_COOP_CONFLICT_DETAIL = "Решения устарели или противоречат уже принятому"
+_COOP_PHOTO_NOT_FOUND_DETAIL = "Фото не найдено"
 
 
 class LoginRequest(BaseModel):
@@ -357,6 +372,118 @@ class DebugLogsResponse(BaseModel):
     house_timezone: str
 
 
+class CoopStateItem(BaseModel):
+    initialized: bool
+    current_eggs: int
+    laid_today: int
+    day: str
+    dirty: bool
+    last_count_at: str | None
+    last_visit_end_at: str | None
+    next_count_at: str | None
+
+
+class CoopPendingItem(BaseModel):
+    id: str
+    counted_at: str
+    eggs: int | None
+    confidence: float | None
+    current_before: int
+    reason: str | None
+    photo_url: str | None
+
+
+class CoopLayItem(BaseModel):
+    id: str
+    laid_at: str
+    visit_id: str | None
+    count_id: str
+    delta: int | None
+    eggs_after: int | None
+    photo_url: str | None
+
+
+class CoopDayItem(BaseModel):
+    day: str
+    laid_count: int
+    final_eggs: int | None
+    updated_at: str
+
+
+class CoopOverviewResponse(BaseModel):
+    state: CoopStateItem
+    pending: CoopPendingItem | None
+    lays: list[CoopLayItem]
+    days: list[CoopDayItem]
+    house_timezone: str
+
+
+class CoopCollectedResponse(BaseModel):
+    state: CoopStateItem
+
+
+class CoopPendingConfirmRequest(BaseModel):
+    accept: StrictBool
+    model_config = ConfigDict(extra="forbid")
+
+
+class CoopPendingConfirmResponse(BaseModel):
+    state: CoopStateItem
+    resolution: Literal["accepted", "rejected", "already_resolved"]
+
+
+def _coop_state_item(state: CoopEggState) -> CoopStateItem:
+    return CoopStateItem(
+        initialized=state.initialized,
+        current_eggs=state.current_eggs,
+        laid_today=state.laid_today,
+        day=state.day.isoformat(),
+        dirty=state.dirty,
+        last_count_at=_iso_or_none(state.last_count_at),
+        last_visit_end_at=_iso_or_none(state.last_visit_end_at),
+        next_count_at=_iso_or_none(state.next_count_at),
+    )
+
+
+def _coop_photo_url(name: str | None) -> str | None:
+    if not name:
+        return None
+    return f"/api/coop/photos/{name}"
+
+
+def _coop_pending_item(count: CoopEggCount) -> CoopPendingItem:
+    return CoopPendingItem(
+        id=str(count.id),
+        counted_at=count.counted_at.isoformat(),
+        eggs=count.eggs,
+        confidence=count.confidence,
+        current_before=count.current_before,
+        reason=count.reason,
+        photo_url=_coop_photo_url(count.photo_file),
+    )
+
+
+def _coop_lay_item(lay: CoopLayEvent) -> CoopLayItem:
+    return CoopLayItem(
+        id=str(lay.id),
+        laid_at=lay.laid_at.isoformat(),
+        visit_id=None if lay.visit_id is None else str(lay.visit_id),
+        count_id=str(lay.count_id),
+        delta=lay.delta,
+        eggs_after=lay.eggs_after,
+        photo_url=_coop_photo_url(lay.photo_file),
+    )
+
+
+def _coop_day_item(stats: CoopDailyStats) -> CoopDayItem:
+    return CoopDayItem(
+        day=stats.day.isoformat(),
+        laid_count=stats.laid_count,
+        final_eggs=stats.final_eggs,
+        updated_at=stats.updated_at.isoformat(),
+    )
+
+
 def _debug_log_item(entry: DebugLogEntry) -> DebugLogItem:
     return DebugLogItem(
         id=entry.id,
@@ -530,6 +657,8 @@ def create_app(
     voice_agent: VoiceAgentGateway | None = None,
     voice_messages: VoiceMessageStore | None = None,
     notification_events: NotificationEventStore | None = None,
+    eggs: EggStore | None = None,
+    egg_photos: EggPhotoStore | None = None,
 ) -> FastAPI:
     """Создаёт приложение веб-чата.
 
@@ -572,6 +701,7 @@ def create_app(
         or conversations is None
         or voice_messages is None
         or notification_events is None
+        or eggs is None
     ):
         own_database = Database(app_settings)
     conversation_store: ConversationStore
@@ -616,6 +746,16 @@ def create_app(
         notification_event_store = PostgresNotificationEventStore(own_database)
     else:
         notification_event_store = notification_events
+    egg_store: EggStore
+    if eggs is None:
+        if own_database is None:  # pragma: no cover - защита инварианта
+            raise RuntimeError("хранилище учёта яиц недоступно")
+        egg_store = PostgresEggStore(own_database, house_timezone=app_settings.house_timezone)
+    else:
+        egg_store = eggs
+    photo_store = (
+        egg_photos if egg_photos is not None else EggPhotoStore(Path(app_settings.egg_photo_dir))
+    )
     debug_logger = DebugLogger(debug_log_store, "webchat")
     own_voice_agent: VoiceAgentClient | None = None
     if voice_agent is None:
@@ -1134,6 +1274,79 @@ def create_app(
             entries=[_debug_log_item(entry) for entry in entries],
             next_before_id=next_before_id,
             house_timezone=app_settings.house_timezone.key,
+        )
+
+    @app.get("/api/coop/overview")
+    async def coop_overview(
+        response: Response, _: None = Depends(require_auth)
+    ) -> CoopOverviewResponse:
+        try:
+            state = await egg_store.get_state()
+            pending = await egg_store.get_pending()
+            lays = await egg_store.list_lays(50)
+            days = await egg_store.list_days(60)
+        except DatabaseError:
+            raise HTTPException(status_code=503, detail=_COOP_STORE_UNAVAILABLE_DETAIL) from None
+        response.headers["Cache-Control"] = "no-store"
+        return CoopOverviewResponse(
+            state=_coop_state_item(state),
+            pending=None if pending is None else _coop_pending_item(pending),
+            lays=[_coop_lay_item(item) for item in lays],
+            days=[_coop_day_item(item) for item in days],
+            house_timezone=app_settings.house_timezone.key,
+        )
+
+    @app.post("/api/coop/collected")
+    async def coop_collected(
+        response: Response, _: None = Depends(require_auth)
+    ) -> CoopCollectedResponse:
+        try:
+            state = await egg_store.collect_manual(datetime.now(tz=UTC))
+        except DatabaseError:
+            raise HTTPException(status_code=503, detail=_COOP_STORE_UNAVAILABLE_DETAIL) from None
+        response.headers["Cache-Control"] = "no-store"
+        return CoopCollectedResponse(state=_coop_state_item(state))
+
+    @app.post("/api/coop/pending/{count_id}/confirm")
+    async def coop_pending_confirm(
+        count_id: str,
+        body: CoopPendingConfirmRequest,
+        response: Response,
+        _: None = Depends(require_auth),
+    ) -> CoopPendingConfirmResponse:
+        try:
+            parsed_id = UUID(count_id)
+        except ValueError:
+            raise HTTPException(status_code=404, detail=_COOP_NOT_FOUND_DETAIL) from None
+        try:
+            result = await egg_store.resolve_pending(
+                parsed_id, accept=body.accept, now=datetime.now(tz=UTC)
+            )
+        except EggNotFoundError:
+            raise HTTPException(status_code=404, detail=_COOP_NOT_FOUND_DETAIL) from None
+        except EggConflictError:
+            raise HTTPException(status_code=409, detail=_COOP_CONFLICT_DETAIL) from None
+        except DatabaseError:
+            raise HTTPException(status_code=503, detail=_COOP_STORE_UNAVAILABLE_DETAIL) from None
+        response.headers["Cache-Control"] = "no-store"
+        return CoopPendingConfirmResponse(
+            state=_coop_state_item(result.state),
+            resolution=result.resolution,
+        )
+
+    @app.get("/api/coop/photos/{name:path}")
+    async def coop_photo(name: str, _: None = Depends(require_auth)) -> Response:
+        try:
+            validate_photo_name(name)
+            data = await asyncio.to_thread(photo_store.read, name)
+        except (ValueError, OSError):
+            data = None
+        if data is None:
+            raise HTTPException(status_code=404, detail=_COOP_PHOTO_NOT_FOUND_DETAIL)
+        return Response(
+            content=data,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
         )
 
     return app

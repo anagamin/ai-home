@@ -860,6 +860,109 @@ def test_voice_disabled_does_not_require_token_or_mac() -> None:
     assert settings.voice_notify_enabled is False
 
 
+def test_egg_tracker_defaults() -> None:
+    settings = settings_from({})
+    assert settings.egg_tracker_enabled is False
+    assert settings.egg_camera == "coop"
+    assert settings.egg_zone == "nest"
+    assert settings.egg_poll_seconds == 5.0
+    assert settings.egg_quiet_seconds == 120.0
+    assert settings.egg_retry_seconds == 300.0
+    assert settings.egg_min_confidence == 0.7
+    assert settings.egg_max_vision_calls_per_hour == 20
+    assert settings.egg_idle_count_hours == 6.0
+    assert settings.egg_night_recount_hour == 23
+    assert settings.egg_retention_days == 30
+    assert settings.egg_photo_max_attempts == 10
+    assert settings.egg_photo_dir == "/srv/ai-house/data/eggs"
+    assert settings.egg_vision_prompt == ""
+
+
+def test_egg_tracker_custom_values() -> None:
+    settings = settings_from(
+        {
+            "EGG_TRACKER_ENABLED": "true",
+            "CLOUD_VISION_CAMERAS": "coop",
+            "EGG_CAMERA": "coop",
+            "EGG_ZONE": "nest_2",
+            "EGG_POLL_SECONDS": "1.5",
+            "EGG_QUIET_SECONDS": "0",
+            "EGG_RETRY_SECONDS": "60",
+            "EGG_MIN_CONFIDENCE": "0.65",
+            "EGG_MAX_VISION_CALLS_PER_HOUR": "7",
+            "EGG_IDLE_COUNT_HOURS": "12.5",
+            "EGG_NIGHT_RECOUNT_HOUR": "0",
+            "EGG_RETENTION_DAYS": "14",
+            "EGG_PHOTO_MAX_ATTEMPTS": "4",
+            "EGG_PHOTO_DIR": "/tmp/eggs",
+            "EGG_VISION_PROMPT": "  Первая строка\nВторая\tстрока  ",
+        }
+    )
+    assert settings.egg_tracker_enabled is True
+    assert settings.egg_zone == "nest_2"
+    assert settings.egg_poll_seconds == 1.5
+    assert settings.egg_quiet_seconds == 0.0
+    assert settings.egg_retry_seconds == 60.0
+    assert settings.egg_min_confidence == 0.65
+    assert settings.egg_max_vision_calls_per_hour == 7
+    assert settings.egg_idle_count_hours == 12.5
+    assert settings.egg_night_recount_hour == 0
+    assert settings.egg_retention_days == 14
+    assert settings.egg_photo_max_attempts == 4
+    assert settings.egg_photo_dir == "/tmp/eggs"
+    assert settings.egg_vision_prompt == "Первая строка\nВторая\tстрока"
+    assert settings_from({"EGG_NIGHT_RECOUNT_HOUR": "23"}).egg_night_recount_hour == 23
+
+
+def test_egg_tracker_validation() -> None:
+    with pytest.raises(SettingsError, match="EGG_TRACKER_ENABLED"):
+        settings_from({"EGG_TRACKER_ENABLED": "maybe"})
+    with pytest.raises(SettingsError, match="EGG_CAMERA"):
+        settings_from({"EGG_CAMERA": "unknown_cam"})
+    for raw in ("", "a b", "../nest", "x" * 65):
+        if not raw:
+            continue
+        with pytest.raises(SettingsError, match="EGG_ZONE"):
+            settings_from({"EGG_ZONE": raw})
+    for name, raw in (
+        ("EGG_POLL_SECONDS", "0.4"),
+        ("EGG_POLL_SECONDS", "60.1"),
+        ("EGG_QUIET_SECONDS", "-1"),
+        ("EGG_RETRY_SECONDS", "0"),
+        ("EGG_MIN_CONFIDENCE", "1.1"),
+        ("EGG_MIN_CONFIDENCE", "nan"),
+        ("EGG_MAX_VISION_CALLS_PER_HOUR", "0"),
+        ("EGG_MAX_VISION_CALLS_PER_HOUR", "1001"),
+        ("EGG_IDLE_COUNT_HOURS", "0"),
+        ("EGG_NIGHT_RECOUNT_HOUR", "-1"),
+        ("EGG_NIGHT_RECOUNT_HOUR", "24"),
+        ("EGG_RETENTION_DAYS", "0"),
+        ("EGG_RETENTION_DAYS", "366"),
+        ("EGG_PHOTO_MAX_ATTEMPTS", "0"),
+        ("EGG_PHOTO_MAX_ATTEMPTS", "1001"),
+        ("EGG_PHOTO_MAX_ATTEMPTS", "abc"),
+        ("EGG_PHOTO_DIR", "relative/path"),
+        ("EGG_PHOTO_DIR", "/path with space"),
+    ):
+        with pytest.raises(SettingsError, match=name):
+            settings_from({name: raw})
+    with pytest.raises(SettingsError, match="EGG_VISION_PROMPT"):
+        settings_from({"EGG_VISION_PROMPT": "bad\r"})
+    with pytest.raises(SettingsError, match="EGG_VISION_PROMPT"):
+        settings_from({"EGG_VISION_PROMPT": "x" * 4001})
+    # Включённый воркер требует камеру из CLOUD_VISION_CAMERAS.
+    with pytest.raises(SettingsError, match="EGG_CAMERA"):
+        settings_from({"EGG_TRACKER_ENABLED": "true"})
+    with pytest.raises(SettingsError, match="EGG_CAMERA"):
+        settings_from({"EGG_TRACKER_ENABLED": "true", "CLOUD_VISION_CAMERAS": "living_room"})
+    assert (
+        settings_from(
+            {"EGG_TRACKER_ENABLED": "true", "CLOUD_VISION_CAMERAS": "coop"}
+        ).egg_tracker_enabled
+        is True
+    )
+
+
 def test_env_example_is_valid_for_webchat_vision_and_migrate() -> None:
     example = Path(__file__).resolve().parents[1] / ".env.example"
     env: dict[str, str] = {}
@@ -873,7 +976,15 @@ def test_env_example_is_valid_for_webchat_vision_and_migrate() -> None:
     assert env["LLM_SYSTEM_PROMPT_EXTRA"] == ""
     assert env["VOICE_TTS_MAX_TEXT_LENGTH"] == "500"
     assert env["VOICE_CHAT_MAX_TEXT_LENGTH"] == "1000"
+    assert env["EGG_TRACKER_ENABLED"] == "false"
+    assert env["EGG_PHOTO_MAX_ATTEMPTS"] == "10"
     settings = Settings.from_env(env)
+    assert settings.egg_tracker_enabled is False
+    assert settings.egg_camera == "coop"
+    assert settings.egg_zone == "nest"
+    assert settings.egg_photo_max_attempts == 10
+    assert settings.egg_photo_dir == "/srv/ai-house/data/eggs"
+    assert settings.egg_vision_prompt == ""
     assert settings.voice_notify_enabled is False
     assert settings.voice_agent_token == ""
     assert settings.voice_bluetooth_mac == ""

@@ -1,0 +1,79 @@
+"""Проверки веб-UI вкладки «Курятник»: разметка, отсутствие innerHTML, JS-логика."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from conftest import make_client
+
+
+def test_index_page_coop_markup() -> None:
+    response = make_client().get("/")
+    assert response.status_code == 200
+    html = response.text
+    # Кнопка навигации после «Камеры» и секция после cameras-page.
+    assert re.search(
+        r'data-page="cameras"[^>]*>Камеры</button>\s*'
+        r'<button[^>]*class="nav-button"[^>]*data-page="coop"[^>]*>Курятник</button>',
+        html,
+    )
+    assert re.search(
+        r'<section id="cameras-page"[\s\S]*?</section>\s*'
+        r'<section id="coop-page" class="page hidden"',
+        html,
+    )
+    assert "AIHouseCoopLogic" in html
+    assert ".innerHTML" not in html
+    for text in (
+        "Сейчас лежит:",
+        "Сегодня снесли:",
+        "Последний подсчёт:",
+        "Собрал яйца",
+        "Требуется проверка",
+        "Подтвердить",
+        "Отклонить",
+        "Недавно снесли",
+        "История по дням",
+        "обнаружено при пересчёте",
+        "Требуется проверка",
+    ):
+        assert text in html, text
+    # В фильтр «Отладки» добавлен источник egg-tracker.
+    assert '<option value="egg-tracker">egg-tracker</option>' in html
+    # Ключевые обращения к API и keyed-рендер/пауза вкладки.
+    assert "/api/coop/overview" in html
+    assert "/api/coop/collected" in html
+    assert "/api/coop/pending/" in html
+    assert "loading" in html
+    assert 'img.loading = "lazy"' in html
+    assert "document.hidden" in html
+    assert "coopLaysSignature" in html
+    assert "renderKeyedCoopList" in html
+    assert "reloadCoopAfterMutation" in html
+    keyed = re.search(
+        r"function renderKeyedCoopList\([\s\S]*?\n  function renderCoopLays\(",
+        html,
+    )
+    assert keyed is not None
+    assert "clearElement(" not in keyed.group(0)
+    assert "formatApiError(" in html
+    assert ".coop-pending.hidden" in html
+
+
+def test_coop_ui_logic_js() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node не установлен — JS-проверка вкладки «Курятник» пропущена")
+    script = Path(__file__).with_name("check_coop_ui_logic.js")
+    result = subprocess.run(
+        [node, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

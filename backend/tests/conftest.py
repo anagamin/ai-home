@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import copy
+import tempfile
 from collections.abc import Mapping
 from datetime import datetime
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -13,6 +15,8 @@ from ai_house.config import Settings
 from ai_house.conversations import ConversationStore, InMemoryConversationStore
 from ai_house.db import DatabaseUnavailableError
 from ai_house.debug_log import DebugLogStore, InMemoryDebugLogStore
+from ai_house.egg_photos import EggPhotoStore
+from ai_house.eggs import EggStore, InMemoryEggStore
 from ai_house.frigate import CameraFrame, CameraInfo, FrigateCameraConfig, FrigateConfig
 from ai_house.llm import AssistantTurn, ToolCall
 from ai_house.notification_events import (
@@ -258,6 +262,9 @@ def tool_call(name: str, arguments: str, call_id: str = "call-1") -> ToolCall:
     return ToolCall(id=call_id, name=name, arguments_json=arguments)
 
 
+DEFAULT_EGG_PHOTO_ROOT = Path(tempfile.mkdtemp(prefix="aihouse-eggs-tests-"))
+
+
 def make_client(
     frigate: FakeCameraGateway | None = None,
     settings: Settings | None = None,
@@ -269,14 +276,19 @@ def make_client(
     voice_agent: FakeVoiceAgentGateway | None = None,
     voice_messages: VoiceMessageStore | None = None,
     notification_events: NotificationEventStore | None = None,
+    eggs: EggStore | None = None,
+    egg_photos: EggPhotoStore | None = None,
 ) -> TestClient:
+    app_settings = settings or make_settings()
     events = notification_events or InMemoryNotificationEventStore()
     shared_events = events if isinstance(events, InMemoryNotificationEventStore) else None
     scenario_store = scenarios or InMemoryScenarioStore(notification_events=shared_events)
     voice_store = voice_messages or InMemoryVoiceMessageStore(notification_events=shared_events)
+    egg_store = eggs or InMemoryEggStore(house_timezone=app_settings.house_timezone)
+    photo_store = egg_photos or EggPhotoStore(DEFAULT_EGG_PHOTO_ROOT)
     return TestClient(
         create_app(
-            settings or make_settings(),
+            app_settings,
             frigate or FakeCameraGateway(),
             ai=ai,
             conversations=conversations or InMemoryConversationStore(),
@@ -287,6 +299,8 @@ def make_client(
             voice_agent=voice_agent or FakeVoiceAgentGateway(),
             voice_messages=voice_store,
             notification_events=events,
+            eggs=egg_store,
+            egg_photos=photo_store,
         )
     )
 
