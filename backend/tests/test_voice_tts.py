@@ -10,6 +10,7 @@ from voice_test_utils import make_wav
 
 from ai_house.voice_numbers import numbers_to_words
 from ai_house.voice_tts import (
+    TTS_CHUNK_MAX_CHARS,
     InvalidWavError,
     SileroSynthesizer,
     TTSConfigurationError,
@@ -64,6 +65,34 @@ class FakeSileroModel:
             raise self.fail_with
         payload = self.output if self.output is not None else make_wav(0.1, sample_rate=sample_rate)
         Path(audio_path).write_bytes(payload)
+
+
+class StrictFakeSileroModel:
+    """Имитирует Silero TTS v5: падает на `**` и тексте длиннее 800 символов."""
+
+    speakers = ("baya", "aidar")
+
+    def __init__(self, *, max_chars: int = 800) -> None:
+        self.max_chars = max_chars
+        self.calls: list[str] = []
+        self.durations: list[float] = []
+
+    def save_wav(
+        self,
+        *,
+        text: str,
+        speaker: str,
+        sample_rate: int,
+        audio_path: str,
+    ) -> None:
+        if "**" in text:
+            raise ValueError("Некорректная разметка эмфазы. Ожидается формат **слово**.")
+        if len(text) > self.max_chars:
+            raise Exception("Model couldn't generate your text, probably it's too long")
+        duration = max(0.05, len(text) * 0.001)
+        self.calls.append(text)
+        self.durations.append(duration)
+        Path(audio_path).write_bytes(make_wav(duration, sample_rate=sample_rate))
 
 
 # --- inspect_wav ---
@@ -281,9 +310,218 @@ def test_synthesize_default_max_text_length_is_1000(tmp_path: Path) -> None:
     text = "а" * 1000
     wav = synth.synthesize(text)
     assert wav[:4] == b"RIFF"
-    assert model.calls[0]["text"] == text
+    assert len(model.calls) == 3
+    assert "".join(str(call["text"]) for call in model.calls) == text
+    assert all(len(str(call["text"])) <= TTS_CHUNK_MAX_CHARS for call in model.calls)
+    info = inspect_wav(wav, max_bytes=10_000_000, max_duration_seconds=60.0)
+    assert info.duration_seconds == pytest.approx(0.3, abs=0.01)
     with pytest.raises(TTSTextError):
         synth.synthesize("а" * 1001)
+
+
+def test_synthesize_strips_markdown_before_synthesis(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    model = StrictFakeSileroModel()
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=lambda path: model,
+        temp_dir=str(tmp_path),
+    )
+    markdown = (
+        "## Заголовок\n"
+        "**Древность.** Это _важно_ и *тоже*, смотри `код` и __жирный__.\n"
+        "Осталось **2** минуты.\n"
+        "- первый пункт\n"
+        "+ второй пункт\n"
+        "1. третий пункт\n"
+        "2. четвёртый пункт\n"
+        "```\n"
+        "пример\n"
+        "```"
+    )
+    wav = synth.synthesize(markdown)
+    assert wav[:4] == b"RIFF"
+    assert model.calls == [
+        "Заголовок Древность. Это важно и тоже, смотри код и жирный. "
+        "Осталось две минуты. первый пункт второй пункт третий пункт четвёртый пункт пример"
+    ]
+
+
+def test_synthesize_markdown_keeps_hyphens_digits_and_identifiers(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    model = FakeSileroModel()
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=lambda path: model,
+        temp_dir=str(tmp_path),
+    )
+    synth.synthesize("Проверь v5_6_ru и код 47-АБВ — всё ок, 2-3 минуты.")
+    assert model.calls[0]["text"] == ("Проверь v5_6_ru и код 47-АБВ — всё ок, две-три минуты.")
+
+
+def test_synthesize_asterisks_between_digits_do_not_glue_them(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    model = FakeSileroModel()
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=lambda path: model,
+        temp_dir=str(tmp_path),
+    )
+    synth.synthesize("Пример 2*3*4 и 5*4*3 метра, а *тоже* оставь.")
+    assert model.calls[0]["text"] == (
+        "Пример два три четыре и пять четыре три метра, а тоже оставь."
+    )
+
+
+def test_synthesize_keeps_underscores_in_urls_paths_and_names(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    model = FakeSileroModel()
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=lambda path: model,
+        temp_dir=str(tmp_path),
+    )
+    synth.synthesize(
+        "Открой https://host/_internal/page и файл file_, проверь v5_6_ru; _курсив_ убери."
+    )
+    assert model.calls[0]["text"] == (
+        "Открой https://host/_internal/page и файл file_, проверь v5_6_ru; курсив убери."
+    )
+
+
+def test_synthesize_markdown_only_text_raises_text_error(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    loads: list[str] = []
+    model = FakeSileroModel()
+
+    def loader(path: str) -> object:
+        loads.append(path)
+        return model
+
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=loader,
+        temp_dir=str(tmp_path),
+    )
+    for text in ("**  **", "###", "` `", "**__**"):
+        with pytest.raises(TTSTextError):
+            synth.synthesize(text)
+    assert model.calls == []
+    assert loads == []
+
+
+def test_synthesize_long_text_splits_and_merges_wav(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    model = StrictFakeSileroModel()
+    temp_dir = tmp_path / "tmp"
+    temp_dir.mkdir()
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=lambda path: model,
+        temp_dir=str(temp_dir),
+    )
+    sentence = "Сегодня в доме спокойно и все датчики показывают норму. "
+    text = sentence * 17
+    assert 800 < len(text) <= 1000
+    wav = synth.synthesize(text)
+    assert len(model.calls) >= 2
+    assert all(0 < len(part) <= TTS_CHUNK_MAX_CHARS for part in model.calls)
+    assert all(part.endswith(".") for part in model.calls)
+    assert " ".join(model.calls) == text.strip()
+    info = inspect_wav(wav, max_bytes=10_000_000, max_duration_seconds=60.0)
+    assert info.sample_rate == 48000
+    assert info.channels == 1
+    assert info.bits_per_sample == 16
+    assert info.duration_seconds == pytest.approx(sum(model.durations), abs=0.01)
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_synthesize_long_sentence_splits_by_word_boundary(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    model = StrictFakeSileroModel()
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=lambda path: model,
+        temp_dir=str(tmp_path),
+    )
+    text = "слово " * 150
+    wav = synth.synthesize(text)
+    assert wav[:4] == b"RIFF"
+    assert len(model.calls) >= 2
+    assert all(len(part) <= TTS_CHUNK_MAX_CHARS for part in model.calls)
+    assert all(part == part.strip() for part in model.calls)
+    assert all(set(part.split()) == {"слово"} for part in model.calls)
+    assert " ".join(model.calls) == text.strip()
+
+
+def test_synthesize_short_text_returns_model_bytes_unchanged(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+    payload = make_wav(0.25, sample_rate=48000)
+    model = FakeSileroModel(output=payload)
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=lambda path: model,
+        temp_dir=str(tmp_path),
+    )
+    assert synth.synthesize("Привет") == payload
+    assert [call["text"] for call in model.calls] == ["Привет"]
+
+
+def test_synthesize_second_chunk_failure_raises_tts_error_and_cleans_temp(
+    tmp_path: Path,
+) -> None:
+    model_path = make_model_file(tmp_path)
+    temp_dir = tmp_path / "tmp"
+    temp_dir.mkdir()
+
+    class FailOnSecondChunkModel:
+        speakers = ("baya",)
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def save_wav(self, *, text: str, speaker: str, sample_rate: int, audio_path: str) -> None:
+            self.calls.append(text)
+            if len(self.calls) == 2:
+                raise ValueError("сбой второй части")
+            Path(audio_path).write_bytes(make_wav(0.1, sample_rate=sample_rate))
+
+    model = FailOnSecondChunkModel()
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=lambda path: model,
+        temp_dir=str(temp_dir),
+    )
+    text = "Первое предложение для проверки склейки. " * 20
+    with pytest.raises(TTSError, match="ValueError"):
+        synth.synthesize(text)
+    assert len(model.calls) == 2
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_synthesize_mixed_wav_formats_raises_tts_error(tmp_path: Path) -> None:
+    model_path = make_model_file(tmp_path)
+
+    class FormatChangingModel:
+        speakers = ("baya",)
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def save_wav(self, *, text: str, speaker: str, sample_rate: int, audio_path: str) -> None:
+            self.calls += 1
+            rate = 48000 if self.calls == 1 else 24000
+            Path(audio_path).write_bytes(make_wav(0.1, sample_rate=rate))
+
+    synth = SileroSynthesizer(
+        model_path=str(model_path),
+        loader=lambda path: FormatChangingModel(),
+        temp_dir=str(tmp_path),
+    )
+    text = "Предложение для проверки склейки WAV. " * 15
+    with pytest.raises(TTSError, match="WAV"):
+        synth.synthesize(text)
+    assert list(p for p in tmp_path.iterdir() if p.name.startswith("aihouse-tts-")) == []
 
 
 # --- normalize_voice_text ---
