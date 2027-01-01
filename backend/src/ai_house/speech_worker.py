@@ -76,6 +76,7 @@ _CLEANUP_RETRY_SECONDS = 60.0
 _MAX_TEXT_LENGTH = 20000
 _MAX_RETRY_BACKOFF_SECONDS = 300.0
 _MICROPHONE_HEARTBEAT_FRAMES = 100  # ~8 с при кадрах 80 мс
+_MICROPHONE_STALL_SECONDS = 15.0  # нет кадров дольше — heartbeat degraded
 
 
 @dataclass(frozen=True)
@@ -217,6 +218,7 @@ class SpeechWorker:
         run_store: VoiceCommandRunStore,
         handle_text: Callable[[str], Awaitable[ConversationResult]],
         clock: Callable[[], float] | None = None,
+        monotonic: Callable[[], float] | None = None,
         debug_log: DebugLogger | None = None,
     ) -> None:
         self._settings = settings
@@ -227,6 +229,7 @@ class SpeechWorker:
         self._run_store = run_store
         self._handle_text = handle_text
         self._clock = clock or (lambda: time.time())
+        self._monotonic = monotonic or time.monotonic
         self._debug = debug_log or DebugLogger(None, "speech-worker")
         self._heartbeat_path = Path(settings.speech_heartbeat_path)
         self._last_cleanup: float | None = None
@@ -619,7 +622,6 @@ class SpeechWorker:
         outcome: CapturedSpeech | PipelineResult,
         sleep: Callable[[float], Awaitable[None]],
     ) -> None:
-        started = time.perf_counter()
         self.write_heartbeat("busy")
         if isinstance(outcome, PipelineResult):
             await self._record_microphone_result(event_id, outcome, sleep=sleep)
@@ -695,9 +697,7 @@ class SpeechWorker:
         if result is None:
             return
         if result.status == "ok":
-            await self._handle_microphone_recognized(
-                event_id, outcome, result, started, sleep=sleep
-            )
+            await self._handle_microphone_recognized(event_id, outcome, result, sleep=sleep)
             return
         await self._record_microphone_result(event_id, result, sleep=sleep)
 
@@ -706,7 +706,6 @@ class SpeechWorker:
         event_id: uuid.UUID,
         captured: CapturedSpeech,
         result: PipelineResult,
-        started: float,
         *,
         sleep: Callable[[float], Awaitable[None]],
     ) -> None:
@@ -725,8 +724,9 @@ class SpeechWorker:
                 dedup_key=f"conversation:{type(exc).__name__}",
             )
             latency = dict(result.latency_ms)
-            latency["brain_ms"] = round((time.perf_counter() - handler_started) * 1000.0, 2)
-            latency["total_ms"] = self._base_latency(started)["total_ms"]
+            brain_ms = round((time.perf_counter() - handler_started) * 1000.0, 2)
+            latency["brain_ms"] = brain_ms
+            latency["total_ms"] = round(float(result.latency_ms.get("total_ms", 0.0)) + brain_ms, 2)
             run = VoiceCommandRun(
                 id=event_id,
                 source="microphone",
@@ -746,7 +746,7 @@ class SpeechWorker:
         brain_ms = round((time.perf_counter() - handler_started) * 1000.0, 2)
         latency = dict(result.latency_ms)
         latency["brain_ms"] = brain_ms
-        latency["total_ms"] = self._base_latency(started)["total_ms"]
+        latency["total_ms"] = round(float(result.latency_ms.get("total_ms", 0.0)) + brain_ms, 2)
         answer = conversation.answer
         voice_message_id = None
         if conversation.voice is not None and conversation.voice.status == "queued":
@@ -769,6 +769,11 @@ class SpeechWorker:
         )
         await self._record_microphone_run(run, sleep=sleep)
 
+    def _microphone_heartbeat_status(self, last_frame_at: float) -> str:
+        if self._monotonic() - last_frame_at >= _MICROPHONE_STALL_SECONDS:
+            return "degraded"
+        return "ready"
+
     async def _run_microphone_forever(
         self,
         *,
@@ -783,14 +788,16 @@ class SpeechWorker:
         self.write_heartbeat("ready")
         current_epoch: int | None = None
         frames_since_heartbeat = 0
+        last_frame_at = self._monotonic()
         try:
             while stop_event is None or not stop_event.is_set():
                 frame = await microphone.get_frame(timeout=self._settings.speech_poll_seconds)
                 if frame is None:
-                    self.write_heartbeat("ready")
+                    self.write_heartbeat(self._microphone_heartbeat_status(last_frame_at))
                     frames_since_heartbeat = 0
                     await self._maybe_cleanup(self._clock())
                     continue
+                last_frame_at = self._monotonic()
                 if current_epoch is None:
                     current_epoch = frame.epoch
                 elif frame.epoch != current_epoch:
@@ -818,7 +825,7 @@ class SpeechWorker:
                     await self._handle_microphone_outcome(
                         event_id=event_id, outcome=outcome, sleep=sleep
                     )
-                    self.write_heartbeat("ready")
+                    self.write_heartbeat(self._microphone_heartbeat_status(last_frame_at))
                     frames_since_heartbeat = 0
                     await self._maybe_cleanup(self._clock())
                     continue

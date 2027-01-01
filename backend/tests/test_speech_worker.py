@@ -614,6 +614,7 @@ def make_micro_worker(
     run_store: InMemoryVoiceCommandRunStore | None = None,
     handler=None,
     settings_overrides: dict[str, object] | None = None,
+    monotonic=None,
 ):
     settings = make_settings(
         speech_heartbeat_path=str(tmp_path / "heartbeat"),
@@ -641,6 +642,7 @@ def make_micro_worker(
         run_store=store,
         handle_text=handler or default_handler,
         clock=lambda: BASE.timestamp(),
+        monotonic=monotonic,
         debug_log=debug,
     )
     return worker, store, handler_calls
@@ -673,6 +675,9 @@ def test_microphone_loop_records_ok_run_with_stable_event_id(
     assert run.transcript == "проверь слежение за домом"
     assert run.reply == "Да, слежение за домом включено."
     assert run.voice_message_id is not None
+    assert run.latency_ms["total_ms"] >= (
+        run.latency_ms["wake_ms"] + run.latency_ms["vad_ms"] + run.latency_ms["stt_ms"]
+    )
     assert microphone.started is True
     assert microphone.stopped is True
     assert segmenter.feed_calls == [make_pcm(0.08)]
@@ -711,6 +716,42 @@ def test_microphone_loop_resets_segmenter_on_new_epoch(tmp_path) -> None:
 
     asyncio.run(worker.run_forever(stop_event=stop, sleep=fake_sleep))
     assert segmenter.reset_calls == 1
+
+
+def test_microphone_loop_marks_heartbeat_degraded_without_frames(tmp_path) -> None:
+    stop = asyncio.Event()
+    now = [0.0]
+
+    class StallingMicrophone(FakeMicrophone):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.calls = 0
+
+        async def get_frame(self, timeout: float | None = None) -> MicrophoneFrame | None:
+            self.calls += 1
+            if self.calls == 1:
+                now[0] = 16.0
+                return None
+            stop.set()
+            return None
+
+    microphone = StallingMicrophone()
+    worker, store, calls = make_micro_worker(
+        tmp_path,
+        microphone=microphone,  # type: ignore[arg-type]
+        segmenter=FakeSegmenter(),
+        monotonic=lambda: now[0],
+    )
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    asyncio.run(worker.run_forever(stop_event=stop, sleep=fake_sleep))
+    assert microphone.calls == 2
+    assert calls == []
+    assert store._runs == {}
+    heartbeat = (tmp_path / "heartbeat").read_text(encoding="utf-8")
+    assert heartbeat.startswith("degraded")
 
 
 def test_microphone_no_speech_outcome_recorded_without_handler(tmp_path) -> None:

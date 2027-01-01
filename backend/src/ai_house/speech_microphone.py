@@ -16,6 +16,7 @@ import asyncio
 import logging
 import math
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
@@ -28,6 +29,8 @@ MICROPHONE_FRAME_BYTES = WAKE_FRAME_BYTES  # 80 мс PCM16 mono 16 кГц = 2560
 MICROPHONE_FRAME_MS = 80
 _READ_CHUNK_BYTES = 4096
 _TERMINATE_TIMEOUT_SECONDS = 2.0
+_DEFAULT_READ_TIMEOUT_SECONDS = 10.0
+_DEFAULT_STABLE_WINDOW_SECONDS = 30.0
 
 
 class ParecStdout(Protocol):
@@ -122,8 +125,11 @@ class MicrophoneSpeechSource:
         gain_db: float = 0.0,
         reconnect_backoff_seconds: float = 1.0,
         reconnect_max_backoff_seconds: float = 30.0,
+        read_timeout_seconds: float = _DEFAULT_READ_TIMEOUT_SECONDS,
+        stable_window_seconds: float = _DEFAULT_STABLE_WINDOW_SECONDS,
         process_factory: ProcessFactory | None = None,
         sleep: SleepFn | None = None,
+        monotonic: Callable[[], float] | None = None,
     ) -> None:
         if not source_name.strip():
             raise ValueError("source_name не может быть пустым")
@@ -135,13 +141,20 @@ class MicrophoneSpeechSource:
             raise ValueError("reconnect_max_backoff_seconds меньше начального backoff")
         if not math.isfinite(gain_db):
             raise ValueError("gain_db должен быть конечным числом")
+        if read_timeout_seconds <= 0:
+            raise ValueError("read_timeout_seconds должен быть положительным")
+        if stable_window_seconds <= 0:
+            raise ValueError("stable_window_seconds должен быть положительным")
         self._source_name = source_name
         self._buffer_seconds = buffer_seconds
         self._gain_db = gain_db
         self._reconnect_backoff_seconds = reconnect_backoff_seconds
         self._reconnect_max_backoff_seconds = reconnect_max_backoff_seconds
+        self._read_timeout_seconds = read_timeout_seconds
+        self._stable_window_seconds = stable_window_seconds
         self._process_factory = process_factory or _default_process_factory
         self._sleep = sleep
+        self._monotonic = monotonic or time.monotonic
         self._max_frames = max(1, int(buffer_seconds * 1000.0 / MICROPHONE_FRAME_MS))
         self._queue: asyncio.Queue[MicrophoneFrame] = asyncio.Queue(maxsize=self._max_frames)
         self._stop_event = asyncio.Event()
@@ -243,6 +256,7 @@ class MicrophoneSpeechSource:
             epoch = self._epoch
             self._drain_queue()
             frames_read = 0
+            first_frame_at: float | None = None
             reason = "eof"
             proc: ParecProcess | None = None
             try:
@@ -250,7 +264,14 @@ class MicrophoneSpeechSource:
                 self._proc = proc
                 buffer = bytearray()
                 while not self._stop_event.is_set():
-                    chunk = await proc.stdout.read(_READ_CHUNK_BYTES)
+                    try:
+                        chunk = await asyncio.wait_for(
+                            proc.stdout.read(_READ_CHUNK_BYTES),
+                            timeout=self._read_timeout_seconds,
+                        )
+                    except TimeoutError:
+                        reason = "timeout"
+                        break
                     if not chunk:
                         reason = "eof"
                         break
@@ -266,6 +287,7 @@ class MicrophoneSpeechSource:
                         self._queue.put_nowait(MicrophoneFrame(epoch=epoch, data=frame))
                         frames_read += 1
                         if frames_read == 1:
+                            first_frame_at = self._monotonic()
                             logger.info(
                                 "Захват с микрофона подключён (источник %s, кадр %s мс)",
                                 self._source_name,
@@ -282,18 +304,19 @@ class MicrophoneSpeechSource:
                 self._drain_queue()
             if self._stop_event.is_set():
                 break
-            if frames_read > 0:
-                delay = self._reconnect_backoff_seconds
-                backoff = min(
-                    self._reconnect_backoff_seconds * 2.0,
-                    self._reconnect_max_backoff_seconds,
-                )
-            else:
-                delay = backoff
-                backoff = min(backoff * 2.0, self._reconnect_max_backoff_seconds)
+            returncode = proc.returncode if proc is not None else None
+            stable = (
+                first_frame_at is not None
+                and (self._monotonic() - first_frame_at) >= self._stable_window_seconds
+            )
+            if stable:
+                backoff = self._reconnect_backoff_seconds
+            delay = backoff
+            backoff = min(backoff * 2.0, self._reconnect_max_backoff_seconds)
             logger.warning(
-                "Поток с микрофона прерван (%s), переподключение через %.1f с",
+                "Поток с микрофона прерван (%s, returncode=%s), переподключение через %.1f с",
                 reason,
+                returncode,
                 delay,
             )
             await self._sleep_or_stop(delay)

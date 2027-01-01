@@ -291,3 +291,171 @@ def test_stop_terminates_running_process() -> None:
         assert source._task is None  # type: ignore[attr-defined]
 
     asyncio.run(scenario())
+
+
+def test_read_stall_without_eof_reconnects() -> None:
+    async def scenario() -> None:
+        commands: list[list[str]] = []
+        first_proc = FakeProcess([], block_after=True)
+        second_frame = frame(0x71)
+        processes = [first_proc, FakeProcess([second_frame], block_after=True)]
+        delays: list[float] = []
+        sleep_started = asyncio.Event()
+        allow_reconnect = asyncio.Event()
+
+        async def factory(cmd: list[str]) -> FakeProcess:
+            commands.append(cmd)
+            if processes:
+                return processes.pop(0)
+            return FakeProcess([], block_after=True)
+
+        async def fake_sleep(delay: float) -> None:
+            delays.append(delay)
+            sleep_started.set()
+            await allow_reconnect.wait()
+
+        source = MicrophoneSpeechSource(
+            SOURCE_NAME,
+            read_timeout_seconds=0.05,
+            reconnect_backoff_seconds=1.0,
+            process_factory=factory,
+            sleep=fake_sleep,
+        )
+        await source.start()
+        try:
+            await asyncio.wait_for(sleep_started.wait(), timeout=2.0)
+            assert first_proc.terminated >= 1
+            assert delays == [1.0]
+            allow_reconnect.set()
+            item = await source.get_frame(timeout=2.0)
+            assert item is not None
+            assert item.epoch == 2
+            assert item.data == second_frame
+        finally:
+            allow_reconnect.set()
+            await source.stop()
+        assert len(commands) >= 2
+
+    asyncio.run(scenario())
+
+
+def test_reconnect_log_includes_parec_returncode(caplog) -> None:
+    async def scenario() -> None:
+        proc = FakeProcess([], block_after=False)
+        proc.returncode = 1
+        sleep_started = asyncio.Event()
+        allow_sleep = asyncio.Event()
+        delays: list[float] = []
+
+        async def factory(_cmd: list[str]) -> FakeProcess:
+            return proc
+
+        async def fake_sleep(delay: float) -> None:
+            delays.append(delay)
+            sleep_started.set()
+            await allow_sleep.wait()
+
+        source = MicrophoneSpeechSource(SOURCE_NAME, process_factory=factory, sleep=fake_sleep)
+        await source.start()
+        try:
+            await asyncio.wait_for(sleep_started.wait(), timeout=2.0)
+            assert delays == [1.0]
+        finally:
+            allow_sleep.set()
+            await source.stop()
+
+    with caplog.at_level("WARNING", logger="ai_house.speech_microphone"):
+        asyncio.run(scenario())
+    assert "returncode=1" in caplog.text
+
+
+def test_backoff_grows_without_stable_window() -> None:
+    async def scenario() -> None:
+        now = [0.0]
+        delays: list[float] = []
+        commands: list[list[str]] = []
+        proc_short = FakeProcess([frame(0x11)], block_after=False)
+        blocking = FakeProcess([], block_after=True)
+
+        async def factory(cmd: list[str]) -> FakeProcess:
+            commands.append(cmd)
+            call = len(commands)
+            if call == 1:
+                raise FileNotFoundError("parec")
+            if call == 2:
+                return proc_short
+            return blocking
+
+        async def fake_sleep(delay: float) -> None:
+            delays.append(delay)
+
+        source = MicrophoneSpeechSource(
+            SOURCE_NAME,
+            reconnect_backoff_seconds=1.0,
+            reconnect_max_backoff_seconds=8.0,
+            stable_window_seconds=30.0,
+            process_factory=factory,
+            sleep=fake_sleep,
+            monotonic=lambda: now[0],
+        )
+        await source.start()
+        try:
+            for _ in range(100):
+                if len(delays) >= 2:
+                    break
+                await asyncio.sleep(0.01)
+            assert delays[:2] == [1.0, 2.0]
+        finally:
+            await source.stop()
+
+    asyncio.run(scenario())
+
+
+def test_backoff_resets_only_after_stable_window() -> None:
+    async def scenario() -> None:
+        now = [0.0]
+        delays: list[float] = []
+        commands: list[list[str]] = []
+        allow_eof = asyncio.Event()
+        proc_stable = FakeProcess([frame(0x21)], block_after=False, eof_after=allow_eof)
+        blocking = FakeProcess([], block_after=True)
+
+        async def factory(cmd: list[str]) -> FakeProcess:
+            commands.append(cmd)
+            call = len(commands)
+            if call == 1:
+                raise FileNotFoundError("parec")
+            if call == 2:
+                return proc_stable
+            return blocking
+
+        async def fake_sleep(delay: float) -> None:
+            delays.append(delay)
+
+        source = MicrophoneSpeechSource(
+            SOURCE_NAME,
+            reconnect_backoff_seconds=1.0,
+            reconnect_max_backoff_seconds=8.0,
+            stable_window_seconds=30.0,
+            process_factory=factory,
+            sleep=fake_sleep,
+            monotonic=lambda: now[0],
+        )
+        await source.start()
+        try:
+            item = await source.get_frame(timeout=2.0)
+            assert item is not None
+            assert item.data == frame(0x21)
+            now[0] = 31.0
+            allow_eof.set()
+            for _ in range(100):
+                if len(delays) >= 2:
+                    break
+                await asyncio.sleep(0.01)
+            # После стабильного окна (≥30 с) backoff сброшен: задержка initial, не 2*initial.
+            assert delays[:2] == [1.0, 1.0]
+        finally:
+            allow_eof.set()
+            await source.stop()
+
+    asyncio.run(scenario())

@@ -292,7 +292,11 @@ main-поток `living_room` (`subtype=0`, detect 1280×720), встроенн�
   контейнера (проверено `pactl info`/`parec`). Деплой 01.01.2027: пересобран/пересоздан только
   `speech-worker` (`running/healthy`, restarts=0, heartbeat `ready`, RAM 453,3 MiB / 1 GiB,
   `pactl list source-outputs` — `ai-house-speech-worker` на `ME6S`, smoke-RMS −72,45 dBFS / пик
-  −62,01 dBFS, БД/состояния не менялись). Откат: `SPEECH_AUDIO_SOURCE=inbox` + пересоздание
+  −62,01 dBFS, БД/состояния не менялись). Исправления ревью передеплоены 01.01.2027 (бэкап
+  `pre-micfix-20270101T121036Z`): `speech-worker` healthy, heartbeats `ready`/`degraded` (healthcheck
+  учитывает статус), `audio_duration_seconds`/`wake_ms`/`total_ms` без фона тишины, таймаут чтения
+  `parec` 10 с, backoff сбрасывается после стабильного окна ≥30 с, в логе `returncode`; тесты
+  1277 passed / 22 skipped. Откат: `SPEECH_AUDIO_SOURCE=inbox` + пересоздание
   `speech-worker` (порядок — `docs/deployment.md`, раздел 0.6). Живой wake word/фраза и
   воспроизведение ответа не проверялись.
 

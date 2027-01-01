@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Literal
 
@@ -26,6 +27,9 @@ from ai_house.wake_word import WAKE_FRAME_BYTES, WakeWordDetector
 
 SpeechStatus = Literal["ok", "no_wake", "no_speech", "empty_transcript"]
 _BYTES_PER_SAMPLE = 2
+# Окно wake-поиска openWakeWord (~16 кадров по 80 мс): время обработки
+# ограничиваем этим окном, чтобы не копить фон долгой тишины в wake_ms.
+_WAKE_METRIC_WINDOW_FRAMES = 16
 
 
 class SpeechPipelineBusyError(Exception):
@@ -180,8 +184,9 @@ class StreamingSpeechSegmenter:
         self._listening = True
         self._wake_score: float | None = None
         self._wake_ms = 0.0
+        self._wake_frame_ms: deque[float] = deque(maxlen=_WAKE_METRIC_WINDOW_FRAMES)
         self._vad_ms = 0.0
-        self._input_bytes = 0
+        self._window_bytes = 0
         self._speech_started = False
         self._speech_ms = 0.0
         self._silence_ms = 0.0
@@ -198,8 +203,9 @@ class StreamingSpeechSegmenter:
         self._listening = True
         self._wake_score = None
         self._wake_ms = 0.0
+        self._wake_frame_ms.clear()
         self._vad_ms = 0.0
-        self._input_bytes = 0
+        self._window_bytes = 0
         self._speech_started = False
         self._speech_ms = 0.0
         self._silence_ms = 0.0
@@ -224,15 +230,18 @@ class StreamingSpeechSegmenter:
         while len(self._pending) >= WAKE_FRAME_BYTES:
             frame = bytes(self._pending[:WAKE_FRAME_BYTES])
             del self._pending[:WAKE_FRAME_BYTES]
-            self._input_bytes += len(frame)
             started = time.perf_counter()
             score = self._wake.process_frame(frame)
-            self._wake_ms += (time.perf_counter() - started) * 1000.0
+            frame_ms = (time.perf_counter() - started) * 1000.0
+            self._wake_frame_ms.append(frame_ms)
             if score < self._wake_threshold:
                 continue
             self._wake_score = round(score, 6)
+            # Время wake — только последнее окно поиска (не вся тишина с reset()).
+            self._wake_ms = sum(self._wake_frame_ms)
             self._listening = False
             self._vad.reset()
+            self._window_bytes = 0
             self._speech_started = False
             self._speech_ms = 0.0
             self._silence_ms = 0.0
@@ -246,7 +255,7 @@ class StreamingSpeechSegmenter:
         while len(self._pending) >= VAD_FRAME_BYTES:
             frame = bytes(self._pending[:VAD_FRAME_BYTES])
             del self._pending[:VAD_FRAME_BYTES]
-            self._input_bytes += len(frame)
+            self._window_bytes += len(frame)
             started = time.perf_counter()
             score = self._vad.score(frame)
             self._vad_ms += (time.perf_counter() - started) * 1000.0
@@ -285,18 +294,22 @@ class StreamingSpeechSegmenter:
         wake_score = self._wake_score if self._wake_score is not None else 0.0
         wake_ms = round(self._wake_ms, 2)
         vad_ms = round(self._vad_ms, 2)
-        input_duration = round(self._input_bytes / (_BYTES_PER_SAMPLE * TARGET_SAMPLE_RATE), 3)
         if self._speech_started and self._speech_ms >= self._min_speech_ms:
             command_audio = bytes(self._captured[: self._max_command_bytes])
+            command_duration = round(pcm_duration_seconds(command_audio), 3)
+            # Окно команды после wake (включая preroll), а не вся тишина прослушивания.
+            input_duration = command_duration
             outcome: CapturedSpeech | PipelineResult = CapturedSpeech(
                 pcm=command_audio,
                 wake_score=wake_score,
                 wake_ms=wake_ms,
                 vad_ms=vad_ms,
                 input_duration_seconds=input_duration,
-                command_duration_seconds=round(pcm_duration_seconds(command_audio), 3),
+                command_duration_seconds=command_duration,
             )
         else:
+            window_bytes = min(self._window_bytes, self._max_command_bytes)
+            input_duration = round(window_bytes / (_BYTES_PER_SAMPLE * TARGET_SAMPLE_RATE), 3)
             outcome = PipelineResult(
                 status="no_speech",
                 transcript=None,

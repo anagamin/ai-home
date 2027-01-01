@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from speech_test_utils import FakeStt, FakeVad, FakeWakeWord, make_pcm
 
+import ai_house.speech_pipeline as speech_pipeline_module
 from ai_house.audio_io import InvalidAudioError
 from ai_house.speech_pipeline import (
     CapturedSpeech,
@@ -256,3 +257,54 @@ def test_pipeline_transcribe_captured_uses_stt_and_normalizes_text() -> None:
     assert result.latency_ms["wake_ms"] == 12.0
     assert result.latency_ms["vad_ms"] == 34.0
     assert stt.calls == [captured.pcm]
+
+
+def test_long_silence_does_not_inflate_command_metrics(monkeypatch) -> None:
+    ticks = [0.0]
+
+    def fake_perf_counter() -> float:
+        ticks[0] += 0.002
+        return ticks[0]
+
+    monkeypatch.setattr(speech_pipeline_module.time, "perf_counter", fake_perf_counter)
+    scores = [0.9] * 8 + [0.0] * 40
+    pcm = make_pcm(10.0)
+    segmenter, _, _, _ = make_segmenter(
+        wake=FakeWakeWord(trigger_on=101, trigger_score=0.9),
+        vad=FakeVad(scores),
+        stt=FakeStt("ок"),
+        min_speech_ms=100,
+    )
+    outcomes = feed_frames(segmenter, pcm)
+    assert len(outcomes) == 1
+    captured = outcomes[0]
+    assert isinstance(captured, CapturedSpeech)
+    # audio_duration_seconds — окно захваченной команды, а не 8 с тишины до wake.
+    assert captured.input_duration_seconds == pytest.approx(len(captured.pcm) / 32000, abs=0.001)
+    assert captured.input_duration_seconds < 2.0
+    # wake_ms — последнее окно поиска (≤16 кадров по ~2 мс), не копится фон.
+    assert captured.wake_ms <= 40.0
+
+
+def test_long_silence_no_speech_metrics_bounded(monkeypatch) -> None:
+    ticks = [0.0]
+
+    def fake_perf_counter() -> float:
+        ticks[0] += 0.002
+        return ticks[0]
+
+    monkeypatch.setattr(speech_pipeline_module.time, "perf_counter", fake_perf_counter)
+    pcm = make_pcm(9.2)
+    segmenter, _, _, _ = make_segmenter(
+        wake=FakeWakeWord(trigger_on=101, trigger_score=0.9),
+        vad=FakeVad(default=0.0),
+        stt=FakeStt(),
+        max_command_seconds=1.0,
+    )
+    outcomes = feed_frames(segmenter, pcm)
+    assert len(outcomes) == 1
+    result = outcomes[0]
+    assert isinstance(result, PipelineResult)
+    assert result.status == "no_speech"
+    assert result.input_duration_seconds == pytest.approx(1.0, abs=0.05)
+    assert result.latency_ms["wake_ms"] <= 40.0
