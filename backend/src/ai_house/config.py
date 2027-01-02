@@ -257,6 +257,11 @@ _MIN_EGG_PHOTO_MAX_ATTEMPTS = 1
 _MAX_EGG_PHOTO_MAX_ATTEMPTS = 1000
 _DEFAULT_EGG_PHOTO_DIR = "/srv/ai-house/data/eggs"
 _MAX_EGG_VISION_PROMPT_LENGTH = 4000
+# Прямоугольник зоны nest камеры coop относительно кадра 0..1 (x1,y1,x2,y2).
+_DEFAULT_EGG_VISION_CROP = (0.41, 0.21, 0.82, 0.93)
+_DEFAULT_EGG_VISION_MAX_SIDE = 1024
+_MIN_EGG_VISION_MAX_SIDE = 128
+_MAX_EGG_VISION_MAX_SIDE = 4096
 
 
 class SettingsError(ValueError):
@@ -412,6 +417,8 @@ class Settings:
     egg_photo_max_attempts: int = _DEFAULT_EGG_PHOTO_MAX_ATTEMPTS
     egg_photo_dir: str = _DEFAULT_EGG_PHOTO_DIR
     egg_vision_prompt: str = ""
+    egg_vision_crop: tuple[float, float, float, float] | None = _DEFAULT_EGG_VISION_CROP
+    egg_vision_max_side: int = _DEFAULT_EGG_VISION_MAX_SIDE
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -1094,6 +1101,17 @@ class Settings:
             "EGG_VISION_PROMPT",
             _MAX_EGG_VISION_PROMPT_LENGTH,
         )
+        if "EGG_VISION_CROP" in source:
+            egg_vision_crop = _parse_vision_crop(source["EGG_VISION_CROP"])
+        else:
+            egg_vision_crop = _DEFAULT_EGG_VISION_CROP
+        egg_vision_max_side = _parse_int_range(
+            source.get("EGG_VISION_MAX_SIDE", ""),
+            _DEFAULT_EGG_VISION_MAX_SIDE,
+            "EGG_VISION_MAX_SIDE",
+            _MIN_EGG_VISION_MAX_SIDE,
+            _MAX_EGG_VISION_MAX_SIDE,
+        )
         if egg_tracker_enabled and egg_camera not in cloud_vision_cameras:
             raise SettingsError(
                 "EGG_CAMERA должна входить в CLOUD_VISION_CAMERAS при EGG_TRACKER_ENABLED=true"
@@ -1224,6 +1242,8 @@ class Settings:
             egg_photo_max_attempts=egg_photo_max_attempts,
             egg_photo_dir=egg_photo_dir,
             egg_vision_prompt=egg_vision_prompt,
+            egg_vision_crop=egg_vision_crop,
+            egg_vision_max_side=egg_vision_max_side,
         )
 
 
@@ -1301,6 +1321,39 @@ def _parse_prompt_text(raw: str, name: str, max_length: int) -> str:
     if len(value) > max_length:
         raise SettingsError(f"{name}: не более {max_length} символов")
     return value
+
+
+def _parse_vision_crop(raw: str) -> tuple[float, float, float, float] | None:
+    """Относительный прямоугольник кропа x1,y1,x2,y2 (доли 0..1); пусто — None."""
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    parts = [part.strip() for part in stripped.split(",")]
+    if len(parts) != 4:
+        raise SettingsError("EGG_VISION_CROP: нужно 4 числа x1,y1,x2,y2 через запятую")
+    coords: list[float] = []
+    for part in parts:
+        try:
+            value = float(part)
+        except ValueError as exc:
+            raise SettingsError("EGG_VISION_CROP: нужно 4 числа x1,y1,x2,y2 через запятую") from exc
+        if not math.isfinite(value):
+            raise SettingsError("EGG_VISION_CROP: координаты должны быть конечными числами")
+        if not 0.0 <= value <= 1.0:
+            raise SettingsError("EGG_VISION_CROP: координаты должны быть в диапазоне 0..1")
+        coords.append(value)
+    x1, y1, x2, y2 = coords
+    if x2 <= x1 or y2 <= y1:
+        raise SettingsError("EGG_VISION_CROP: требуется x1 < x2 и y1 < y2")
+    # Локальный импорт: config -> egg_vision_image -> image_crop -> scenarios -> db -> config.
+    from ai_house.egg_vision_image import MIN_VISION_CROP_SIDE
+
+    if x2 - x1 < MIN_VISION_CROP_SIDE or y2 - y1 < MIN_VISION_CROP_SIDE:
+        raise SettingsError(
+            f"EGG_VISION_CROP: область слишком мала (минимум {MIN_VISION_CROP_SIDE} "
+            "по каждой стороне)"
+        )
+    return (x1, y1, x2, y2)
 
 
 def _parse_system_prompt_extra(raw: str) -> str:

@@ -876,6 +876,22 @@ def test_egg_tracker_defaults() -> None:
     assert settings.egg_photo_max_attempts == 10
     assert settings.egg_photo_dir == "/srv/ai-house/data/eggs"
     assert settings.egg_vision_prompt == ""
+    assert settings.egg_vision_crop == (0.41, 0.21, 0.82, 0.93)
+    assert settings.egg_vision_max_side == 1024
+
+
+def test_egg_vision_crop_empty_disables_crop() -> None:
+    assert settings_from({"EGG_VISION_CROP": ""}).egg_vision_crop is None
+    assert settings_from({"EGG_VISION_CROP": "   "}).egg_vision_crop is None
+    assert settings_from({"EGG_VISION_MAX_SIDE": " "}).egg_vision_max_side == 1024
+    assert settings_from({"EGG_VISION_CROP": "0.1,0.2,0.6,0.8"}).egg_vision_crop == (
+        0.1,
+        0.2,
+        0.6,
+        0.8,
+    )
+    assert settings_from({"EGG_VISION_MAX_SIDE": "128"}).egg_vision_max_side == 128
+    assert settings_from({"EGG_VISION_MAX_SIDE": "4096"}).egg_vision_max_side == 4096
 
 
 def test_egg_tracker_custom_values() -> None:
@@ -896,6 +912,8 @@ def test_egg_tracker_custom_values() -> None:
             "EGG_PHOTO_MAX_ATTEMPTS": "4",
             "EGG_PHOTO_DIR": "/tmp/eggs",
             "EGG_VISION_PROMPT": "  Первая строка\nВторая\tстрока  ",
+            "EGG_VISION_CROP": " 0.1, 0.2, 0.6, 0.8 ",
+            "EGG_VISION_MAX_SIDE": "512",
         }
     )
     assert settings.egg_tracker_enabled is True
@@ -911,6 +929,8 @@ def test_egg_tracker_custom_values() -> None:
     assert settings.egg_photo_max_attempts == 4
     assert settings.egg_photo_dir == "/tmp/eggs"
     assert settings.egg_vision_prompt == "Первая строка\nВторая\tстрока"
+    assert settings.egg_vision_crop == (0.1, 0.2, 0.6, 0.8)
+    assert settings.egg_vision_max_side == 512
     assert settings_from({"EGG_NIGHT_RECOUNT_HOUR": "23"}).egg_night_recount_hour == 23
 
 
@@ -943,6 +963,21 @@ def test_egg_tracker_validation() -> None:
         ("EGG_PHOTO_MAX_ATTEMPTS", "abc"),
         ("EGG_PHOTO_DIR", "relative/path"),
         ("EGG_PHOTO_DIR", "/path with space"),
+        ("EGG_VISION_CROP", "0.1,0.2,0.6"),
+        ("EGG_VISION_CROP", "0.1,0.2,0.6,0.8,0.9"),
+        ("EGG_VISION_CROP", "a,0.2,0.6,0.8"),
+        ("EGG_VISION_CROP", "0.1,0.2,nan,0.8"),
+        ("EGG_VISION_CROP", "0.1,0.2,inf,0.8"),
+        ("EGG_VISION_CROP", "-0.1,0.2,0.6,0.8"),
+        ("EGG_VISION_CROP", "0.1,0.2,1.1,0.8"),
+        ("EGG_VISION_CROP", "0.6,0.2,0.5,0.8"),
+        ("EGG_VISION_CROP", "0.1,0.8,0.6,0.8"),
+        ("EGG_VISION_CROP", "0.1,0.2,0.12,0.8"),
+        ("EGG_VISION_CROP", "0.1,0.2,0.6,0.23"),
+        ("EGG_VISION_MAX_SIDE", "127"),
+        ("EGG_VISION_MAX_SIDE", "4097"),
+        ("EGG_VISION_MAX_SIDE", "abc"),
+        ("EGG_VISION_MAX_SIDE", "0"),
     ):
         with pytest.raises(SettingsError, match=name):
             settings_from({name: raw})
@@ -978,6 +1013,8 @@ def test_env_example_is_valid_for_webchat_vision_and_migrate() -> None:
     assert env["VOICE_CHAT_MAX_TEXT_LENGTH"] == "1000"
     assert env["EGG_TRACKER_ENABLED"] == "false"
     assert env["EGG_PHOTO_MAX_ATTEMPTS"] == "10"
+    assert env["EGG_VISION_CROP"] == "0.41,0.21,0.82,0.93"
+    assert env["EGG_VISION_MAX_SIDE"] == "1024"
     settings = Settings.from_env(env)
     assert settings.egg_tracker_enabled is False
     assert settings.egg_camera == "coop"
@@ -985,6 +1022,8 @@ def test_env_example_is_valid_for_webchat_vision_and_migrate() -> None:
     assert settings.egg_photo_max_attempts == 10
     assert settings.egg_photo_dir == "/srv/ai-house/data/eggs"
     assert settings.egg_vision_prompt == ""
+    assert settings.egg_vision_crop == (0.41, 0.21, 0.82, 0.93)
+    assert settings.egg_vision_max_side == 1024
     assert settings.voice_notify_enabled is False
     assert settings.voice_agent_token == ""
     assert settings.voice_bluetooth_mac == ""

@@ -27,6 +27,7 @@ from ai_house.egg_tracker import (
     classify_count,
     parse_egg_vision_result,
 )
+from ai_house.egg_vision_image import prepare_vision_jpeg
 from ai_house.eggs import InMemoryEggStore
 from ai_house.frigate import (
     CameraFrame,
@@ -35,6 +36,7 @@ from ai_house.frigate import (
     FrigateResponseError,
     FrigateUnavailableError,
 )
+from ai_house.image_crop import CropError
 from ai_house.llm import AIUnavailableError
 
 
@@ -667,6 +669,125 @@ def test_worker_webp_latest_normalized_to_jpeg(tmp_path) -> None:
     asyncio.run(scenario())
 
 
+def test_worker_vision_gets_nest_crop_and_resize_while_photo_is_full_frame(tmp_path) -> None:
+    env = _make_env(tmp_path, egg_vision_max_side=128)
+    image = Image.new("RGB", (1280, 720), (200, 20, 20))
+    image.paste((20, 180, 20), (600, 200, 900, 600))
+    output = io.BytesIO()
+    image.save(output, format="JPEG", quality=95)
+    full_frame = output.getvalue()
+    env.frigate.latest_responses = [_frame(full_frame)]
+    env.ai.replies.append(_reply(0))
+
+    async def scenario() -> None:
+        await env.worker.run_once()
+        assert len(env.ai.calls) == 1
+        vision_image = env.ai.calls[0][0]
+        assert vision_image[:2] == b"\xff\xd8"
+        with Image.open(io.BytesIO(vision_image)) as cropped:
+            assert cropped.format == "JPEG"
+            # Кроп 0.41..0.82 x 0.21..0.93 кадра 1280x720 → 526x519, ресайз до 128x126.
+            assert cropped.size == (128, 126)
+            r, g, b = cropped.convert("RGB").getpixel((64, 63))
+            assert g > 140 and r < 80 and b < 80
+        count = next(iter(env.store._counts.values()))
+        assert count.status == "accepted"
+        assert count.photo_file == f"count_{count.id}.jpg"
+        saved = env.photos.read(count.photo_file)
+        assert saved == full_frame
+        with Image.open(io.BytesIO(saved)) as full:
+            assert full.size == (1280, 720)
+
+    asyncio.run(scenario())
+
+
+def test_worker_vision_empty_crop_sends_full_frame_resized(tmp_path) -> None:
+    env = _make_env(tmp_path, egg_vision_crop=None, egg_vision_max_side=128)
+    full_frame = _image_bytes_large()
+    env.frigate.latest_responses = [_frame(full_frame)]
+    env.ai.replies.append(_reply(0))
+
+    async def scenario() -> None:
+        await env.worker.run_once()
+        assert len(env.ai.calls) == 1
+        with Image.open(io.BytesIO(env.ai.calls[0][0])) as vision_image:
+            assert vision_image.size == (128, 72)
+        count = next(iter(env.store._counts.values()))
+        assert count.photo_file is not None
+        assert env.photos.read(count.photo_file) == full_frame
+
+    asyncio.run(scenario())
+
+
+def _image_bytes_large() -> bytes:
+    image = Image.new("RGB", (1280, 720), (60, 90, 120))
+    output = io.BytesIO()
+    image.save(output, format="JPEG", quality=95)
+    return output.getvalue()
+
+
+def test_worker_vision_prepare_error_fails_attempt_without_ai_call(tmp_path) -> None:
+    # Невалидный кроп (x1 > x2) защищает helper даже при обходе валидации Settings.
+    env = _make_env(tmp_path, egg_vision_crop=(0.6, 0.2, 0.4, 0.8))
+
+    async def scenario() -> None:
+        env.ai.replies.append(_reply(0))
+        await env.worker.run_once()
+        assert env.ai.calls == []
+        count = next(iter(env.store._counts.values()))
+        assert count.status == "ignored"
+        assert count.outcome == "unknown"
+        assert count.photo_file is None
+        assert count.error and "некорректный кадр" in count.error
+        state = await env.store.get_state()
+        assert state.initialized is False
+        assert state.current_eggs == 0
+        assert state.dirty is True
+        assert state.next_count_at == env.clock.dt + timedelta(seconds=300)
+        assert list(env.photos.root.iterdir()) == []
+
+    asyncio.run(scenario())
+
+
+def test_worker_verification_vision_prepare_error_fails_second_attempt(
+    tmp_path, monkeypatch
+) -> None:
+    env = _make_env(tmp_path)
+    calls = {"n": 0}
+    real_prepare = prepare_vision_jpeg
+
+    def flaky_prepare(image_bytes, crop, *, max_side):
+        calls["n"] += 1
+        if calls["n"] == 3:  # bootstrap (1), первая проверка роста (2), вторая проверка (3)
+            raise CropError("битый кадр")
+        return real_prepare(image_bytes, crop, max_side=max_side)
+
+    monkeypatch.setattr("ai_house.egg_tracker.prepare_vision_jpeg", flaky_prepare)
+
+    async def scenario() -> None:
+        await _bootstrap(env, eggs=2)
+        env.clock.advance(600)
+        _add_completed_nest_event(env, "evt-verify-prepare-error")
+        env.ai.replies.append(_reply(4, 0.9))
+        await env.worker.run_once()
+        # bootstrap + первая проверка роста; вторая не дошла до AI из-за ошибки подготовки.
+        assert len(env.ai.calls) == 2
+        counts = sorted(env.store._counts.values(), key=lambda c: c.counted_at)
+        first, second = counts[1], counts[2]
+        assert first.status == "ignored"
+        assert first.verification_of is None
+        assert second.status == "ignored"
+        assert second.outcome == "unknown"
+        assert second.verification_of == first.id
+        assert second.photo_file is None
+        assert second.error and "некорректный кадр" in second.error
+        state = await env.store.get_state()
+        assert state.current_eggs == 2
+        assert state.pending_count_id is None
+
+    asyncio.run(scenario())
+
+
 def test_worker_hen_occluded_ignored_with_backoff(tmp_path) -> None:
     env = _make_env(tmp_path)
 
@@ -980,8 +1101,20 @@ def test_worker_growth_two_calls_agree_lay(tmp_path) -> None:
         env.ai.replies.extend([_reply(4, 0.9), _reply(4, 0.85)])
         await env.worker.run_once()
         assert len(env.ai.calls) == 3  # bootstrap + 2 проверки роста
-        assert env.ai.calls[1][0] == frame1.data
-        assert env.ai.calls[2][0] == frame2.data
+        expected1 = prepare_vision_jpeg(
+            frame1.data,
+            env.settings.egg_vision_crop,
+            max_side=env.settings.egg_vision_max_side,
+        )
+        expected2 = prepare_vision_jpeg(
+            frame2.data,
+            env.settings.egg_vision_crop,
+            max_side=env.settings.egg_vision_max_side,
+        )
+        assert env.ai.calls[1][0] == expected1
+        assert env.ai.calls[2][0] == expected2
+        assert env.ai.calls[1][0] != frame1.data
+        assert env.ai.calls[2][0] != frame2.data
         counts = sorted(env.store._counts.values(), key=lambda c: c.counted_at)
         assert len(counts) == 3
         first, second = counts[1], counts[2]
@@ -992,6 +1125,10 @@ def test_worker_growth_two_calls_agree_lay(tmp_path) -> None:
         assert second.verification_of == first.id
         assert second.delta == 2
         assert second.photo_file == f"count_{second.id}.jpg"
+        # Для UI сохранены полные нормализованные кадры обеих попыток.
+        assert first.photo_file is not None
+        assert env.photos.read(first.photo_file) == frame1.data
+        assert env.photos.read(second.photo_file) == frame2.data
         state = await env.store.get_state()
         assert state.current_eggs == 4
         assert state.laid_today == 2

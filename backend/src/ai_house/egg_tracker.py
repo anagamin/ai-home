@@ -31,6 +31,7 @@ from ai_house.egg_photos import (
     make_photo_name,
     normalize_jpeg,
 )
+from ai_house.egg_vision_image import prepare_vision_jpeg
 from ai_house.eggs import (
     CoopEggCount,
     CoopEggState,
@@ -562,6 +563,26 @@ class EggTrackerWorker:
         question = build_egg_vision_question(prompt)
         return await self._ai.analyze_image(jpeg, "image/jpeg", question)
 
+    async def _prepare_vision_frame(
+        self, claim: CoopEggCount, now: datetime, jpeg: bytes
+    ) -> bytes | None:
+        """Готовит кадр для vision (кроп зоны + ресайз); ошибка — fail attempt."""
+        try:
+            return await asyncio.to_thread(
+                prepare_vision_jpeg,
+                jpeg,
+                self._settings.egg_vision_crop,
+                max_side=self._settings.egg_vision_max_side,
+            )
+        except (CropError, ValueError, OSError) as exc:
+            await self._fail_attempt(
+                claim,
+                now,
+                f"некорректный кадр: {type(exc).__name__}",
+                error_type=type(exc).__name__,
+            )
+            return None
+
     async def _finalize_night_if_due(self) -> None:
         after = self._now_dt()
         local = after.astimezone(self._tz)
@@ -678,9 +699,12 @@ class EggTrackerWorker:
                 error_type=type(exc).__name__,
             )
             return
+        vision_jpeg = await self._prepare_vision_frame(claim, now, jpeg)
+        if vision_jpeg is None:
+            return
         count_photo = await self._save_count_photo(claim.id, jpeg)
         try:
-            raw = await self._vision_call(jpeg)
+            raw = await self._vision_call(vision_jpeg)
         except (AIError, TimeoutError) as exc:
             await self._fail_attempt(
                 claim,
@@ -858,9 +882,12 @@ class EggTrackerWorker:
                 error_type=type(exc).__name__,
             )
             return
+        vision_jpeg2 = await self._prepare_vision_frame(verification, now, jpeg2)
+        if vision_jpeg2 is None:
+            return
         count_photo2 = await self._save_count_photo(verification.id, jpeg2)
         try:
-            raw2 = await self._vision_call(jpeg2)
+            raw2 = await self._vision_call(vision_jpeg2)
         except Exception as exc:
             await self._fail_attempt(
                 verification,

@@ -377,6 +377,7 @@ Frigate-notifier (имена по постановке этапа; актуал�
 - `EGG_MIN_CONFIDENCE` (`0.7`, 0..1), `EGG_MAX_VISION_CALLS_PER_HOUR` (`20`, 1..1000)
 - `EGG_IDLE_COUNT_HOURS` (`6`, >0), `EGG_NIGHT_RECOUNT_HOUR` (`23`, 0..23)
 - `EGG_RETENTION_DAYS` (`30`, 1..365), `EGG_PHOTO_MAX_ATTEMPTS` (`10`, 1..1000), `EGG_PHOTO_DIR` (`/srv/ai-house/data/eggs`), `EGG_VISION_PROMPT` (пусто — встроенный промпт, ≤4000 символов)
+- `EGG_VISION_CROP` (`0.41,0.21,0.82,0.93` — bbox зоны nest, доли 0..1; пусто — полный кадр), `EGG_VISION_MAX_SIDE` (`1024`, 128..4096 — большая сторона vision-кадра, без увеличения)
 
 Для vision-проверки дополнительно используются `CLOUD_VISION_CAMERAS` (allowlist камер)
 и `LLM_API_KEY`/`LLM_*`; для доставки — `TELEGRAM_BOT_TOKEN` и `TELEGRAM_ALLOWED_USER_IDS`.
