@@ -77,6 +77,30 @@ def test_index_page_coop_markup() -> None:
     assert "buildCoopVisitNode" in visits_render.group(0)
     assert "formatApiError(" in html
     assert ".coop-pending.hidden" in html
+    # Попап просмотра фото: разметка, стили и обработчики.
+    assert (
+        '<div id="coop-photo-viewer" class="coop-photo-viewer hidden" '
+        'role="dialog" aria-modal="true" aria-label="Просмотр фото">' in html
+    )
+    assert '<img id="coop-photo-viewer-image" class="coop-photo-viewer-image" alt="">' in html
+    assert 'id="coop-photo-viewer-close"' in html
+    assert 'aria-label="Закрыть">×</button>' in html
+    assert ".coop-photo-viewer.hidden { display: none; }" in html
+    assert "position: fixed;" in html
+    assert "max-width: 95vw;" in html
+    assert "max-height: 92vh;" in html
+    assert "object-fit: contain;" in html
+    assert ".coop-thumb, .coop-pending-photo { cursor: pointer; }" in html
+    assert "function openCoopPhoto(src, altText)" in html
+    assert "function closeCoopPhoto()" in html
+    assert "function makeCoopPhotoClickable(img)" in html
+    assert html.count("makeCoopPhotoClickable(img);") == 3
+    assert "img.tabIndex = 0;" in html
+    assert 'img.setAttribute("role", "button");' in html
+    assert '"Открыть фото в полном размере"' in html
+    assert 'event.key === "Enter"' in html
+    assert '"Escape"' in html
+    assert "coopPhotoViewerClose.addEventListener" in html
 
 
 def test_coop_ui_logic_js() -> None:

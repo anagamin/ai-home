@@ -575,7 +575,41 @@
     flex-shrink: 0;
     display: block;
   }
+  .coop-thumb, .coop-pending-photo { cursor: pointer; }
   .coop-lay-info { min-width: 0; line-height: 1.4; overflow-wrap: break-word; }
+  .coop-photo-viewer {
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background: rgba(0, 0, 0, 0.85);
+  }
+  .coop-photo-viewer.hidden { display: none; }
+  .coop-photo-viewer-image {
+    max-width: 95vw;
+    max-height: 92vh;
+    object-fit: contain;
+    border-radius: 8px;
+    background: #000;
+  }
+  .coop-photo-viewer-close {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.4);
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.6);
+    color: #fff;
+    font-size: 24px;
+    line-height: 1;
+    cursor: pointer;
+  }
 </style>
 </head>
 <body>
@@ -656,6 +690,11 @@
     <h3>История по дням</h3>
     <div id="coop-days" class="coop-list"></div>
   </section>
+
+  <div id="coop-photo-viewer" class="coop-photo-viewer hidden" role="dialog" aria-modal="true" aria-label="Просмотр фото">
+    <img id="coop-photo-viewer-image" class="coop-photo-viewer-image" alt="">
+    <button type="button" id="coop-photo-viewer-close" class="coop-photo-viewer-close" aria-label="Закрыть">×</button>
+  </div>
 
   <section id="scenarios-page" class="page hidden" aria-label="Сценарии">
     <div class="scenarios-header">
@@ -1221,6 +1260,9 @@ var AIHouseCoopLogic = (function () {
   var coopVisits = document.getElementById("coop-visits");
   var coopLays = document.getElementById("coop-lays");
   var coopDays = document.getElementById("coop-days");
+  var coopPhotoViewer = document.getElementById("coop-photo-viewer");
+  var coopPhotoViewerImage = document.getElementById("coop-photo-viewer-image");
+  var coopPhotoViewerClose = document.getElementById("coop-photo-viewer-close");
 
   // Идентификатор диалога: один на браузер, в localStorage
   // (crypto.randomUUID недоступен по HTTP; при запрете localStorage — в переменной).
@@ -2598,6 +2640,36 @@ var AIHouseCoopLogic = (function () {
     }, COOP_POLL_MS);
   }
 
+  function openCoopPhoto(src, altText) {
+    if (!src) { return; }
+    coopPhotoViewerImage.src = src;
+    coopPhotoViewerImage.alt = altText || "";
+    coopPhotoViewer.classList.remove("hidden");
+  }
+
+  function closeCoopPhoto() {
+    if (coopPhotoViewer.classList.contains("hidden")) { return; }
+    coopPhotoViewer.classList.add("hidden");
+    coopPhotoViewerImage.removeAttribute("src");
+    coopPhotoViewerImage.alt = "";
+  }
+
+  function makeCoopPhotoClickable(img) {
+    img.tabIndex = 0;
+    img.setAttribute("role", "button");
+    img.setAttribute("title", "Открыть фото в полном размере");
+    img.setAttribute("aria-label", "Открыть фото в полном размере");
+    img.addEventListener("click", function () {
+      openCoopPhoto(img.src, img.alt);
+    });
+    img.addEventListener("keydown", function (event) {
+      if (event.key === "Enter" || event.key === " " || event.key === "Spacebar") {
+        event.preventDefault();
+        openCoopPhoto(img.src, img.alt);
+      }
+    });
+  }
+
   function stopCoop() {
     coopGeneration += 1;
     coopLoadToken += 1;
@@ -2605,6 +2677,7 @@ var AIHouseCoopLogic = (function () {
     coopCollectBusy = false;
     coopPendingBusy = false;
     clearCoopAutoTimer();
+    closeCoopPhoto();
   }
 
   function resetCoopSummary() {
@@ -2710,6 +2783,7 @@ var AIHouseCoopLogic = (function () {
       img.setAttribute("loading", "lazy");
       img.alt = "Фото визита";
       img.src = lay.photo_url;
+      makeCoopPhotoClickable(img);
       row.appendChild(img);
     }
     var info = document.createElement("div");
@@ -2792,6 +2866,7 @@ var AIHouseCoopLogic = (function () {
       img.setAttribute("loading", "lazy");
       img.alt = "Фото визита";
       img.src = visit.photo_url;
+      makeCoopPhotoClickable(img);
       row.appendChild(img);
     }
     var info = document.createElement("div");
@@ -2955,6 +3030,7 @@ var AIHouseCoopLogic = (function () {
       img.setAttribute("loading", "lazy");
       img.alt = "Кадр проверки подсчёта";
       img.src = pending.photo_url;
+      makeCoopPhotoClickable(img);
       coopPendingBox.appendChild(img);
     }
     var eggsLine = document.createElement("div");
@@ -3196,6 +3272,17 @@ var AIHouseCoopLogic = (function () {
   }
 
   coopCollectButton.addEventListener("click", collectEggs);
+  coopPhotoViewer.addEventListener("click", function (event) {
+    if (event.target === coopPhotoViewer) {
+      closeCoopPhoto();
+    }
+  });
+  coopPhotoViewerClose.addEventListener("click", closeCoopPhoto);
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" || event.key === "Esc") {
+      closeCoopPhoto();
+    }
+  });
   document.addEventListener("visibilitychange", function () {
     if (document.hidden) {
       clearCoopAutoTimer();
