@@ -155,6 +155,12 @@ class EggStore(Protocol):
     async def record_visit(self, draft: CoopVisitDraft, now: datetime) -> CoopVisit: ...
     async def get_last_visit(self) -> CoopVisit | None: ...
     async def list_visits(self, limit: int = 12) -> list[CoopVisit]: ...
+    async def list_pending_visits(
+        self,
+        count: CoopEggCount,
+        previous_counted_at: datetime | None,
+        limit: int = 12,
+    ) -> list[CoopVisit]: ...
     async def list_visits_missing_photos(
         self,
         now: datetime | None = None,
@@ -209,7 +215,11 @@ class EggStore(Protocol):
         next_count_at: datetime | None = None,
     ) -> CoopEggCount: ...
     async def resolve_pending(
-        self, count_id: uuid.UUID, accept: bool, now: datetime
+        self,
+        count_id: uuid.UUID,
+        accept: bool,
+        now: datetime,
+        retry_seconds: float,
     ) -> PendingResolution: ...
     async def collect_manual(self, now: datetime) -> CoopEggState: ...
     async def finalize_night_recount(self, day: date, now: datetime) -> CoopEggState: ...
@@ -351,6 +361,37 @@ class InMemoryEggStore:
                 reverse=True,
             )
             return visits[: max(0, limit)]
+
+    async def list_pending_visits(
+        self,
+        count: CoopEggCount,
+        previous_counted_at: datetime | None,
+        limit: int = 12,
+    ) -> list[CoopVisit]:
+        async with self._lock:
+            if limit <= 0:
+                return []
+            linked = self._visits.get(count.visit_id) if count.visit_id is not None else None
+            others = [
+                visit
+                for visit in self._visits.values()
+                if visit.id != count.visit_id
+                and visit.ended_at <= count.counted_at
+                and (previous_counted_at is None or visit.ended_at > previous_counted_at)
+            ]
+            others.sort(
+                key=lambda v: (v.ended_at, v.created_at, str(v.id)),
+                reverse=True,
+            )
+            slots = max(0, limit - (1 if linked is not None else 0))
+            selected = others[:slots]
+            if linked is not None:
+                selected.append(linked)
+            selected.sort(
+                key=lambda v: (v.ended_at, v.created_at, str(v.id)),
+                reverse=True,
+            )
+            return selected
 
     async def list_visits_missing_photos(
         self,
@@ -745,7 +786,11 @@ class InMemoryEggStore:
             )
 
     async def resolve_pending(
-        self, count_id: uuid.UUID, accept: bool, now: datetime
+        self,
+        count_id: uuid.UUID,
+        accept: bool,
+        now: datetime,
+        retry_seconds: float,
     ) -> PendingResolution:
         async with self._lock:
             count = self._counts.get(count_id)
@@ -766,28 +811,21 @@ class InMemoryEggStore:
                         clear_pending=True,
                     )
                     return PendingResolution(resolution="accepted", state=self._state)
-                # Отклонение: фиксируем N как известный baseline без кладки/сбора.
-                assert count.eggs is not None
-                updated = self._update_count(
+                # Отклонение: повторный подсчёт после retry; baseline и статистика не меняются.
+                self._update_count(
                     count,
                     status="rejected",
                     outcome="unknown",
                     delta=None,
                     completed_at=now,
                 )
-                dirty = _next_after_accepted(
-                    self._state.dirty,
-                    self._state.last_visit_end_at,
-                    count.counted_at,
-                )
+                retry_at = now + timedelta(seconds=retry_seconds)
+                existing_next = self._state.next_count_at
+                next_count_at = retry_at if existing_next is None else max(retry_at, existing_next)
                 self._set_state(
-                    initialized=True,
-                    current_eggs=updated.eggs
-                    if updated.eggs is not None
-                    else self._state.current_eggs,
                     pending_count_id=None,
-                    dirty=dirty,
-                    last_count_at=now,
+                    dirty=True,
+                    next_count_at=next_count_at,
                     updated_at=now,
                 )
                 return PendingResolution(resolution="rejected", state=self._state)
@@ -1259,6 +1297,37 @@ class PostgresEggStore:
                 f"SELECT {_VISIT_COLUMNS} FROM coop_visits "
                 "ORDER BY ended_at DESC, created_at DESC, id DESC LIMIT $1",
                 max(0, limit),
+            )
+        return [_row_to_visit(row) for row in rows]
+
+    async def list_pending_visits(
+        self,
+        count: CoopEggCount,
+        previous_counted_at: datetime | None,
+        limit: int = 12,
+    ) -> list[CoopVisit]:
+        if limit <= 0:
+            return []
+        async with db_operation("чтение визитов для проверки подсчёта"):
+            pool = await self._database.get_pool()
+            rows = await pool.fetch(
+                "WITH linked AS ("
+                f"SELECT {_VISIT_COLUMNS} FROM coop_visits WHERE id = $1::uuid"
+                "), others AS ("
+                f"SELECT {_VISIT_COLUMNS} FROM coop_visits "
+                "WHERE ended_at <= $2 AND ($3::timestamptz IS NULL OR ended_at > $3) "
+                "AND ($1::uuid IS NULL OR id <> $1) "
+                "ORDER BY ended_at DESC, created_at DESC, id DESC "
+                "LIMIT GREATEST($4 - (SELECT count(*) FROM linked), 0)"
+                ") "
+                f"SELECT {_VISIT_COLUMNS} FROM ("
+                "SELECT * FROM linked UNION ALL SELECT * FROM others"
+                ") AS combined "
+                "ORDER BY ended_at DESC, created_at DESC, id DESC",
+                count.visit_id,
+                count.counted_at,
+                previous_counted_at,
+                limit,
             )
         return [_row_to_visit(row) for row in rows]
 
@@ -1736,7 +1805,11 @@ class PostgresEggStore:
                     )
 
     async def resolve_pending(
-        self, count_id: uuid.UUID, accept: bool, now: datetime
+        self,
+        count_id: uuid.UUID,
+        accept: bool,
+        now: datetime,
+        retry_seconds: float,
     ) -> PendingResolution:
         async with db_operation("разрешение проверки подсчёта яиц"):
             pool = await self._database.get_pool()
@@ -1769,26 +1842,23 @@ class PostgresEggStore:
                             )
                             new_state = _row_to_state(await self._select_state(conn))
                             return PendingResolution(resolution="accepted", state=new_state)
-                        if count.eggs is None:
-                            raise EggConflictError("в проверке нет числа яиц")
+                        # Отклонение: повторный подсчёт после retry; baseline не меняется.
                         await conn.execute(
                             "UPDATE coop_egg_counts SET status = 'rejected', outcome = 'unknown', "
                             "delta = NULL, completed_at = $2 WHERE id = $1",
                             count.id,
                             now,
                         )
-                        dirty = _next_after_accepted(
-                            state.dirty,
-                            state.last_visit_end_at,
-                            count.counted_at,
+                        retry_at = now + timedelta(seconds=retry_seconds)
+                        existing_next = state.next_count_at
+                        next_count_at = (
+                            retry_at if existing_next is None else max(retry_at, existing_next)
                         )
                         await self._update_state(
                             conn,
-                            initialized=True,
-                            current_eggs=count.eggs,
                             pending_count_id=None,
-                            dirty=dirty,
-                            last_count_at=now,
+                            dirty=True,
+                            next_count_at=next_count_at,
                             updated_at=now,
                         )
                         new_state = _row_to_state(await self._select_state(conn))

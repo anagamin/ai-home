@@ -547,6 +547,8 @@
     background: #000;
     display: block;
   }
+  .coop-pending-subtitle { margin: 4px 0 0; font-size: 14px; }
+  .coop-pending-visits { display: flex; flex-direction: column; gap: 8px; }
   .coop-pending-line { font-size: 14px; }
   .coop-pending-reason {
     font-size: 13px;
@@ -977,6 +979,13 @@ var AIHouseCoopLogic = (function () {
 
   function normalizePending(value) {
     if (!isObject(value) || typeof value.id !== "string" || !value.id) { return null; }
+    var visits = [];
+    if (Array.isArray(value.visits)) {
+      value.visits.forEach(function (item) {
+        var normalized = normalizeVisit(item);
+        if (normalized) { visits.push(normalized); }
+      });
+    }
     return {
       id: value.id,
       counted_at: typeof value.counted_at === "string" ? value.counted_at : "",
@@ -984,7 +993,8 @@ var AIHouseCoopLogic = (function () {
       confidence: nullableNumber(value.confidence),
       current_before: nonNegInt(value.current_before) || 0,
       reason: typeof value.reason === "string" ? value.reason : null,
-      photo_url: nullableString(value.photo_url)
+      photo_url: nullableString(value.photo_url),
+      visits: sortVisits(visits)
     };
   }
 
@@ -3001,6 +3011,15 @@ var AIHouseCoopLogic = (function () {
   }
 
   function renderCoopPending(pending) {
+    var pendingVisits = pending && Array.isArray(pending.visits) ? pending.visits : [];
+    var visitsSignature = pendingVisits.map(function (visit) {
+      return [
+        visit.id,
+        visit.started_at,
+        visit.ended_at,
+        visit.photo_url || ""
+      ].join("|");
+    }).join(";");
     var signature = pending
       ? [
         pending.id,
@@ -3009,7 +3028,8 @@ var AIHouseCoopLogic = (function () {
         pending.confidence === null ? "" : pending.confidence,
         pending.current_before,
         pending.reason || "",
-        pending.photo_url || ""
+        pending.photo_url || "",
+        visitsSignature
       ].join("|")
       : "";
     if (signature === coopPendingSignature) { return; }
@@ -3032,6 +3052,18 @@ var AIHouseCoopLogic = (function () {
       img.src = pending.photo_url;
       makeCoopPhotoClickable(img);
       coopPendingBox.appendChild(img);
+    }
+    if (pendingVisits.length) {
+      var visitsTitle = document.createElement("h4");
+      visitsTitle.className = "coop-pending-subtitle";
+      visitsTitle.textContent = "Визиты кур";
+      coopPendingBox.appendChild(visitsTitle);
+      var visitsList = document.createElement("div");
+      visitsList.className = "coop-pending-visits";
+      pendingVisits.forEach(function (visit) {
+        visitsList.appendChild(buildCoopVisitNode(visit));
+      });
+      coopPendingBox.appendChild(visitsList);
     }
     var eggsLine = document.createElement("div");
     eggsLine.className = "coop-pending-line";

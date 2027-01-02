@@ -392,6 +392,7 @@ class CoopPendingItem(BaseModel):
     current_before: int
     reason: str | None
     photo_url: str | None
+    visits: list[CoopVisitItem]
 
 
 class CoopLayItem(BaseModel):
@@ -460,7 +461,7 @@ def _coop_photo_url(name: str | None) -> str | None:
     return f"/api/coop/photos/{name}"
 
 
-def _coop_pending_item(count: CoopEggCount) -> CoopPendingItem:
+def _coop_pending_item(count: CoopEggCount, visits: list[CoopVisit]) -> CoopPendingItem:
     return CoopPendingItem(
         id=str(count.id),
         counted_at=count.counted_at.isoformat(),
@@ -469,6 +470,7 @@ def _coop_pending_item(count: CoopEggCount) -> CoopPendingItem:
         current_before=count.current_before,
         reason=count.reason,
         photo_url=_coop_photo_url(count.photo_file),
+        visits=[_coop_visit_item(visit) for visit in visits],
     )
 
 
@@ -1301,6 +1303,11 @@ def create_app(
         try:
             state = await egg_store.get_state()
             pending = await egg_store.get_pending()
+            pending_visits: list[CoopVisit] = []
+            if pending is not None:
+                pending_visits = await egg_store.list_pending_visits(
+                    pending, state.last_count_at, 12
+                )
             visits = await egg_store.list_visits(12)
             lays = await egg_store.list_lays(50)
             days = await egg_store.list_days(60)
@@ -1309,7 +1316,7 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         return CoopOverviewResponse(
             state=_coop_state_item(state),
-            pending=None if pending is None else _coop_pending_item(pending),
+            pending=None if pending is None else _coop_pending_item(pending, pending_visits),
             visits=[_coop_visit_item(item) for item in visits],
             lays=[_coop_lay_item(item) for item in lays],
             days=[_coop_day_item(item) for item in days],
@@ -1340,7 +1347,10 @@ def create_app(
             raise HTTPException(status_code=404, detail=_COOP_NOT_FOUND_DETAIL) from None
         try:
             result = await egg_store.resolve_pending(
-                parsed_id, accept=body.accept, now=datetime.now(tz=UTC)
+                parsed_id,
+                accept=body.accept,
+                now=datetime.now(tz=UTC),
+                retry_seconds=app_settings.egg_retry_seconds,
             )
         except EggNotFoundError:
             raise HTTPException(status_code=404, detail=_COOP_NOT_FOUND_DETAIL) from None

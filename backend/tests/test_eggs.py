@@ -198,7 +198,12 @@ def test_inmemory_concurrent_resolve_and_collect() -> None:
         )
         await store.apply_count(pending_claim.id, now=tick, min_confidence=0.7, next_count_at=tick)
         result = await asyncio.gather(
-            store.resolve_pending(pending_claim.id, accept=True, now=tick + timedelta(seconds=1)),
+            store.resolve_pending(
+                pending_claim.id,
+                accept=True,
+                now=tick + timedelta(seconds=1),
+                retry_seconds=300.0,
+            ),
             store.collect_manual(tick + timedelta(seconds=1)),
             return_exceptions=True,
         )
@@ -241,8 +246,18 @@ def test_inmemory_concurrent_double_resolve() -> None:
         )
         await store.apply_count(pending_claim.id, now=tick, min_confidence=0.7, next_count_at=tick)
         results = await asyncio.gather(
-            store.resolve_pending(pending_claim.id, accept=True, now=tick + timedelta(seconds=1)),
-            store.resolve_pending(pending_claim.id, accept=True, now=tick + timedelta(seconds=1)),
+            store.resolve_pending(
+                pending_claim.id,
+                accept=True,
+                now=tick + timedelta(seconds=1),
+                retry_seconds=300.0,
+            ),
+            store.resolve_pending(
+                pending_claim.id,
+                accept=True,
+                now=tick + timedelta(seconds=1),
+                retry_seconds=300.0,
+            ),
         )
         assert sorted(item.resolution for item in results) == ["accepted", "already_resolved"]
         lays = await store.list_lays()
@@ -292,13 +307,17 @@ def test_inmemory_duplicate_pending_and_baseline_conflict() -> None:
         await store.collect_manual(tick + timedelta(seconds=1))
         with pytest.raises(EggConflictError):
             await store.resolve_pending(
-                pending_claim.id, accept=True, now=tick + timedelta(seconds=2)
+                pending_claim.id,
+                accept=True,
+                now=tick + timedelta(seconds=2),
+                retry_seconds=300.0,
             )
         with pytest.raises(EggNotFoundError):
             await store.resolve_pending(
                 "00000000-0000-4000-8000-0000000000ff",  # type: ignore[arg-type]
                 accept=False,
                 now=tick,
+                retry_seconds=300.0,
             )
 
     asyncio.run(scenario())

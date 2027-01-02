@@ -122,6 +122,8 @@ assert.strictEqual(overview.state.next_count_at, null);
 assert.strictEqual(overview.pending.id, "p1");
 assert.strictEqual(overview.pending.eggs, 6);
 assert.strictEqual(overview.pending.confidence, 0.42);
+// Обратная совместимость: без поля visits pending.visits — пустой массив.
+assert.deepStrictEqual(Array.from(overview.pending.visits), []);
 assert.strictEqual(overview.visits.length, 3);
 assert.strictEqual(overview.visits[0].id, "v-new");
 assert.strictEqual(overview.visits[0].photo_url, "/api/coop/photos/visit_v-new.jpg");
@@ -149,6 +151,77 @@ assert.deepStrictEqual(
   Array.from(logic.normalizeOverview({ state: {}, visits: [null, 5, {}] }).visits),
   []
 );
+
+// pending.visits: нормализация, сортировка, фильтрация мусора, независимость от visits.
+const pendingWithVisits = logic.normalizeOverview({
+  state: {},
+  pending: {
+    id: "p2",
+    counted_at: "2027-01-01T10:05:00+00:00",
+    eggs: 5,
+    confidence: 0.3,
+    current_before: 4,
+    reason: "?",
+    photo_url: null,
+    visits: [
+      {
+        id: "pv-old",
+        started_at: "2027-01-01T09:00:00+00:00",
+        ended_at: "2027-01-01T09:01:00+00:00",
+        photo_url: "/api/coop/photos/visit_pv-old.jpg"
+      },
+      null,
+      42,
+      {},
+      { id: "" },
+      {
+        id: "pv-new",
+        started_at: "2027-01-01T09:50:00+00:00",
+        ended_at: "2027-01-01T09:55:00+00:00",
+        photo_url: "/api/coop/photos/visit_pv-new.jpg"
+      },
+      {
+        id: "pv-bad-photo",
+        started_at: "2027-01-01T09:30:00+00:00",
+        ended_at: "2027-01-01T09:40:00+00:00",
+        photo_url: 7
+      }
+    ]
+  },
+  visits: [
+    {
+      id: "top-new",
+      started_at: "2027-01-01T10:00:00+00:00",
+      ended_at: "2027-01-01T10:01:00+00:00",
+      photo_url: null
+    }
+  ],
+  house_timezone: "Europe/Moscow"
+});
+assert.ok(pendingWithVisits);
+assert.deepStrictEqual(
+  Array.from(pendingWithVisits.pending.visits, (item) => item.id),
+  ["pv-new", "pv-bad-photo", "pv-old"]
+);
+assert.strictEqual(
+  pendingWithVisits.pending.visits[0].photo_url,
+  "/api/coop/photos/visit_pv-new.jpg"
+);
+assert.strictEqual(pendingWithVisits.pending.visits[1].photo_url, null);
+assert.strictEqual(pendingWithVisits.pending.visits[2].photo_url,
+  "/api/coop/photos/visit_pv-old.jpg");
+assert.deepStrictEqual(
+  Array.from(pendingWithVisits.visits, (item) => item.id),
+  ["top-new"]
+);
+for (const bad of ["bad", 42, null, [1, 2], { id: "x" }]) {
+  const normalized = logic.normalizeOverview({
+    state: {},
+    pending: { id: "p3", visits: bad }
+  });
+  assert.ok(normalized && normalized.pending);
+  assert.deepStrictEqual(Array.from(normalized.pending.visits), []);
+}
 
 // formatEggCount / formatConfidence.
 assert.strictEqual(logic.formatEggCount(0), "0");

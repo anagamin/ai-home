@@ -178,6 +178,11 @@ def test_overview_pending_lays_and_days_with_photos(tmp_path) -> None:
     assert pending["current_before"] == 4
     assert pending["reason"] == "сомнительно"
     assert pending["photo_url"].startswith("/api/coop/photos/count_")
+    pending_visits = pending["visits"]
+    assert len(pending_visits) == 1
+    assert set(pending_visits[0]) == {"id", "started_at", "ended_at", "photo_url"}
+    assert pending_visits[0]["id"] == body["visits"][0]["id"]
+    assert pending_visits[0]["photo_url"].startswith("/api/coop/photos/visit_")
     lays = body["lays"]
     assert len(lays) == 1
     lay = lays[0]
@@ -255,6 +260,137 @@ def test_overview_list_visits_error_returns_503(tmp_path) -> None:
             raise DatabaseUnavailableError("secret-dsn-detail")
 
     client, _, _ = _make_env(tmp_path, eggs=FailingVisitsStore())
+    login(client)
+    response = client.get("/api/coop/overview")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Хранилище курятника недоступно"}
+    assert "secret-dsn-detail" not in response.text
+
+
+def test_overview_pending_visits_selection_photos_and_independence(tmp_path) -> None:
+    store = InMemoryEggStore(house_timezone=UTC, clock=datetime(2027, 1, 1, 9, 0, tzinfo=UTC))
+    photos = EggPhotoStore(tmp_path / "eggs")
+    photos.ensure_ready()
+    t0 = datetime(2027, 1, 1, 10, 0, tzinfo=UTC)
+
+    async def seed() -> dict[str, str]:
+        from ai_house.eggs import CoopVisitDraft
+
+        await _bootstrap(store, t0, 2)
+
+        async def visit(event_id: str, ended: datetime):
+            return await store.record_visit(
+                CoopVisitDraft(
+                    frigate_event_id=event_id,
+                    camera="coop",
+                    started_at=ended - timedelta(seconds=20),
+                    ended_at=ended,
+                ),
+                t0,
+            )
+
+        old = await visit("evt-old", t0 - timedelta(minutes=5))
+        at_prev = await visit("evt-at-prev", t0)
+        in1 = await visit("evt-in-1", t0 + timedelta(minutes=1))
+        photo_name = f"visit_{in1.id}.jpg"
+        photos.save(photo_name, _jpeg())
+        await store.set_visit_photo(in1.id, photo_name, t0)
+        in2 = await visit("evt-in-2", t0 + timedelta(minutes=2))
+        at_count = await visit("evt-at-count", t0 + timedelta(minutes=3))
+        t1 = t0 + timedelta(minutes=5)
+        claim = await store.claim_count(
+            now=t1,
+            max_calls_per_hour=100,
+            next_count_at=t1,
+            visit_id=old.id,
+        )
+        assert claim is not None
+        await store.complete_count(
+            claim.id,
+            now=t1,
+            eggs=5,
+            confidence=0.3,
+            hen_present=False,
+            occluded=False,
+            reason="?",
+            raw={},
+            finalize=False,
+        )
+        await store.apply_count(claim.id, now=t1, min_confidence=0.7, next_count_at=t1)
+        # Визит после counted_at pending (записан, пока проверка ждёт решения).
+        after = await visit("evt-after", t0 + timedelta(minutes=6))
+        return {
+            "old": str(old.id),
+            "at_prev": str(at_prev.id),
+            "in1": str(in1.id),
+            "in2": str(in2.id),
+            "at_count": str(at_count.id),
+            "after": str(after.id),
+            "photo": photo_name,
+        }
+
+    ids = asyncio.run(seed())
+    client, _, _ = _make_env(tmp_path, eggs=store, photos=photos)
+    login(client)
+    body = client.get("/api/coop/overview").json()
+    pending = body["pending"]
+    assert pending is not None
+    # Интервал (previous=last_count_at=t0, counted_at=t0+5мин] + обязательный связанный
+    # визит old (вне интервала); at_prev (граница) и after (позже counted_at) исключены.
+    assert [item["id"] for item in pending["visits"]] == [
+        ids["at_count"],
+        ids["in2"],
+        ids["in1"],
+        ids["old"],
+    ]
+    by_id = {item["id"]: item for item in pending["visits"]}
+    assert by_id[ids["in1"]]["photo_url"] == f"/api/coop/photos/{ids['photo']}"
+    assert by_id[ids["in2"]]["photo_url"] is None
+    assert by_id[ids["old"]]["photo_url"] is None
+    for item in pending["visits"]:
+        assert set(item) == {"id", "started_at", "ended_at", "photo_url"}
+    # Верхнеуровневый visits не зависит от pending.visits (включает after и границу).
+    top_ids = [item["id"] for item in body["visits"]]
+    assert top_ids == [
+        ids["after"],
+        ids["at_count"],
+        ids["in2"],
+        ids["in1"],
+        ids["at_prev"],
+        ids["old"],
+    ]
+
+
+def test_overview_pending_visits_error_returns_503(tmp_path) -> None:
+    class FailingPendingVisitsStore(InMemoryEggStore):
+        async def list_pending_visits(self, count, previous_counted_at, limit=12):
+            raise DatabaseUnavailableError("secret-dsn-detail")
+
+    store = FailingPendingVisitsStore(
+        house_timezone=UTC, clock=datetime(2027, 1, 1, 9, 0, tzinfo=UTC)
+    )
+    now = datetime(2027, 1, 1, 10, 0, tzinfo=UTC)
+
+    async def seed() -> None:
+        await _bootstrap(store, now, 2)
+        t1 = now + timedelta(minutes=5)
+        claim = await store.claim_count(now=t1, max_calls_per_hour=100, next_count_at=t1)
+        assert claim is not None
+        await store.complete_count(
+            claim.id,
+            now=t1,
+            eggs=4,
+            confidence=0.3,
+            hen_present=False,
+            occluded=False,
+            reason="?",
+            raw={},
+            finalize=False,
+        )
+        await store.apply_count(claim.id, now=t1, min_confidence=0.7, next_count_at=t1)
+
+    asyncio.run(seed())
+    client, _, _ = _make_env(tmp_path, eggs=store)
     login(client)
     response = client.get("/api/coop/overview")
     assert response.status_code == 503
@@ -376,14 +512,26 @@ def test_pending_confirm_reject_idempotency_and_errors(tmp_path) -> None:
     not_uuid = client.post("/api/coop/pending/not-a-uuid/confirm", json={"accept": True})
     assert not_uuid.status_code == 404
 
-    # Второй pending: отклонение.
+    # Второй pending: отклонение не меняет baseline/статистику и ставит retry-границу.
     pending2 = asyncio.run(create_pending(7))
+    before_reject = client.get("/api/coop/overview").json()["state"]
     rejected = client.post(f"/api/coop/pending/{pending2}/confirm", json={"accept": False})
     assert rejected.status_code == 200
     body = rejected.json()
     assert body["resolution"] == "rejected"
-    assert body["state"]["current_eggs"] == 7
+    assert body["state"]["current_eggs"] == 4
+    assert body["state"]["initialized"] is True
     assert body["state"]["laid_today"] == 2
+    assert body["state"]["dirty"] is True
+    assert body["state"]["last_count_at"] == before_reject["last_count_at"]
+    next_count = datetime.fromisoformat(body["state"]["next_count_at"])
+    last_count = datetime.fromisoformat(body["state"]["last_count_at"])
+    prev_next = datetime.fromisoformat(before_reject["next_count_at"])
+    assert next_count > last_count
+    assert next_count >= prev_next
+    overview_after = client.get("/api/coop/overview").json()
+    assert overview_after["pending"] is None
+    assert overview_after["state"]["current_eggs"] == 4
     assert (
         client.post(f"/api/coop/pending/{pending2}/confirm", json={"accept": False}).json()[
             "resolution"
@@ -394,6 +542,60 @@ def test_pending_confirm_reject_idempotency_and_errors(tmp_path) -> None:
         client.post(f"/api/coop/pending/{pending2}/confirm", json={"accept": True}).status_code
         == 409
     )
+
+
+def test_pending_reject_uses_settings_retry_seconds(tmp_path) -> None:
+    from conftest import make_settings
+
+    base = datetime.now(tz=UTC) - timedelta(hours=1)
+    store = InMemoryEggStore(house_timezone=UTC, clock=base)
+    settings = make_settings(egg_retry_seconds=42.0)
+
+    async def seed() -> str:
+        await _bootstrap(store, base, 2)
+        claim = await store.claim_count(
+            now=base + timedelta(seconds=1),
+            max_calls_per_hour=100,
+            next_count_at=base + timedelta(seconds=2),
+        )
+        assert claim is not None
+        await store.complete_count(
+            claim.id,
+            now=base + timedelta(seconds=1),
+            eggs=4,
+            confidence=0.3,
+            hen_present=False,
+            occluded=False,
+            reason="?",
+            raw={},
+            finalize=False,
+        )
+        await store.apply_count(
+            claim.id,
+            now=base + timedelta(seconds=1),
+            min_confidence=0.7,
+            next_count_at=base + timedelta(seconds=2),
+        )
+        return str(claim.id)
+
+    pending_id = asyncio.run(seed())
+    client = make_client(settings=settings, eggs=store)
+    login(client)
+    before = client.get("/api/coop/overview").json()["state"]
+    prev_next = datetime.fromisoformat(before["next_count_at"])
+    called_at = datetime.now(tz=UTC)
+    response = client.post(f"/api/coop/pending/{pending_id}/confirm", json={"accept": False})
+    finished_at = datetime.now(tz=UTC)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["resolution"] == "rejected"
+    expected_next = datetime.fromisoformat(body["state"]["next_count_at"])
+    assert called_at + timedelta(seconds=42) <= expected_next <= finished_at + timedelta(seconds=42)
+    assert expected_next >= prev_next
+    assert abs((expected_next - called_at).total_seconds() - 42) < 5
+    assert body["state"]["current_eggs"] == 2
+    assert body["state"]["last_count_at"] == before["last_count_at"]
+    assert body["state"]["dirty"] is True
 
 
 def test_photo_endpoint_serves_and_hides_invalid_names(tmp_path) -> None:
@@ -433,7 +635,7 @@ def test_coop_store_errors_503_without_internal_details(tmp_path) -> None:
         async def collect_manual(self, now):
             raise DatabaseUnavailableError("secret-dsn-detail")
 
-        async def resolve_pending(self, count_id, accept, now):
+        async def resolve_pending(self, count_id, accept, now, retry_seconds):
             raise DatabaseUnavailableError("secret-dsn-detail")
 
     client, _, _ = _make_env(tmp_path, eggs=FailingStore())

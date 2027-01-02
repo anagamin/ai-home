@@ -750,7 +750,10 @@ def test_worker_hen_occluded_growth_creates_pending(
         _visit_by_event(env, event.id)
         # Подтверждение pending: lay ровно один раз, дельта применяется один раз.
         resolved = await env.store.resolve_pending(
-            pending.id, accept=True, now=env.clock.dt + timedelta(seconds=5)
+            pending.id,
+            accept=True,
+            now=env.clock.dt + timedelta(seconds=5),
+            retry_seconds=env.settings.egg_retry_seconds,
         )
         assert resolved.resolution == "accepted"
         state = await env.store.get_state()
@@ -766,7 +769,10 @@ def test_worker_hen_occluded_growth_creates_pending(
         assert lays[0].visit_id == visit.id
         assert lays[0].photo_file == visit.photo_file
         repeated = await env.store.resolve_pending(
-            pending.id, accept=True, now=env.clock.dt + timedelta(seconds=6)
+            pending.id,
+            accept=True,
+            now=env.clock.dt + timedelta(seconds=6),
+            retry_seconds=env.settings.egg_retry_seconds,
         )
         assert repeated.resolution == "already_resolved"
         assert len(await env.store.list_lays()) == 1
@@ -853,7 +859,10 @@ def test_worker_bootstrap_occluded_growth_pending_accept_baseline(tmp_path) -> N
         assert state.current_eggs == 0
         assert state.pending_count_id == pending.id
         resolved = await env.store.resolve_pending(
-            pending.id, accept=True, now=env.clock.dt + timedelta(seconds=5)
+            pending.id,
+            accept=True,
+            now=env.clock.dt + timedelta(seconds=5),
+            retry_seconds=env.settings.egg_retry_seconds,
         )
         assert resolved.resolution == "accepted"
         state = await env.store.get_state()
@@ -1026,7 +1035,10 @@ def test_worker_growth_disagreement_creates_pending_and_resolve_lay_once(tmp_pat
         assert await env.store.list_lays() == []
         # Подтверждение pending: применяет current_before→3 (кладка +1), ровно один раз.
         resolved = await env.store.resolve_pending(
-            second.id, accept=True, now=env.clock.dt + timedelta(seconds=5)
+            second.id,
+            accept=True,
+            now=env.clock.dt + timedelta(seconds=5),
+            retry_seconds=env.settings.egg_retry_seconds,
         )
         assert resolved.resolution == "accepted"
         state = await env.store.get_state()
@@ -1040,7 +1052,10 @@ def test_worker_growth_disagreement_creates_pending_and_resolve_lay_once(tmp_pat
         assert lays[0].photo_file == visit.photo_file
         assert lays[0].laid_at == visit.ended_at
         repeated = await env.store.resolve_pending(
-            second.id, accept=True, now=env.clock.dt + timedelta(seconds=6)
+            second.id,
+            accept=True,
+            now=env.clock.dt + timedelta(seconds=6),
+            retry_seconds=env.settings.egg_retry_seconds,
         )
         assert repeated.resolution == "already_resolved"
         assert len(await env.store.list_lays()) == 1
@@ -1379,7 +1394,7 @@ def test_worker_lay_photo_backfilled_when_visit_photo_arrives_m3(tmp_path) -> No
     asyncio.run(scenario())
 
 
-def test_worker_reject_bootstrap_pending_stops_retry_m4(tmp_path) -> None:
+def test_worker_reject_bootstrap_pending_retries_after_delay(tmp_path) -> None:
     env = _make_env(tmp_path)
 
     async def scenario() -> None:
@@ -1390,20 +1405,115 @@ def test_worker_reject_bootstrap_pending_stops_retry_m4(tmp_path) -> None:
         assert pending is not None
         assert state.initialized is False
         assert state.pending_count_id == pending.id
+        assert state.last_count_at is None
         assert len(env.ai.calls) == 1
         assert len(env.store._counts) == 1
-        resolved = await env.store.resolve_pending(pending.id, accept=False, now=env.clock.dt)
+        reject_time = env.clock.dt
+        resolved = await env.store.resolve_pending(
+            pending.id,
+            accept=False,
+            now=reject_time,
+            retry_seconds=env.settings.egg_retry_seconds,
+        )
         assert resolved.resolution == "rejected"
         state = await env.store.get_state()
-        assert state.initialized is True
-        assert state.current_eggs == 4
-        assert state.dirty is False
+        # Bootstrap остаётся неинициализированным: baseline не затирается.
+        assert state.initialized is False
+        assert state.current_eggs == 0
+        assert state.laid_today == 0
+        assert state.dirty is True
         assert state.pending_count_id is None
-        # Следующий цикл не делает новый vision-вызов и не создаёт pending.
+        assert state.last_count_at is None
+        assert state.next_count_at == reject_time + timedelta(
+            seconds=env.settings.egg_retry_seconds
+        )
+        # До retry vision не вызывается, новых подсчётов нет.
+        await env.worker.run_once()
+        env.clock.advance(env.settings.egg_retry_seconds - 1)
         await env.worker.run_once()
         assert len(env.ai.calls) == 1
         assert len(env.store._counts) == 1
         assert await env.store.get_pending() is None
+        # После retry ровно один новый подсчёт (bootstrap применяется заново).
+        env.clock.advance(1)
+        env.ai.replies.append(_reply(0))
+        await env.worker.run_once()
+        assert len(env.ai.calls) == 2
+        assert len(env.store._counts) == 2
+        state = await env.store.get_state()
+        assert state.initialized is True
+        assert state.current_eggs == 0
+        assert state.pending_count_id is None
+
+    asyncio.run(scenario())
+
+
+def test_worker_reject_retry_keeps_visit_id_and_quiet_boundary(tmp_path) -> None:
+    env = _make_env(tmp_path, egg_retry_seconds=10.0, egg_quiet_seconds=120.0)
+
+    async def scenario() -> None:
+        await _bootstrap(env, eggs=2)
+        env.clock.advance(600)
+        now = env.clock.dt
+        event_a = _event("evt-reject-a", start=now.timestamp() - 400, end=now.timestamp() - 130)
+        env.frigate.completed.append(event_a)
+        env.frigate.snapshots["evt-reject-a"] = _frame(_image("JPEG", (10, 10, 10)))
+        # Низкая уверенность → pending с визитом A.
+        env.ai.replies.append(_reply(4, 0.5))
+        await env.worker.run_once()
+        pending = await env.store.get_pending()
+        assert pending is not None
+        visit_a = _visit_by_event(env, "evt-reject-a")
+        assert pending.visit_id == visit_a.id
+        assert len(env.ai.calls) == 2
+        # Во время pending приходит визит B: dirty и quiet-граница позже now+retry.
+        event_b = _event("evt-reject-b", start=now.timestamp() - 300, end=now.timestamp() - 10)
+        env.frigate.completed.append(event_b)
+        env.frigate.snapshots["evt-reject-b"] = _frame(_image("JPEG", (20, 20, 20)))
+        await env.worker.run_once()
+        visit_b = _visit_by_event(env, "evt-reject-b")
+        quiet_until = env.clock.dt + timedelta(seconds=110)
+        state = await env.store.get_state()
+        assert state.pending_count_id == pending.id
+        assert state.dirty is True
+        assert state.next_count_at == quiet_until
+        assert len(env.ai.calls) == 2
+        # Reject: retry=now+10с, но quiet-граница now+110с не уменьшается.
+        reject_time = env.clock.dt
+        resolved = await env.store.resolve_pending(
+            pending.id,
+            accept=False,
+            now=reject_time,
+            retry_seconds=env.settings.egg_retry_seconds,
+        )
+        assert resolved.resolution == "rejected"
+        state = await env.store.get_state()
+        assert state.initialized is True
+        assert state.current_eggs == 2
+        assert state.dirty is True
+        assert state.pending_count_id is None
+        assert state.last_count_at == datetime(2027, 1, 1, 10, 0, tzinfo=UTC)
+        assert state.next_count_at == quiet_until
+        assert state.next_count_at != reject_time + timedelta(
+            seconds=env.settings.egg_retry_seconds
+        )
+        # До quiet-границы vision не вызывается, хотя retry уже прошёл.
+        env.clock.advance(20)
+        await env.worker.run_once()
+        assert len(env.ai.calls) == 2
+        assert len(env.store._counts) == 2
+        # После quiet-границы один новый подсчёт с ожидаемым visit_id визита B.
+        env.clock.advance(90)
+        env.ai.replies.append(_reply(2, 0.9))
+        await env.worker.run_once()
+        assert len(env.ai.calls) == 3
+        assert len(env.store._counts) == 3
+        newest = max(env.store._counts.values(), key=lambda item: item.counted_at)
+        assert newest.id != pending.id
+        assert newest.visit_id == visit_b.id
+        state = await env.store.get_state()
+        assert state.dirty is False
+        assert state.current_eggs == 2
 
     asyncio.run(scenario())
 

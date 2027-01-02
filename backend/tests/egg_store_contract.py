@@ -8,12 +8,14 @@ TEST_POSTGRES_DSN и БД с суффиксом _test).
 from __future__ import annotations
 
 import asyncio
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 
 import pytest
 
 from ai_house.eggs import (
+    CoopEggCount,
     CoopVisitDraft,
     EggConflictError,
     EggNotFoundError,
@@ -220,7 +222,7 @@ async def check_hen_occluded_errors_and_pending(store: EggStore, clock: Contract
 
     # Подтверждение pending: применяет current_before → N (кладка), ровно один раз.
     resolved = await store.resolve_pending(
-        pending_claim.id, accept=True, now=t5 + timedelta(seconds=5)
+        pending_claim.id, accept=True, now=t5 + timedelta(seconds=5), retry_seconds=300.0
     )
     assert resolved.resolution == "accepted"
     state = await store.get_state()
@@ -231,20 +233,23 @@ async def check_hen_occluded_errors_and_pending(store: EggStore, clock: Contract
     lays = await store.list_lays()
     assert len(lays) == 1 and lays[0].count_id == pending_claim.id
     repeated = await store.resolve_pending(
-        pending_claim.id, accept=True, now=t5 + timedelta(seconds=10)
+        pending_claim.id, accept=True, now=t5 + timedelta(seconds=10), retry_seconds=300.0
     )
     assert repeated.resolution == "already_resolved"
     assert len(await store.list_lays()) == 1
     with pytest.raises(EggConflictError):
-        await store.resolve_pending(pending_claim.id, accept=False, now=t5 + timedelta(seconds=11))
+        await store.resolve_pending(
+            pending_claim.id, accept=False, now=t5 + timedelta(seconds=11), retry_seconds=300.0
+        )
     with pytest.raises(EggNotFoundError):
         await store.resolve_pending(
             "00000000-0000-4000-8000-000000000000",
             accept=True,
             now=t5,  # type: ignore[arg-type]
+            retry_seconds=300.0,
         )
 
-    # Отклонение pending: current=N, laid_today не меняется, без lay/collection.
+    # Отклонение pending: baseline/статистика не меняются, dirty=true, retry-граница.
     t6 = t5 + timedelta(minutes=10)
     claim = await _make_count(
         store, now=t6, eggs=6, confidence=0.3, next_count_at=t6 + timedelta(seconds=300)
@@ -253,18 +258,33 @@ async def check_hen_occluded_errors_and_pending(store: EggStore, clock: Contract
         claim.id, now=t6, min_confidence=0.7, next_count_at=t6 + timedelta(seconds=300)
     )
     assert pending.status == "pending"
-    rejected = await store.resolve_pending(claim.id, accept=False, now=t6 + timedelta(seconds=1))
+    state_before = await store.get_state()
+    days_before = await store.list_days()
+    reject_time = t6 + timedelta(seconds=1)
+    rejected = await store.resolve_pending(
+        claim.id, accept=False, now=reject_time, retry_seconds=300.0
+    )
     assert rejected.resolution == "rejected"
     state = await store.get_state()
-    assert state.current_eggs == 6
+    assert state.current_eggs == 4
+    assert state.initialized is True
     assert state.laid_today == 2
+    assert state.last_count_at == state_before.last_count_at
     assert state.pending_count_id is None
+    assert state.dirty is True
+    assert state.next_count_at == t6 + timedelta(seconds=301)
     assert len(await store.list_lays()) == 1
+    assert await store.list_days() == days_before
     assert (
-        await store.resolve_pending(claim.id, accept=False, now=t6 + timedelta(seconds=2))
+        await store.resolve_pending(
+            claim.id, accept=False, now=t6 + timedelta(seconds=2), retry_seconds=300.0
+        )
     ).resolution == "already_resolved"
     with pytest.raises(EggConflictError):
-        await store.resolve_pending(claim.id, accept=True, now=t6 + timedelta(seconds=3))
+        await store.resolve_pending(
+            claim.id, accept=True, now=t6 + timedelta(seconds=3), retry_seconds=300.0
+        )
+    assert (await store.get_state()).next_count_at == t6 + timedelta(seconds=301)
 
 
 async def check_growth_verification_and_manual_collect(
@@ -324,7 +344,9 @@ async def check_growth_verification_and_manual_collect(
     assert collected.laid_today == 0
     assert await store.get_pending() is None
     with pytest.raises(EggConflictError):
-        await store.resolve_pending(again.id, accept=True, now=t1 + timedelta(seconds=6))
+        await store.resolve_pending(
+            again.id, accept=True, now=t1 + timedelta(seconds=6), retry_seconds=300.0
+        )
 
     # Рост, подтверждённый второй проверкой: lay ровно один раз.
     t2 = t1 + timedelta(minutes=10)
@@ -707,20 +729,47 @@ async def check_reject_bootstrap_pending(store: EggStore, clock: ContractClock) 
     pending = await store.apply_count(claim.id, now=base, min_confidence=0.7, next_count_at=base)
     assert pending.status == "pending"
     assert (await store.get_state()).initialized is False
-    resolved = await store.resolve_pending(claim.id, accept=False, now=base + timedelta(seconds=1))
+    days_before = await store.list_days()
+    reject_time = base + timedelta(seconds=1)
+    resolved = await store.resolve_pending(
+        claim.id, accept=False, now=reject_time, retry_seconds=300.0
+    )
     assert resolved.resolution == "rejected"
     state = await store.get_state()
-    assert state.initialized is True
-    assert state.current_eggs == 4
-    assert state.dirty is False
+    assert state.initialized is False
+    assert state.current_eggs == 0
+    assert state.laid_today == 0
+    assert state.dirty is True
     assert state.pending_count_id is None
-    # next_count_at не перезаписывается на now (сохраняется текущее значение).
-    assert state.next_count_at == base
-    # Следующий claim разрешён (pending снят, baseline известен).
+    assert state.last_count_at is None
+    assert state.next_count_at == reject_time + timedelta(seconds=300)
+    assert await store.list_lays() == []
+    assert await store.list_days() == days_before
+    # До retry новый подсчёт не разрешён.
+    assert (
+        await store.claim_count(
+            now=reject_time + timedelta(seconds=1),
+            max_calls_per_hour=100,
+            next_count_at=reject_time + timedelta(seconds=300),
+        )
+        is None
+    )
+    # Повторное отклонение идемпотентно, подтверждение отклонённого — конфликт.
+    assert (
+        await store.resolve_pending(
+            claim.id, accept=False, now=reject_time + timedelta(seconds=2), retry_seconds=300.0
+        )
+    ).resolution == "already_resolved"
+    with pytest.raises(EggConflictError):
+        await store.resolve_pending(
+            claim.id, accept=True, now=reject_time + timedelta(seconds=3), retry_seconds=300.0
+        )
+    assert (await store.get_state()).next_count_at == reject_time + timedelta(seconds=300)
+    # После retry подсчёт снова разрешён; bootstrap остаётся неинициализированным.
     next_claim = await store.claim_count(
-        now=base + timedelta(seconds=2),
+        now=reject_time + timedelta(seconds=300),
         max_calls_per_hour=100,
-        next_count_at=base + timedelta(seconds=300),
+        next_count_at=reject_time + timedelta(seconds=600),
     )
     assert next_claim is not None
 
@@ -748,18 +797,55 @@ async def check_reject_preserves_late_visit_dirty(store: EggStore, clock: Contra
     )
     quiet_until = await store.note_bird_activity(visit_time, visit_time, 120.0)
     assert quiet_until == visit_time + timedelta(seconds=120)
-    # Reject в 10:30 сохраняет dirty и quiet-границу (не now).
+    # Reject в 10:30: retry=30s даёт 10:30:30 (quiet-граница 10:22 раньше и не мешает).
     reject_time = base + timedelta(minutes=30)
-    resolved = await store.resolve_pending(pending_claim.id, accept=False, now=reject_time)
+    resolved = await store.resolve_pending(
+        pending_claim.id, accept=False, now=reject_time, retry_seconds=30.0
+    )
     assert resolved.resolution == "rejected"
     state = await store.get_state()
     assert state.initialized is True
-    assert state.current_eggs == 4
+    assert state.current_eggs == 2
+    assert state.laid_today == 0
     assert state.dirty is True
     assert state.pending_count_id is None
-    assert state.next_count_at == visit_time + timedelta(seconds=120)
-    assert state.next_count_at != reject_time
-    assert state.last_count_at == reject_time
+    assert state.last_count_at == base
+    assert state.last_count_at != reject_time
+    assert state.next_count_at == reject_time + timedelta(seconds=30)
+    # Более поздняя quiet-граница не уменьшается reject'ом.
+    assert state.next_count_at != visit_time + timedelta(seconds=120)
+    assert await store.list_lays() == []
+
+    # Второй сценарий: quiet-граница позже now+retry сохраняется.
+    t1 = reject_time + timedelta(seconds=40)
+    second_claim = await _make_count(store, now=t1, eggs=5, confidence=0.3)
+    second_pending = await store.apply_count(
+        second_claim.id, now=t1, min_confidence=0.7, next_count_at=t1
+    )
+    assert second_pending.status == "pending"
+    later_visit = t1 + timedelta(minutes=2)
+    await store.record_visit(
+        CoopVisitDraft(
+            frigate_event_id="evt-during-pending-2",
+            camera="coop",
+            started_at=later_visit - timedelta(seconds=30),
+            ended_at=later_visit,
+        ),
+        later_visit,
+    )
+    later_quiet = await store.note_bird_activity(later_visit, later_visit, 120.0)
+    assert later_quiet == later_visit + timedelta(seconds=120)
+    second_reject = later_visit + timedelta(seconds=10)
+    resolved2 = await store.resolve_pending(
+        second_claim.id, accept=False, now=second_reject, retry_seconds=30.0
+    )
+    assert resolved2.resolution == "rejected"
+    state = await store.get_state()
+    assert state.current_eggs == 2
+    assert state.last_count_at == base
+    assert state.dirty is True
+    assert state.next_count_at == later_quiet
+    assert state.next_count_at == max(second_reject + timedelta(seconds=30), later_quiet)
 
 
 async def check_bootstrap_pending_accept(store: EggStore, clock: ContractClock) -> None:
@@ -768,7 +854,9 @@ async def check_bootstrap_pending_accept(store: EggStore, clock: ContractClock) 
     claim = await _make_count(store, now=base, eggs=4, confidence=0.3)
     pending = await store.apply_count(claim.id, now=base, min_confidence=0.7, next_count_at=base)
     assert pending.status == "pending"
-    resolved = await store.resolve_pending(claim.id, accept=True, now=base + timedelta(seconds=1))
+    resolved = await store.resolve_pending(
+        claim.id, accept=True, now=base + timedelta(seconds=1), retry_seconds=300.0
+    )
     assert resolved.resolution == "accepted"
     state = await store.get_state()
     assert state.initialized is True
@@ -791,7 +879,9 @@ async def check_hen_occluded_growth_pending(store: EggStore, clock: ContractCloc
     assert state.current_eggs == 0
     assert state.pending_count_id == pending.id
     assert state.dirty is False
-    resolved = await store.resolve_pending(claim.id, accept=True, now=base + timedelta(seconds=1))
+    resolved = await store.resolve_pending(
+        claim.id, accept=True, now=base + timedelta(seconds=1), retry_seconds=300.0
+    )
     assert resolved.resolution == "accepted"
     state = await store.get_state()
     assert state.initialized is True
@@ -800,7 +890,9 @@ async def check_hen_occluded_growth_pending(store: EggStore, clock: ContractCloc
     assert state.pending_count_id is None
     assert await store.list_lays() == []
     assert (
-        await store.resolve_pending(claim.id, accept=True, now=base + timedelta(seconds=2))
+        await store.resolve_pending(
+            claim.id, accept=True, now=base + timedelta(seconds=2), retry_seconds=300.0
+        )
     ).resolution == "already_resolved"
 
     # Рост при курице (3 → 5): pending, accept → lay на 2 один раз, без collection.
@@ -821,7 +913,9 @@ async def check_hen_occluded_growth_pending(store: EggStore, clock: ContractCloc
     state = await store.get_state()
     assert state.pending_count_id == pending.id
     assert state.current_eggs == 3
-    resolved = await store.resolve_pending(claim.id, accept=True, now=t1 + timedelta(seconds=1))
+    resolved = await store.resolve_pending(
+        claim.id, accept=True, now=t1 + timedelta(seconds=1), retry_seconds=300.0
+    )
     assert resolved.resolution == "accepted"
     state = await store.get_state()
     assert state.current_eggs == 5
@@ -833,7 +927,9 @@ async def check_hen_occluded_growth_pending(store: EggStore, clock: ContractCloc
     assert lays[0].delta == 2
     assert lays[0].eggs_after == 5
     assert (
-        await store.resolve_pending(claim.id, accept=True, now=t1 + timedelta(seconds=2))
+        await store.resolve_pending(
+            claim.id, accept=True, now=t1 + timedelta(seconds=2), retry_seconds=300.0
+        )
     ).resolution == "already_resolved"
     assert len(await store.list_lays()) == 1
     assert (await store.get_state()).laid_today == 2
@@ -1019,7 +1115,9 @@ async def check_concurrency(store: EggStore, clock: ContractClock) -> None:
     # Параллельные resolve_pending(accept) и collect_manual: один из порядков,
     # итоговое состояние согласовано (current=0, pending снят, lay не дублируется).
     resolve_result, _collect_result = await asyncio.gather(
-        store.resolve_pending(winner.id, accept=True, now=t1 + timedelta(seconds=1)),
+        store.resolve_pending(
+            winner.id, accept=True, now=t1 + timedelta(seconds=1), retry_seconds=300.0
+        ),
         store.collect_manual(t1 + timedelta(seconds=1)),
         return_exceptions=True,
     )
@@ -1035,11 +1133,96 @@ async def check_concurrency(store: EggStore, clock: ContractClock) -> None:
         assert [lay.count_id for lay in lays if lay.count_id == winner.id] == [winner.id]
 
 
+async def check_list_pending_visits(store: EggStore, clock: ContractClock) -> None:
+    state = await store.get_state()
+    base = _base(state.day)
+
+    def draft(event_id: str, ended_at: datetime) -> CoopVisitDraft:
+        return CoopVisitDraft(
+            frigate_event_id=event_id,
+            camera="coop",
+            started_at=ended_at - timedelta(seconds=10),
+            ended_at=ended_at,
+        )
+
+    before_prev = await store.record_visit(draft("evt-pv-1", base + timedelta(minutes=1)), base)
+    at_prev = await store.record_visit(draft("evt-pv-2", base + timedelta(minutes=2)), base)
+    in1 = await store.record_visit(draft("evt-pv-3", base + timedelta(minutes=3)), base)
+    in2 = await store.record_visit(draft("evt-pv-4", base + timedelta(minutes=4)), base)
+    at_count = await store.record_visit(draft("evt-pv-5", base + timedelta(minutes=5)), base)
+    after_count = await store.record_visit(draft("evt-pv-6", base + timedelta(minutes=6)), base)
+    photo = "visit_66666666-6666-4666-8666-666666666666.jpg"
+    assert await store.set_visit_photo(in1.id, photo, base) is True
+
+    previous = base + timedelta(minutes=2)
+    counted_at = base + timedelta(minutes=5)
+    # Без связанного визита: (previous, counted_at], без фото тоже попадают.
+    bare = CoopEggCount(id=uuid.uuid4(), counted_at=counted_at, current_before=0, visit_id=None)
+    selected = await store.list_pending_visits(bare, previous)
+    assert [visit.id for visit in selected] == [at_count.id, in2.id, in1.id]
+    assert selected[0].photo_file is None
+    assert selected[1].photo_file is None
+    assert selected[2].photo_file == photo
+    # previous_counted_at=None (bootstrap): завершившиеся до counted_at включительно.
+    bootstrap = await store.list_pending_visits(bare, None)
+    assert [visit.id for visit in bootstrap] == [
+        at_count.id,
+        in2.id,
+        in1.id,
+        at_prev.id,
+        before_prev.id,
+    ]
+    assert after_count.id not in {visit.id for visit in bootstrap}
+    # Обязательный связанный визит вне интервала добавляется.
+    linked_old = CoopEggCount(
+        id=uuid.uuid4(), counted_at=counted_at, current_before=0, visit_id=before_prev.id
+    )
+    selected = await store.list_pending_visits(linked_old, previous)
+    assert [visit.id for visit in selected] == [at_count.id, in2.id, in1.id, before_prev.id]
+    # Связанный визит внутри интервала не дублируется.
+    linked_inside = CoopEggCount(
+        id=uuid.uuid4(), counted_at=counted_at, current_before=0, visit_id=in2.id
+    )
+    selected = await store.list_pending_visits(linked_inside, previous)
+    assert [visit.id for visit in selected] == [at_count.id, in2.id, in1.id]
+    assert len({visit.id for visit in selected}) == len(selected)
+    assert await store.list_pending_visits(bare, previous, limit=0) == []
+
+    # Лимит: обязательный связанный визит сохраняется, даже если он вне лимита.
+    new_base = base + timedelta(hours=1)
+    extras = []
+    for index in range(14):
+        ended = new_base + timedelta(minutes=10 + index)
+        extras.append(await store.record_visit(draft(f"evt-pv-many-{index}", ended), new_base))
+    many_linked = CoopEggCount(
+        id=uuid.uuid4(),
+        counted_at=new_base + timedelta(minutes=30),
+        current_before=0,
+        visit_id=extras[0].id,
+    )
+    limited = await store.list_pending_visits(many_linked, new_base + timedelta(minutes=9), limit=5)
+    assert len(limited) == 5
+    assert [visit.id for visit in limited[:-1]] == [
+        extras[13].id,
+        extras[12].id,
+        extras[11].id,
+        extras[10].id,
+    ]
+    assert limited[-1].id == extras[0].id
+    assert len({visit.id for visit in limited}) == 5
+    default_limited = await store.list_pending_visits(many_linked, new_base + timedelta(minutes=9))
+    assert len(default_limited) == 12
+    assert default_limited[0].id == extras[13].id
+    assert default_limited[-1].id == extras[0].id
+    assert len({visit.id for visit in default_limited}) == 12
+
+
 CONTRACT_CHECKS = (
     ("bootstrap_collection_lay", check_bootstrap_collection_lay),
     ("hen_occluded_errors_pending", check_hen_occluded_errors_and_pending),
     ("hen_occluded_growth_pending", check_hen_occluded_growth_pending),
     ("list_visits", check_list_visits),
+    ("list_pending_visits", check_list_pending_visits),
     ("growth_verification_manual_collect", check_growth_verification_and_manual_collect),
     ("claim_budget_cursor_quiet", check_claim_budget_cursor_and_quiet),
     ("visits_rollover_daily_night", check_visits_rollover_daily_and_night),

@@ -77,6 +77,20 @@ def test_index_page_coop_markup() -> None:
     assert "buildCoopVisitNode" in visits_render.group(0)
     assert "formatApiError(" in html
     assert ".coop-pending.hidden" in html
+    # Фото визитов в pending-блоке: подзаголовок, список, signature и keyed-узел.
+    assert "Визиты кур" in html
+    assert ".coop-pending-visits" in html
+    pending_render = re.search(
+        r"function renderCoopPending\([\s\S]*?\n  function renderCoopOverview\(",
+        html,
+    )
+    assert pending_render is not None
+    pending_block = pending_render.group(0)
+    assert "pending.visits" in pending_block
+    assert "visitsSignature" in pending_block
+    assert "buildCoopVisitNode" in pending_block
+    assert 'textContent = "Визиты кур"' in pending_block
+    assert "innerHTML" not in pending_block
     # Попап просмотра фото: разметка, стили и обработчики.
     assert (
         '<div id="coop-photo-viewer" class="coop-photo-viewer hidden" '
