@@ -154,6 +154,7 @@ class EggStore(Protocol):
     async def rollover_day(self, now: datetime, day: date) -> CoopEggState: ...
     async def record_visit(self, draft: CoopVisitDraft, now: datetime) -> CoopVisit: ...
     async def get_last_visit(self) -> CoopVisit | None: ...
+    async def list_visits(self, limit: int = 12) -> list[CoopVisit]: ...
     async def list_visits_missing_photos(
         self,
         now: datetime | None = None,
@@ -341,6 +342,15 @@ class InMemoryEggStore:
             if not self._visits:
                 return None
             return max(self._visits.values(), key=lambda v: (v.ended_at, v.created_at, str(v.id)))
+
+    async def list_visits(self, limit: int = 12) -> list[CoopVisit]:
+        async with self._lock:
+            visits = sorted(
+                self._visits.values(),
+                key=lambda v: (v.ended_at, v.created_at, str(v.id)),
+                reverse=True,
+            )
+            return visits[: max(0, limit)]
 
     async def list_visits_missing_photos(
         self,
@@ -677,9 +687,7 @@ class InMemoryEggStore:
                 raise EggConflictError("подсчёт уже обработан")
             self._check_baseline(count)
             if (
-                count.hen_present is True
-                or count.occluded is True
-                or count.error is not None
+                count.error is not None
                 or count.eggs is None
                 or count.confidence is None
                 or count.hen_present is None
@@ -695,7 +703,21 @@ class InMemoryEggStore:
                 if next_count_at is not None:
                     self._set_state(next_count_at=next_count_at, updated_at=now)
                 return updated
-            if count.confidence < min_confidence:
+            requires_review = count.hen_present is True or count.occluded is True
+            if requires_review and not (
+                count.confidence >= min_confidence and count.eggs > count.current_before
+            ):
+                updated = self._update_count(
+                    count,
+                    status="ignored",
+                    outcome="unknown",
+                    delta=None,
+                    completed_at=now,
+                )
+                if next_count_at is not None:
+                    self._set_state(next_count_at=next_count_at, updated_at=now)
+                return updated
+            if requires_review or count.confidence < min_confidence:
                 if self._state.pending_count_id is not None:
                     raise EggConflictError("уже есть неразрешённая проверка")
                 updated = self._update_count(
@@ -1230,6 +1252,16 @@ class PostgresEggStore:
             )
         return None if row is None else _row_to_visit(row)
 
+    async def list_visits(self, limit: int = 12) -> list[CoopVisit]:
+        async with db_operation("чтение последних визитов"):
+            pool = await self._database.get_pool()
+            rows = await pool.fetch(
+                f"SELECT {_VISIT_COLUMNS} FROM coop_visits "
+                "ORDER BY ended_at DESC, created_at DESC, id DESC LIMIT $1",
+                max(0, limit),
+            )
+        return [_row_to_visit(row) for row in rows]
+
     async def list_visits_missing_photos(
         self,
         now: datetime | None = None,
@@ -1638,9 +1670,7 @@ class PostgresEggStore:
                     if state.current_eggs != count.current_before:
                         raise EggConflictError("устаревший подсчёт")
                     if (
-                        count.hen_present is True
-                        or count.occluded is True
-                        or count.error is not None
+                        count.error is not None
                         or count.eggs is None
                         or count.confidence is None
                         or count.hen_present is None
@@ -1658,7 +1688,23 @@ class PostgresEggStore:
                                 conn, next_count_at=next_count_at, updated_at=now
                             )
                         return _row_to_count(updated_row)
-                    if count.confidence < min_confidence:
+                    requires_review = count.hen_present is True or count.occluded is True
+                    if requires_review and not (
+                        count.confidence >= min_confidence and count.eggs > count.current_before
+                    ):
+                        updated_row = await conn.fetchrow(
+                            "UPDATE coop_egg_counts SET status = 'ignored', outcome = 'unknown', "
+                            "delta = NULL, completed_at = $2 WHERE id = $1 "
+                            f"RETURNING {_COUNT_COLUMNS}",
+                            count_id,
+                            now,
+                        )
+                        if next_count_at is not None:
+                            await self._update_state(
+                                conn, next_count_at=next_count_at, updated_at=now
+                            )
+                        return _row_to_count(updated_row)
+                    if requires_review or count.confidence < min_confidence:
                         if state.pending_count_id is not None:
                             raise EggConflictError("уже есть неразрешённая проверка")
                         updated_row = await conn.fetchrow(

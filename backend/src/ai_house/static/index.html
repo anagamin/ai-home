@@ -649,6 +649,8 @@
     </div>
     <div id="coop-message" class="coop-message" aria-live="polite"></div>
     <div id="coop-pending" class="coop-pending hidden"></div>
+    <h3>Последние визиты</h3>
+    <div id="coop-visits" class="coop-list"></div>
     <h3>Недавно снесли</h3>
     <div id="coop-lays" class="coop-list"></div>
     <h3>История по дням</h3>
@@ -962,6 +964,16 @@ var AIHouseCoopLogic = (function () {
     };
   }
 
+  function normalizeVisit(value) {
+    if (!isObject(value) || typeof value.id !== "string" || !value.id) { return null; }
+    return {
+      id: value.id,
+      started_at: typeof value.started_at === "string" ? value.started_at : "",
+      ended_at: typeof value.ended_at === "string" ? value.ended_at : "",
+      photo_url: nullableString(value.photo_url)
+    };
+  }
+
   function normalizeDay(value) {
     if (!isObject(value) || typeof value.day !== "string" || !value.day) { return null; }
     return {
@@ -981,6 +993,29 @@ var AIHouseCoopLogic = (function () {
       if (!isNaN(at) && !isNaN(bt) && at !== bt) { return bt - at; }
       var as = typeof a.laid_at === "string" ? a.laid_at : "";
       var bs = typeof b.laid_at === "string" ? b.laid_at : "";
+      if (as !== bs) { return as < bs ? 1 : -1; }
+      var aid = typeof a.id === "string" ? a.id : "";
+      var bid = typeof b.id === "string" ? b.id : "";
+      return aid < bid ? 1 : (aid > bid ? -1 : 0);
+    });
+    return copy;
+  }
+
+  function sortVisits(visits) {
+    if (!Array.isArray(visits)) { return []; }
+    var copy = visits.filter(function (item) { return isObject(item); }).slice();
+    copy.sort(function (a, b) {
+      var ae = Date.parse(a.ended_at);
+      var be = Date.parse(b.ended_at);
+      if (!isNaN(ae) && !isNaN(be) && ae !== be) { return be - ae; }
+      var ase = typeof a.ended_at === "string" ? a.ended_at : "";
+      var bse = typeof b.ended_at === "string" ? b.ended_at : "";
+      if (ase !== bse) { return ase < bse ? 1 : -1; }
+      var ast = Date.parse(a.started_at);
+      var bst = Date.parse(b.started_at);
+      if (!isNaN(ast) && !isNaN(bst) && ast !== bst) { return bst - ast; }
+      var as = typeof a.started_at === "string" ? a.started_at : "";
+      var bs = typeof b.started_at === "string" ? b.started_at : "";
       if (as !== bs) { return as < bs ? 1 : -1; }
       var aid = typeof a.id === "string" ? a.id : "";
       var bid = typeof b.id === "string" ? b.id : "";
@@ -1011,6 +1046,13 @@ var AIHouseCoopLogic = (function () {
         if (normalized) { lays.push(normalized); }
       });
     }
+    var visits = [];
+    if (Array.isArray(data.visits)) {
+      data.visits.forEach(function (item) {
+        var normalized = normalizeVisit(item);
+        if (normalized) { visits.push(normalized); }
+      });
+    }
     var days = [];
     if (Array.isArray(data.days)) {
       data.days.forEach(function (item) {
@@ -1030,6 +1072,7 @@ var AIHouseCoopLogic = (function () {
         next_count_at: nullableString(state.next_count_at)
       },
       pending: normalizePending(data.pending),
+      visits: sortVisits(visits),
       lays: sortLays(lays),
       days: sortDays(days),
       house_timezone: typeof data.house_timezone === "string" ? data.house_timezone : ""
@@ -1099,11 +1142,13 @@ var AIHouseCoopLogic = (function () {
   return {
     PHOTO_NAME_RE: PHOTO_NAME_RE,
     normalizeOverview: normalizeOverview,
+    normalizeVisit: normalizeVisit,
     formatEggCount: formatEggCount,
     formatConfidence: formatConfidence,
     buildPendingPayload: buildPendingPayload,
     photoUrl: photoUrl,
     sortLays: sortLays,
+    sortVisits: sortVisits,
     sortDays: sortDays,
     formatLocalTime: formatLocalTime
   };
@@ -1173,6 +1218,7 @@ var AIHouseCoopLogic = (function () {
   var coopCollectButton = document.getElementById("coop-collect-button");
   var coopMessage = document.getElementById("coop-message");
   var coopPendingBox = document.getElementById("coop-pending");
+  var coopVisits = document.getElementById("coop-visits");
   var coopLays = document.getElementById("coop-lays");
   var coopDays = document.getElementById("coop-days");
 
@@ -2522,6 +2568,7 @@ var AIHouseCoopLogic = (function () {
   var coopTimezone = "";
   var coopCollectBusy = false;
   var coopPendingBusy = false;
+  var coopVisitsSignature = null;
   var coopLaysSignature = null;
   var coopDaysSignature = null;
   var coopPendingSignature = null;
@@ -2568,9 +2615,11 @@ var AIHouseCoopLogic = (function () {
 
   function resetCoopView() {
     coopTimezone = "";
+    coopVisitsSignature = null;
     coopLaysSignature = null;
     coopDaysSignature = null;
     coopPendingSignature = null;
+    clearElement(coopVisits);
     clearElement(coopLays);
     clearElement(coopDays);
     clearElement(coopPendingBox);
@@ -2606,23 +2655,27 @@ var AIHouseCoopLogic = (function () {
   }
 
   function renderCoopLoading() {
+    coopVisitsSignature = null;
     coopLaysSignature = null;
     coopDaysSignature = null;
     coopPendingSignature = null;
     clearElement(coopPendingBox);
     coopPendingBox.classList.add("hidden");
     resetCoopSummary();
+    renderCoopListLoading(coopVisits);
     renderCoopListLoading(coopLays);
     clearElement(coopDays);
   }
 
   function renderCoopError(message) {
+    coopVisitsSignature = null;
     coopLaysSignature = null;
     coopDaysSignature = null;
     coopPendingSignature = null;
     clearElement(coopPendingBox);
     coopPendingBox.classList.add("hidden");
     resetCoopSummary();
+    clearElement(coopVisits);
     clearElement(coopDays);
     clearElement(coopLays);
     var box = document.createElement("div");
@@ -2727,6 +2780,68 @@ var AIHouseCoopLogic = (function () {
     while (container.children.length > desired.length) {
       container.removeChild(container.lastChild);
     }
+  }
+
+  function buildCoopVisitNode(visit) {
+    var row = document.createElement("div");
+    row.className = "coop-lay";
+    if (visit.photo_url) {
+      var img = document.createElement("img");
+      img.className = "coop-thumb";
+      img.loading = "lazy";
+      img.setAttribute("loading", "lazy");
+      img.alt = "Фото визита";
+      img.src = visit.photo_url;
+      row.appendChild(img);
+    }
+    var info = document.createElement("div");
+    info.className = "coop-lay-info";
+    var startText = AIHouseCoopLogic.formatLocalTime(visit.started_at, coopTimezone) || "—";
+    var endText = AIHouseCoopLogic.formatLocalTime(visit.ended_at, coopTimezone) || "—";
+    var line = startText + " — " + endText;
+    if (!visit.photo_url) {
+      line += " · без фото";
+    }
+    info.textContent = line;
+    row.appendChild(info);
+    return row;
+  }
+
+  function renderCoopVisits(visits) {
+    var signature = visits.map(function (visit) {
+      return [
+        visit.id,
+        visit.started_at,
+        visit.ended_at,
+        visit.photo_url || ""
+      ].join("|");
+    }).join(";");
+    if (signature === coopVisitsSignature && coopVisits.childElementCount) {
+      return;
+    }
+    coopVisitsSignature = signature;
+    if (!visits.length) {
+      clearElement(coopVisits);
+      var empty = document.createElement("div");
+      empty.className = "state-status";
+      empty.textContent = "Визитов пока нет";
+      coopVisits.appendChild(empty);
+      return;
+    }
+    renderKeyedCoopList(
+      coopVisits,
+      visits,
+      function (visit) { return visit.id + "|" + (visit.photo_url || ""); },
+      function (visit) {
+        return [
+          visit.started_at,
+          visit.ended_at,
+          visit.photo_url || "",
+          coopTimezone
+        ].join("|");
+      },
+      buildCoopVisitNode
+    );
   }
 
   function renderCoopLays(lays) {
@@ -2885,6 +3000,7 @@ var AIHouseCoopLogic = (function () {
     coopCollectButton.disabled = coopCollectBusy;
     updateCoopSummary(overview.state);
     renderCoopPending(overview.pending);
+    renderCoopVisits(overview.visits);
     renderCoopLays(overview.lays);
     renderCoopDays(overview.days);
   }

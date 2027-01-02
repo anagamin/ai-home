@@ -219,6 +219,8 @@ def classify_count(
 ) -> CountClass:
     """Чистая классификация подсчёта N по правилам (без обращения к БД)."""
     if hen_present or occluded:
+        if confidence >= min_confidence and eggs > current_eggs:
+            return "pending"
         return "ignored"
     if confidence < min_confidence:
         return "pending"
@@ -374,7 +376,11 @@ class EggTrackerWorker:
         completed_events: list[FrigateEvent],
         cursor: datetime,
     ) -> bool:
-        """Записывает визиты/quiet и двигает курсор; возвращает наличие активной птицы."""
+        """Записывает визиты/quiet и двигает курсор.
+
+        Возвращает наличие блокирующей nest-активности (активное bird-событие
+        камеры coop в зоне nest, ещё не достигшее границы start_time + quiet).
+        """
         known_unfinished = [
             event for event in active_events if self._is_coop_bird(event) and event.end_time is None
         ]
@@ -384,8 +390,17 @@ class EggTrackerWorker:
             for event in completed_events
             if self._is_coop_bird(event) and event.end_time is None
         )
-        if known_unfinished:
-            await self._store.note_bird_activity(now, now, self._settings.egg_quiet_seconds)
+        quiet_seconds = self._settings.egg_quiet_seconds
+        has_blocking_activity = False
+        for event in known_unfinished:
+            if self._settings.egg_zone not in event.zones:
+                continue
+            start_dt = datetime.fromtimestamp(event.start_time, tz=UTC)
+            # Активное nest-событие блокирует подсчёт только до своей границы
+            # start_time + quiet; после неё не сдвигает таймер и не блокирует.
+            if now < start_dt + timedelta(seconds=quiet_seconds):
+                await self._store.note_bird_activity(start_dt, now, quiet_seconds)
+                has_blocking_activity = True
         completed_valid = [
             event
             for event in completed_events
@@ -394,9 +409,9 @@ class EggTrackerWorker:
         for event in completed_valid:
             assert event.end_time is not None
             end_dt = datetime.fromtimestamp(event.end_time, tz=UTC)
-            await self._store.note_bird_activity(end_dt, now, self._settings.egg_quiet_seconds)
             if self._settings.egg_zone not in event.zones:
                 continue
+            await self._store.note_bird_activity(end_dt, now, quiet_seconds)
             start_dt = datetime.fromtimestamp(event.start_time, tz=UTC)
             if end_dt < start_dt:
                 continue
@@ -423,7 +438,7 @@ class EggTrackerWorker:
             new_cursor = datetime.fromtimestamp(max_start, tz=UTC)
             if new_cursor > cursor:
                 await self._store.advance_event_cursor(new_cursor, now)
-        return bool(known_unfinished)
+        return has_blocking_activity
 
     def _photo_retry_at(self, visit: CoopVisit, now: datetime) -> datetime:
         attempt_number = visit.photo_attempts + 1
@@ -560,6 +575,7 @@ class EggTrackerWorker:
     async def _maybe_count(
         self, now: datetime, today: date, state: CoopEggState, has_active: bool
     ) -> None:
+        """Запускает подсчёт, если нет блокирующей nest-активности и сработал триггер."""
         if has_active:
             return
         if state.pending_count_id is not None:
@@ -709,7 +725,7 @@ class EggTrackerWorker:
         )
         if result.hen_present or result.occluded:
             try:
-                await self._store.apply_count(
+                applied = await self._store.apply_count(
                     claim.id,
                     now=now,
                     min_confidence=min_confidence,
@@ -719,6 +735,19 @@ class EggTrackerWorker:
                 logger.warning("Подсчёт яиц %s устарел: %s", claim.id, exc)
                 return
             reason = "hen_present" if result.hen_present else "occluded"
+            if applied.status == "pending":
+                await self._dlog(
+                    "warning",
+                    "Рост при курице/перекрытии требует ручной проверки",
+                    {
+                        "count_id": str(applied.id),
+                        "count": result.eggs,
+                        "confidence": result.confidence,
+                        "status": "pending",
+                        "reason": reason,
+                    },
+                )
+                return
             await self._dlog(
                 "info",
                 "Подсчёт яиц пропущен: курица или перекрытие",
@@ -866,7 +895,7 @@ class EggTrackerWorker:
         )
         if result2.hen_present or result2.occluded:
             try:
-                await self._store.apply_count(
+                applied = await self._store.apply_count(
                     verification.id,
                     now=now,
                     min_confidence=min_confidence,
@@ -875,12 +904,26 @@ class EggTrackerWorker:
             except EggConflictError as exc:
                 logger.warning("Вторая проверка %s устарела: %s", verification.id, exc)
                 return
+            reason2 = "hen_present" if result2.hen_present else "occluded"
+            if applied.status == "pending":
+                await self._dlog(
+                    "warning",
+                    "Рост при курице/перекрытии требует ручной проверки",
+                    {
+                        "count_id": str(applied.id),
+                        "count": result2.eggs,
+                        "confidence": result2.confidence,
+                        "status": "pending",
+                        "reason": reason2,
+                    },
+                )
+                return
             await self._dlog(
                 "info",
                 "Вторая проверка роста пропущена: курица или перекрытие",
                 {
                     "count_id": str(verification.id),
-                    "reason": "hen_present" if result2.hen_present else "occluded",
+                    "reason": reason2,
                     "status": "ignored",
                     "outcome": "unknown",
                 },

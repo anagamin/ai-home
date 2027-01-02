@@ -49,6 +49,7 @@ from ai_house.eggs import (
     CoopEggCount,
     CoopEggState,
     CoopLayEvent,
+    CoopVisit,
     EggConflictError,
     EggNotFoundError,
     EggStore,
@@ -403,6 +404,13 @@ class CoopLayItem(BaseModel):
     photo_url: str | None
 
 
+class CoopVisitItem(BaseModel):
+    id: str
+    started_at: str
+    ended_at: str
+    photo_url: str | None
+
+
 class CoopDayItem(BaseModel):
     day: str
     laid_count: int
@@ -413,6 +421,7 @@ class CoopDayItem(BaseModel):
 class CoopOverviewResponse(BaseModel):
     state: CoopStateItem
     pending: CoopPendingItem | None
+    visits: list[CoopVisitItem]
     lays: list[CoopLayItem]
     days: list[CoopDayItem]
     house_timezone: str
@@ -472,6 +481,15 @@ def _coop_lay_item(lay: CoopLayEvent) -> CoopLayItem:
         delta=lay.delta,
         eggs_after=lay.eggs_after,
         photo_url=_coop_photo_url(lay.photo_file),
+    )
+
+
+def _coop_visit_item(visit: CoopVisit) -> CoopVisitItem:
+    return CoopVisitItem(
+        id=str(visit.id),
+        started_at=visit.started_at.isoformat(),
+        ended_at=visit.ended_at.isoformat(),
+        photo_url=_coop_photo_url(visit.photo_file),
     )
 
 
@@ -1283,6 +1301,7 @@ def create_app(
         try:
             state = await egg_store.get_state()
             pending = await egg_store.get_pending()
+            visits = await egg_store.list_visits(12)
             lays = await egg_store.list_lays(50)
             days = await egg_store.list_days(60)
         except DatabaseError:
@@ -1291,6 +1310,7 @@ def create_app(
         return CoopOverviewResponse(
             state=_coop_state_item(state),
             pending=None if pending is None else _coop_pending_item(pending),
+            visits=[_coop_visit_item(item) for item in visits],
             lays=[_coop_lay_item(item) for item in lays],
             days=[_coop_day_item(item) for item in days],
             house_timezone=app_settings.house_timezone.key,

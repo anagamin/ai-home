@@ -155,7 +155,7 @@ async def check_hen_occluded_errors_and_pending(store: EggStore, clock: Contract
     await store.apply_count(claim.id, now=base, min_confidence=0.7, next_count_at=base)
     assert (await store.get_state()).current_eggs == 2
 
-    # hen_present / occluded → ignored, счётчики не меняются, dirty сохраняется.
+    # hen_present / occluded без роста → ignored, счётчики не меняются, dirty сохраняется.
     t1 = base + timedelta(minutes=1)
     visit = await store.record_visit(
         CoopVisitDraft(
@@ -170,7 +170,7 @@ async def check_hen_occluded_errors_and_pending(store: EggStore, clock: Contract
     assert (await store.get_state()).dirty is True
     t2 = t1 + timedelta(minutes=1)
     claim = await _make_count(
-        store, now=t2, eggs=5, hen_present=True, next_count_at=t2 + timedelta(seconds=300)
+        store, now=t2, eggs=2, hen_present=True, next_count_at=t2 + timedelta(seconds=300)
     )
     ignored = await store.apply_count(
         claim.id, now=t2, min_confidence=0.7, next_count_at=t2 + timedelta(seconds=300)
@@ -184,7 +184,7 @@ async def check_hen_occluded_errors_and_pending(store: EggStore, clock: Contract
     assert state.pending_count_id is None
 
     t3 = t2 + timedelta(minutes=6)
-    claim = await _make_count(store, now=t3, eggs=4, occluded=True, next_count_at=t3)
+    claim = await _make_count(store, now=t3, eggs=1, occluded=True, next_count_at=t3)
     ignored = await store.apply_count(claim.id, now=t3, min_confidence=0.7, next_count_at=t3)
     assert ignored.status == "ignored"
     assert (await store.get_state()).current_eggs == 2
@@ -778,6 +778,124 @@ async def check_bootstrap_pending_accept(store: EggStore, clock: ContractClock) 
     assert await store.list_lays() == []
 
 
+async def check_hen_occluded_growth_pending(store: EggStore, clock: ContractClock) -> None:
+    state = await store.get_state()
+    base = _base(state.day)
+    # Bootstrap с перекрытием и ростом (0 → 3): pending, затем accept → baseline без кладки.
+    claim = await _make_count(store, now=base, eggs=3, occluded=True, confidence=0.9)
+    pending = await store.apply_count(claim.id, now=base, min_confidence=0.7, next_count_at=base)
+    assert pending.status == "pending"
+    assert pending.delta == 3
+    state = await store.get_state()
+    assert state.initialized is False
+    assert state.current_eggs == 0
+    assert state.pending_count_id == pending.id
+    assert state.dirty is False
+    resolved = await store.resolve_pending(claim.id, accept=True, now=base + timedelta(seconds=1))
+    assert resolved.resolution == "accepted"
+    state = await store.get_state()
+    assert state.initialized is True
+    assert state.current_eggs == 3
+    assert state.laid_today == 0
+    assert state.pending_count_id is None
+    assert await store.list_lays() == []
+    assert (
+        await store.resolve_pending(claim.id, accept=True, now=base + timedelta(seconds=2))
+    ).resolution == "already_resolved"
+
+    # Рост при курице (3 → 5): pending, accept → lay на 2 один раз, без collection.
+    t1 = base + timedelta(minutes=1)
+    claim = await _make_count(
+        store,
+        now=t1,
+        eggs=5,
+        hen_present=True,
+        confidence=0.9,
+        next_count_at=t1 + timedelta(seconds=300),
+    )
+    pending = await store.apply_count(
+        claim.id, now=t1, min_confidence=0.7, next_count_at=t1 + timedelta(seconds=300)
+    )
+    assert pending.status == "pending"
+    assert pending.delta == 2
+    state = await store.get_state()
+    assert state.pending_count_id == pending.id
+    assert state.current_eggs == 3
+    resolved = await store.resolve_pending(claim.id, accept=True, now=t1 + timedelta(seconds=1))
+    assert resolved.resolution == "accepted"
+    state = await store.get_state()
+    assert state.current_eggs == 5
+    assert state.laid_today == 2
+    assert state.pending_count_id is None
+    lays = await store.list_lays()
+    assert len(lays) == 1
+    assert lays[0].count_id == claim.id
+    assert lays[0].delta == 2
+    assert lays[0].eggs_after == 5
+    assert (
+        await store.resolve_pending(claim.id, accept=True, now=t1 + timedelta(seconds=2))
+    ).resolution == "already_resolved"
+    assert len(await store.list_lays()) == 1
+    assert (await store.get_state()).laid_today == 2
+
+    # Равенство и уменьшение при перекрытии → ignored; низкая уверенность → ignored.
+    t2 = t1 + timedelta(minutes=10)
+    for eggs, flagged in (
+        (5, {"occluded": True}),
+        (4, {"hen_present": True}),
+        (6, {"occluded": True, "confidence": 0.3}),
+    ):
+        claim = await _make_count(
+            store, now=t2, eggs=eggs, next_count_at=t2 + timedelta(seconds=300), **flagged
+        )
+        ignored = await store.apply_count(
+            claim.id, now=t2, min_confidence=0.7, next_count_at=t2 + timedelta(seconds=300)
+        )
+        assert ignored.status == "ignored"
+        state = await store.get_state()
+        assert state.current_eggs == 5
+        assert state.pending_count_id is None
+        assert state.dirty is False
+        t2 += timedelta(seconds=301)
+
+
+async def check_list_visits(store: EggStore, clock: ContractClock) -> None:
+    state = await store.get_state()
+    base = _base(state.day)
+    assert await store.list_visits() == []
+    assert await store.list_visits(0) == []
+    assert await store.list_visits(-5) == []
+
+    def draft(event_id: str, ended_at: datetime) -> CoopVisitDraft:
+        return CoopVisitDraft(
+            frigate_event_id=event_id,
+            camera="coop",
+            started_at=ended_at - timedelta(seconds=10),
+            ended_at=ended_at,
+        )
+
+    v1 = await store.record_visit(draft("evt-v1", base + timedelta(minutes=1)), base)
+    v2 = await store.record_visit(draft("evt-v2", base + timedelta(minutes=5)), base)
+    v3 = await store.record_visit(draft("evt-v3", base + timedelta(minutes=3)), base)
+    # Тот же ended_at, что у v3, но позже created_at → выше в выдаче.
+    v4 = await store.record_visit(
+        draft("evt-v4", base + timedelta(minutes=3)), base + timedelta(minutes=4)
+    )
+    photo = "visit_55555555-5555-4555-8555-555555555555.jpg"
+    assert await store.set_visit_photo(v2.id, photo, base) is True
+
+    visits = await store.list_visits()
+    assert [visit.id for visit in visits] == [v2.id, v4.id, v3.id, v1.id]
+    assert visits[0].photo_file == photo
+    assert visits[1].photo_file is None
+    assert visits[2].photo_file is None
+    assert visits[3].photo_file is None
+    limited = await store.list_visits(2)
+    assert [visit.id for visit in limited] == [v2.id, v4.id]
+    assert [visit.id for visit in await store.list_visits(1)] == [v2.id]
+    assert await store.list_visits(0) == []
+
+
 async def check_count_transition_guards(store: EggStore, clock: ContractClock) -> None:
     state = await store.get_state()
     base = _base(state.day)
@@ -920,6 +1038,8 @@ async def check_concurrency(store: EggStore, clock: ContractClock) -> None:
 CONTRACT_CHECKS = (
     ("bootstrap_collection_lay", check_bootstrap_collection_lay),
     ("hen_occluded_errors_pending", check_hen_occluded_errors_and_pending),
+    ("hen_occluded_growth_pending", check_hen_occluded_growth_pending),
+    ("list_visits", check_list_visits),
     ("growth_verification_manual_collect", check_growth_verification_and_manual_collect),
     ("claim_budget_cursor_quiet", check_claim_budget_cursor_and_quiet),
     ("visits_rollover_daily_night", check_visits_rollover_daily_and_night),

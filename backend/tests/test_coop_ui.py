@@ -36,12 +36,17 @@ def test_index_page_coop_markup() -> None:
         "Требуется проверка",
         "Подтвердить",
         "Отклонить",
+        "Последние визиты",
         "Недавно снесли",
         "История по дням",
         "обнаружено при пересчёте",
+        "без фото",
         "Требуется проверка",
     ):
         assert text in html, text
+    # Секция «Последние визиты» перед «Недавно снесли».
+    assert '<h3>Последние визиты</h3>\n    <div id="coop-visits" class="coop-list"></div>\n' in html
+    assert html.index('<div id="coop-visits"') < html.index('<div id="coop-lays"')
     # В фильтр «Отладки» добавлен источник egg-tracker.
     assert '<option value="egg-tracker">egg-tracker</option>' in html
     # Ключевые обращения к API и keyed-рендер/пауза вкладки.
@@ -51,15 +56,25 @@ def test_index_page_coop_markup() -> None:
     assert "loading" in html
     assert 'img.loading = "lazy"' in html
     assert "document.hidden" in html
+    assert "coopVisitsSignature" in html
+    assert "renderCoopVisits" in html
     assert "coopLaysSignature" in html
     assert "renderKeyedCoopList" in html
     assert "reloadCoopAfterMutation" in html
     keyed = re.search(
-        r"function renderKeyedCoopList\([\s\S]*?\n  function renderCoopLays\(",
+        r"function renderKeyedCoopList\([\s\S]*?\n  function buildCoopVisitNode\(",
         html,
     )
     assert keyed is not None
     assert "clearElement(" not in keyed.group(0)
+    visits_render = re.search(
+        r"function renderCoopVisits\([\s\S]*?\n  function renderCoopLays\(",
+        html,
+    )
+    assert visits_render is not None
+    assert "renderKeyedCoopList(" in visits_render.group(0)
+    assert "coopVisitsSignature" in visits_render.group(0)
+    assert "buildCoopVisitNode" in visits_render.group(0)
     assert "formatApiError(" in html
     assert ".coop-pending.hidden" in html
 

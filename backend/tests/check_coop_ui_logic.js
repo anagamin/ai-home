@@ -27,11 +27,13 @@ const logic = context.AIHouseCoopLogic;
 assert.ok(logic && typeof logic === "object");
 for (const name of [
   "normalizeOverview",
+  "normalizeVisit",
   "formatEggCount",
   "formatConfidence",
   "buildPendingPayload",
   "photoUrl",
   "sortLays",
+  "sortVisits",
   "sortDays",
   "formatLocalTime"
 ]) {
@@ -65,6 +67,24 @@ const overview = logic.normalizeOverview({
     reason: "сомнительно",
     photo_url: "/api/coop/photos/count_x.jpg"
   },
+  visits: [
+    {
+      id: "v-old",
+      started_at: "2026-12-31T20:00:00+00:00",
+      ended_at: "2026-12-31T20:01:00+00:00",
+      photo_url: null
+    },
+    {
+      id: "v-new",
+      started_at: "2027-01-01T09:00:00+00:00",
+      ended_at: "2027-01-01T09:05:00+00:00",
+      photo_url: "/api/coop/photos/visit_v-new.jpg"
+    },
+    null,
+    { id: "", started_at: "2027-01-01T09:00:00+00:00" },
+    { id: "v-bad-photo", started_at: "2027-01-01T08:00:00+00:00",
+      ended_at: "2027-01-01T08:05:00+00:00", photo_url: 42 }
+  ],
   lays: [
     {
       id: "l-old",
@@ -102,6 +122,13 @@ assert.strictEqual(overview.state.next_count_at, null);
 assert.strictEqual(overview.pending.id, "p1");
 assert.strictEqual(overview.pending.eggs, 6);
 assert.strictEqual(overview.pending.confidence, 0.42);
+assert.strictEqual(overview.visits.length, 3);
+assert.strictEqual(overview.visits[0].id, "v-new");
+assert.strictEqual(overview.visits[0].photo_url, "/api/coop/photos/visit_v-new.jpg");
+assert.strictEqual(overview.visits[1].id, "v-bad-photo");
+assert.strictEqual(overview.visits[1].photo_url, null);
+assert.strictEqual(overview.visits[2].id, "v-old");
+assert.strictEqual(overview.visits[2].photo_url, null);
 assert.strictEqual(overview.lays.length, 2);
 assert.strictEqual(overview.lays[0].id, "l-new");
 assert.strictEqual(overview.lays[1].id, "l-old");
@@ -113,6 +140,15 @@ assert.ok(emptyOverview);
 assert.strictEqual(emptyOverview.pending, null);
 assert.strictEqual(emptyOverview.state.current_eggs, 0);
 assert.strictEqual(emptyOverview.state.laid_today, 0);
+assert.deepStrictEqual(Array.from(emptyOverview.visits), []);
+assert.deepStrictEqual(
+  Array.from(logic.normalizeOverview({ state: {}, visits: "bad" }).visits),
+  []
+);
+assert.deepStrictEqual(
+  Array.from(logic.normalizeOverview({ state: {}, visits: [null, 5, {}] }).visits),
+  []
+);
 
 // formatEggCount / formatConfidence.
 assert.strictEqual(logic.formatEggCount(0), "0");
@@ -151,6 +187,51 @@ for (const bad of [
 ]) {
   assert.strictEqual(logic.photoUrl(bad), "");
 }
+
+// normalizeVisit / sortVisits: новые первыми по ended_at, вход не мутируется.
+assert.strictEqual(logic.normalizeVisit(null), null);
+assert.strictEqual(logic.normalizeVisit({}), null);
+assert.strictEqual(logic.normalizeVisit({ id: "" }), null);
+const normalizedVisit = logic.normalizeVisit({
+  id: "v1",
+  started_at: "2027-01-01T09:00:00+00:00",
+  ended_at: "2027-01-01T09:05:00+00:00",
+  photo_url: null
+});
+assert.ok(normalizedVisit);
+assert.strictEqual(normalizedVisit.id, "v1");
+assert.strictEqual(normalizedVisit.started_at, "2027-01-01T09:00:00+00:00");
+assert.strictEqual(normalizedVisit.ended_at, "2027-01-01T09:05:00+00:00");
+assert.strictEqual(normalizedVisit.photo_url, null);
+const visitsInput = [
+  {
+    id: "v-old",
+    started_at: "2027-01-01T08:00:00+00:00",
+    ended_at: "2027-01-01T08:05:00+00:00",
+    photo_url: null
+  },
+  {
+    id: "v-new",
+    started_at: "2027-01-02T08:00:00+00:00",
+    ended_at: "2027-01-02T08:05:00+00:00",
+    photo_url: "/api/coop/photos/visit_x.jpg"
+  },
+  {
+    id: "v-mid",
+    started_at: "2027-01-01T12:00:00+00:00",
+    ended_at: "2027-01-01T12:05:00+00:00",
+    photo_url: null
+  },
+  null
+];
+const visitsSorted = logic.sortVisits(visitsInput);
+assert.deepStrictEqual(
+  Array.from(visitsSorted, (item) => item.id),
+  ["v-new", "v-mid", "v-old"]
+);
+assert.deepStrictEqual(visitsInput.map((item) => item && item.id), ["v-old", "v-new", "v-mid", null]);
+assert.deepStrictEqual(Array.from(logic.sortVisits(null)), []);
+assert.deepStrictEqual(Array.from(logic.sortVisits("x")), []);
 
 // sortLays / sortDays: новые первыми, вход не мутируется.
 const laysInput = [

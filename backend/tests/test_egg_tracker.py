@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -337,6 +338,27 @@ def test_classify_count_rules() -> None:
     assert classify_count(initialized=True, **{**common, "confidence": 0.5}) == "pending"
     assert classify_count(initialized=True, **{**common, "hen_present": True}) == "ignored"
     assert classify_count(initialized=True, **{**common, "occluded": True}) == "ignored"
+    # Рост при курице/перекрытии: достоверный рост → pending, равенство/меньше → ignored.
+    assert (
+        classify_count(initialized=True, **{**common, "hen_present": True, "eggs": 6}) == "pending"
+    )
+    assert classify_count(initialized=True, **{**common, "occluded": True, "eggs": 6}) == "pending"
+    assert (
+        classify_count(
+            initialized=False, **{**common, "occluded": True, "eggs": 6, "current_eggs": 0}
+        )
+        == "pending"
+    )
+    assert (
+        classify_count(initialized=True, **{**common, "hen_present": True, "eggs": 2}) == "ignored"
+    )
+    assert classify_count(initialized=True, **{**common, "occluded": True, "eggs": 2}) == "ignored"
+    assert (
+        classify_count(
+            initialized=True, **{**common, "hen_present": True, "eggs": 6, "confidence": 0.5}
+        )
+        == "ignored"
+    )
 
 
 # --- Воркер ---
@@ -435,25 +457,108 @@ def test_worker_active_bird_shifts_quiet_and_blocks_count(tmp_path) -> None:
     async def scenario() -> None:
         await _bootstrap(env, eggs=2)
         env.clock.advance(600)
-        now = env.clock.dt.timestamp()
-        env.frigate.active = [_event("evt-active", start=now - 30, end=None, zones=("nest",))]
+        start = env.clock.dt.timestamp() - 30
+        env.frigate.active = [_event("evt-active", start=start, end=None, zones=("nest",))]
         await env.worker.run_once()
         state = await env.store.get_state()
-        assert state.next_count_at == env.clock.dt + timedelta(seconds=120)
+        boundary = datetime.fromtimestamp(start + 120, tz=UTC)
+        # Активное nest-событие блокирует до start_time + quiet, а не до now + quiet.
+        assert state.next_count_at == boundary
+        assert state.next_count_at == env.clock.dt + timedelta(seconds=90)
         assert env.ai is not None and len(env.ai.calls) == 1  # bootstrap only
         assert env.store._counts and len(env.store._counts) == 1
         assert env.store._visits == {}
-        # Пока птица активна, каждый цикл сдвигает quiet вперёд.
-        env.clock.advance(130)
+        # Пока now < границы, повторный цикл не сдвигает таймер дальше start_time + quiet.
+        env.clock.advance(50)
         await env.worker.run_once()
         state = await env.store.get_state()
-        assert state.next_count_at == env.clock.dt + timedelta(seconds=120)
+        assert state.next_count_at == boundary
+        assert len(env.ai.calls) == 1
+        # После границы событие остаётся активным, но не блокирует и не сдвигает quiet.
+        env.clock.advance(80)
+        await env.worker.run_once()
+        state = await env.store.get_state()
+        assert state.next_count_at == boundary
         assert len(env.ai.calls) == 1
         # Без активных птиц и без новых визитов подсчёта нет (dirty=false, idle не наступил).
         env.frigate.active = []
         env.clock.advance(130)
         await env.worker.run_once()
         assert len(env.ai.calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_worker_active_bird_outside_nest_does_not_block_or_shift(tmp_path) -> None:
+    env = _make_env(tmp_path)
+
+    async def scenario() -> None:
+        await _bootstrap(env, eggs=2)
+        before = (await env.store.get_state()).next_count_at
+        env.clock.advance(600)
+        now = env.clock.dt.timestamp()
+        active_outside = _event("evt-yard", start=now - 10, end=None, zones=("yard",))
+        env.frigate.active = [active_outside]
+        await env.worker.run_once()
+        state = await env.store.get_state()
+        assert state.next_count_at == before
+        assert env.ai is not None and len(env.ai.calls) == 1
+        assert env.store._visits == {}
+        # Вне nest событие не блокирует подсчёт: due-визит в nest подсчитывается,
+        # хотя птица в yard всё ещё активна.
+        _add_completed_nest_event(env, "evt-nest")
+        env.ai.replies.append(_reply(2))
+        await env.worker.run_once()
+        assert len(env.ai.calls) == 2
+        assert len(env.store._visits) == 1
+        state = await env.store.get_state()
+        assert state.dirty is False
+
+    asyncio.run(scenario())
+
+
+def test_worker_completed_event_outside_nest_no_quiet_cursor_advances(tmp_path) -> None:
+    env = _make_env(tmp_path)
+
+    async def scenario() -> None:
+        await _bootstrap(env, eggs=2)
+        before = (await env.store.get_state()).next_count_at
+        env.clock.advance(600)
+        now = env.clock.dt.timestamp()
+        start = now - 300
+        event = _event("evt-outside", start=start, end=now - 10, zones=("yard",))
+        env.frigate.completed.append(event)
+        await env.worker.run_once()
+        state = await env.store.get_state()
+        assert state.next_count_at == before
+        assert state.event_cursor_start_at == datetime.fromtimestamp(start, tz=UTC)
+        assert env.store._visits == {}
+        assert env.ai is not None and len(env.ai.calls) == 1
+        assert state.dirty is False
+
+    asyncio.run(scenario())
+
+
+def test_worker_active_nest_event_after_boundary_allows_due_count(tmp_path) -> None:
+    env = _make_env(tmp_path)
+
+    async def scenario() -> None:
+        await _bootstrap(env, eggs=2)
+        env.clock.advance(600)
+        now = env.clock.dt.timestamp()
+        active_old = _event("evt-active-old", start=now - 300, end=None, zones=("nest",))
+        env.frigate.active = [active_old]
+        completed = _event("evt-nest-done", start=now - 200, end=now - 130, zones=("nest",))
+        env.frigate.completed.append(completed)
+        env.frigate.snapshots["evt-nest-done"] = _frame(_image("JPEG", (4, 5, 6)))
+        env.ai.replies.append(_reply(2))
+        await env.worker.run_once()
+        # Старое активное nest-событие за границей quiet не блокирует due-подсчёт.
+        assert env.ai is not None and len(env.ai.calls) == 2
+        assert len(env.store._visits) == 1
+        state = await env.store.get_state()
+        assert state.dirty is False
+        assert state.current_eggs == 2
 
     asyncio.run(scenario())
 
@@ -569,7 +674,8 @@ def test_worker_hen_occluded_ignored_with_backoff(tmp_path) -> None:
         await _bootstrap(env, eggs=2)
         env.clock.advance(600)
         _add_completed_nest_event(env, "evt-hen")
-        env.ai.replies.append(_reply(5, 0.95, hen_present=True))
+        # Без роста (eggs <= current) курица/перекрытие → ignored.
+        env.ai.replies.append(_reply(2, 0.95, hen_present=True))
         await env.worker.run_once()
         first = list(env.store._counts.values())[-1]
         assert first.status == "ignored"
@@ -583,9 +689,9 @@ def test_worker_hen_occluded_ignored_with_backoff(tmp_path) -> None:
         # Backoff: до next_count_at повторного вызова нет.
         await env.worker.run_once()
         assert len(env.ai.calls) == 2  # bootstrap + первый подсчёт
-        # После backoff — occluded также ignored, dirty сохраняется.
+        # После backoff — occluded с уменьшением также ignored, dirty сохраняется.
         env.clock.advance(301)
-        env.ai.replies.append(_reply(5, 0.95, occluded=True))
+        env.ai.replies.append(_reply(1, 0.95, occluded=True))
         await env.worker.run_once()
         second = list(env.store._counts.values())[-1]
         assert second.id != first.id
@@ -595,6 +701,168 @@ def test_worker_hen_occluded_ignored_with_backoff(tmp_path) -> None:
         assert state.current_eggs == 2
         assert state.dirty is True
         assert len(env.ai.calls) == 3
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("hen_present", "occluded"),
+    [(True, False), (False, True)],
+)
+def test_worker_hen_occluded_growth_creates_pending(
+    tmp_path, hen_present: bool, occluded: bool
+) -> None:
+    env = _make_env(tmp_path)
+
+    async def scenario() -> None:
+        await _bootstrap(env, eggs=2)
+        env.clock.advance(600)
+        event = _add_completed_nest_event(env, "evt-occl-growth")
+        env.ai.replies.append(
+            _reply(5, 0.9, hen_present=hen_present, occluded=occluded, reason="не видно")
+        )
+        await env.worker.run_once()
+        # Один vision-вызов (без второй проверки) и pending на рост.
+        assert env.ai is not None and len(env.ai.calls) == 2
+        pending = await env.store.get_pending()
+        assert pending is not None
+        assert pending.status == "pending"
+        assert pending.hen_present is hen_present
+        assert pending.occluded is occluded
+        assert pending.eggs == 5
+        assert pending.current_before == 2
+        assert pending.delta == 3
+        assert pending.photo_file is not None
+        assert (env.photos.root / pending.photo_file).exists()
+        state = await env.store.get_state()
+        assert state.current_eggs == 2
+        assert state.laid_today == 0
+        assert state.pending_count_id == pending.id
+        assert state.dirty is False
+        assert await env.store.list_lays() == []
+        entries = await env.debug_store.list(limit=50)
+        assert any(
+            e.source == "egg-tracker"
+            and e.level == "warning"
+            and e.message == "Рост при курице/перекрытии требует ручной проверки"
+            for e in entries
+        )
+        _visit_by_event(env, event.id)
+        # Подтверждение pending: lay ровно один раз, дельта применяется один раз.
+        resolved = await env.store.resolve_pending(
+            pending.id, accept=True, now=env.clock.dt + timedelta(seconds=5)
+        )
+        assert resolved.resolution == "accepted"
+        state = await env.store.get_state()
+        assert state.current_eggs == 5
+        assert state.laid_today == 3
+        assert state.pending_count_id is None
+        lays = await env.store.list_lays()
+        assert len(lays) == 1
+        assert lays[0].count_id == pending.id
+        assert lays[0].delta == 3
+        assert lays[0].eggs_after == 5
+        visit = _visit_by_event(env, event.id)
+        assert lays[0].visit_id == visit.id
+        assert lays[0].photo_file == visit.photo_file
+        repeated = await env.store.resolve_pending(
+            pending.id, accept=True, now=env.clock.dt + timedelta(seconds=6)
+        )
+        assert repeated.resolution == "already_resolved"
+        assert len(await env.store.list_lays()) == 1
+        state = await env.store.get_state()
+        assert state.current_eggs == 5
+        assert state.laid_today == 3
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("eggs", [2, 1])
+@pytest.mark.parametrize(
+    ("hen_present", "occluded"),
+    [(True, False), (False, True)],
+)
+def test_worker_hen_occluded_not_growing_ignored(
+    tmp_path, hen_present: bool, occluded: bool, eggs: int
+) -> None:
+    env = _make_env(tmp_path)
+
+    async def scenario() -> None:
+        await _bootstrap(env, eggs=2)
+        env.clock.advance(600)
+        _add_completed_nest_event(env, "evt-occl-no-growth")
+        env.ai.replies.append(_reply(eggs, 0.9, hen_present=hen_present, occluded=occluded))
+        await env.worker.run_once()
+        await env.worker.run_once()  # no-op: второй цикл без нового события
+        assert env.ai is not None and len(env.ai.calls) == 2
+        last = list(env.store._counts.values())[-1]
+        assert last.status == "ignored"
+        assert last.outcome == "unknown"
+        state = await env.store.get_state()
+        assert state.current_eggs == 2
+        assert state.laid_today == 0
+        assert state.pending_count_id is None
+        assert await env.store.get_pending() is None
+        assert state.dirty is True
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("hen_present", "occluded"),
+    [(True, False), (False, True)],
+)
+def test_worker_hen_occluded_low_confidence_ignored(
+    tmp_path, hen_present: bool, occluded: bool
+) -> None:
+    env = _make_env(tmp_path)
+
+    async def scenario() -> None:
+        await _bootstrap(env, eggs=2)
+        env.clock.advance(600)
+        _add_completed_nest_event(env, "evt-occl-lowconf")
+        env.ai.replies.append(_reply(5, 0.5, hen_present=hen_present, occluded=occluded))
+        await env.worker.run_once()
+        assert env.ai is not None and len(env.ai.calls) == 2
+        last = list(env.store._counts.values())[-1]
+        assert last.status == "ignored"
+        assert await env.store.get_pending() is None
+        state = await env.store.get_state()
+        assert state.current_eggs == 2
+        assert state.pending_count_id is None
+        assert state.dirty is True
+        assert state.next_count_at == env.clock.dt + timedelta(seconds=300)
+
+    asyncio.run(scenario())
+
+
+def test_worker_bootstrap_occluded_growth_pending_accept_baseline(tmp_path) -> None:
+    env = _make_env(tmp_path)
+
+    async def scenario() -> None:
+        env.ai.replies.append(_reply(4, 0.9, occluded=True))
+        await env.worker.run_once()
+        pending = await env.store.get_pending()
+        assert pending is not None
+        assert pending.status == "pending"
+        assert pending.current_before == 0
+        assert pending.eggs == 4
+        assert pending.delta == 4
+        state = await env.store.get_state()
+        assert state.initialized is False
+        assert state.current_eggs == 0
+        assert state.pending_count_id == pending.id
+        resolved = await env.store.resolve_pending(
+            pending.id, accept=True, now=env.clock.dt + timedelta(seconds=5)
+        )
+        assert resolved.resolution == "accepted"
+        state = await env.store.get_state()
+        assert state.initialized is True
+        assert state.current_eggs == 4
+        assert state.laid_today == 0
+        assert state.pending_count_id is None
+        assert await env.store.list_lays() == []
+        assert env.store._collections == {}
 
     asyncio.run(scenario())
 
@@ -1148,7 +1416,8 @@ def test_worker_night_recount_max_three_failed_attempts_m3(tmp_path) -> None:
         await _bootstrap(env, eggs=2)
         env.clock.dt = datetime(2027, 1, 1, 20, 0, tzinfo=UTC)  # 23:00 MSK
         for _ in range(3):
-            env.ai.replies.append(_reply(5, 0.9, hen_present=True))
+            # Перекрытие без роста (eggs == current) → ignored, попытка ночного пересчёта тратится.
+            env.ai.replies.append(_reply(2, 0.9, hen_present=True))
             await env.worker.run_once()
             env.clock.advance(301)
         state = await env.store.get_state()
@@ -1179,7 +1448,7 @@ def test_worker_first_run_cursor_capped_by_active_event(tmp_path) -> None:
 
     async def scenario() -> None:
         now = env.clock.dt.timestamp()
-        active_start = now - 300  # активное событие началось до now
+        active_start = now - 30  # активное nest-событие ещё внутри quiet-границы
         active = _event("evt-first-active", start=active_start, end=None, zones=("nest",))
         env.frigate.active = [active]
         await env.worker.run_once()
@@ -1272,6 +1541,10 @@ def test_worker_retention_rotation_db_then_files(tmp_path) -> None:
         assert visit.photo_file is not None
         old_files = set(env.photos.root.iterdir())
         assert old_files
+        # Фиксируем mtime старых файлов, чтобы тест не зависел от реальных часов.
+        old_ts = (env.clock.dt - timedelta(days=31)).timestamp()
+        for path in old_files:
+            os.utime(path, (old_ts, old_ts))
         # Сдвигаем время на 31 день: воркер раз в сутки чистит БД, затем файлы.
         env.clock.advance(31 * 24 * 3600)
         env.frigate.completed = []

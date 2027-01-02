@@ -69,8 +69,9 @@ def test_overview_initial_and_no_store_cache(tmp_path) -> None:
     assert response.status_code == 200
     assert response.headers.get("cache-control") == "no-store"
     body = response.json()
-    assert set(body) == {"state", "pending", "lays", "days", "house_timezone"}
+    assert set(body) == {"state", "pending", "visits", "lays", "days", "house_timezone"}
     assert body["pending"] is None
+    assert body["visits"] == []
     assert body["lays"] == []
     state = body["state"]
     assert set(state) == {
@@ -90,7 +91,7 @@ def test_overview_initial_and_no_store_cache(tmp_path) -> None:
 
 
 def test_overview_pending_lays_and_days_with_photos(tmp_path) -> None:
-    store = InMemoryEggStore(house_timezone=UTC)
+    store = InMemoryEggStore(house_timezone=UTC, clock=datetime(2027, 1, 1, 9, 0, tzinfo=UTC))
     photos = EggPhotoStore(tmp_path / "eggs")
     photos.ensure_ready()
     now = datetime(2027, 1, 1, 10, 0, tzinfo=UTC)
@@ -184,6 +185,12 @@ def test_overview_pending_lays_and_days_with_photos(tmp_path) -> None:
     assert lay["eggs_after"] == 4
     assert lay["visit_id"] is not None
     assert lay["photo_url"].startswith("/api/coop/photos/visit_")
+    visits = body["visits"]
+    assert len(visits) == 1
+    visit_item = visits[0]
+    assert set(visit_item) == {"id", "started_at", "ended_at", "photo_url"}
+    assert visit_item["id"] == lay["visit_id"]
+    assert visit_item["photo_url"].startswith("/api/coop/photos/visit_")
     days = body["days"]
     assert len(days) == 1
     assert days[0]["day"] == "2027-01-01"
@@ -191,8 +198,72 @@ def test_overview_pending_lays_and_days_with_photos(tmp_path) -> None:
     assert days[0]["final_eggs"] == 4
 
 
+def test_overview_visits_limit_sort_iso_and_photo_null(tmp_path) -> None:
+    store = InMemoryEggStore(house_timezone=UTC, clock=datetime(2027, 1, 1, 9, 0, tzinfo=UTC))
+    photos = EggPhotoStore(tmp_path / "eggs")
+    photos.ensure_ready()
+    base = datetime(2027, 1, 1, 10, 0, tzinfo=UTC)
+
+    async def seed() -> list[str]:
+        from ai_house.eggs import CoopVisitDraft
+
+        created: list[str] = []
+        for index in range(14):
+            ended = base + timedelta(minutes=index)
+            visit = await store.record_visit(
+                CoopVisitDraft(
+                    frigate_event_id=f"evt-{index}",
+                    camera="coop",
+                    started_at=ended - timedelta(seconds=30),
+                    ended_at=ended,
+                ),
+                ended,
+            )
+            if index % 2 == 0:
+                name = f"visit_{visit.id}.jpg"
+                photos.save(name, _jpeg((index, index, index)))
+                await store.set_visit_photo(visit.id, name, ended)
+            created.append(str(visit.id))
+        return created
+
+    created_ids = asyncio.run(seed())
+    client, _, _ = _make_env(tmp_path, eggs=store, photos=photos)
+    login(client)
+    response = client.get("/api/coop/overview")
+    assert response.status_code == 200
+    visits = response.json()["visits"]
+    # Не больше 12 последних визитов, новые первыми.
+    assert len(visits) == 12
+    expected_ids = list(reversed(created_ids))[:12]
+    assert [item["id"] for item in visits] == expected_ids
+    for item in visits:
+        assert set(item) == {"id", "started_at", "ended_at", "photo_url"}
+        started = datetime.fromisoformat(item["started_at"])
+        ended = datetime.fromisoformat(item["ended_at"])
+        assert started.tzinfo is not None and ended.tzinfo is not None
+        assert ended == started + timedelta(seconds=30)
+        index = int(ended.minute)
+        if index % 2 == 0:
+            assert item["photo_url"] == f"/api/coop/photos/visit_{item['id']}.jpg"
+        else:
+            assert item["photo_url"] is None
+
+
+def test_overview_list_visits_error_returns_503(tmp_path) -> None:
+    class FailingVisitsStore(InMemoryEggStore):
+        async def list_visits(self, limit: int = 12):
+            raise DatabaseUnavailableError("secret-dsn-detail")
+
+    client, _, _ = _make_env(tmp_path, eggs=FailingVisitsStore())
+    login(client)
+    response = client.get("/api/coop/overview")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Хранилище курятника недоступно"}
+    assert "secret-dsn-detail" not in response.text
+
+
 def test_collected_resets_and_invalidates_pending(tmp_path) -> None:
-    store = InMemoryEggStore(house_timezone=UTC)
+    store = InMemoryEggStore(house_timezone=UTC, clock=datetime(2027, 1, 1, 9, 0, tzinfo=UTC))
     client, _, _ = _make_env(tmp_path, eggs=store)
     login(client)
     now = datetime(2027, 1, 1, 10, 0, tzinfo=UTC)
@@ -236,7 +307,7 @@ def test_collected_resets_and_invalidates_pending(tmp_path) -> None:
 
 
 def test_pending_confirm_reject_idempotency_and_errors(tmp_path) -> None:
-    store = InMemoryEggStore(house_timezone=UTC)
+    store = InMemoryEggStore(house_timezone=UTC, clock=datetime(2027, 1, 1, 9, 0, tzinfo=UTC))
     client, _, _ = _make_env(tmp_path, eggs=store)
     login(client)
 
