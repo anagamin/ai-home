@@ -1,34 +1,29 @@
 # MQTT: соглашение о топиках
 
-> **Статус: черновик соглашения; собственные топики `aihouse/` пока не публикуются.** Брокер (Mosquitto 2.0.23) развёрнут и работает — его использует Frigate.
+> Черновик соглашения; собственные топики `aihouse/` пока не публикуются. Брокер Mosquitto используется Frigate.
 
-## Фактически сейчас (26.12.2026)
+## Фактическое использование
 
-- **Mosquitto 2.0.23** на сервере (порт 1883, LAN); единственный известный MQTT-пользователь — `frigate` с ACL `readwrite frigate/#`; пароль в `mosquitto/config/passwd` на сервере (после утечки в чат смена **не подтверждена** — проверить).
-- **Frigate публикует свои стандартные топики** вида `frigate/<camera>/person` (счётчики детекций) — работают.
-- **webchat, telegram-bot и frigate-notifier MQTT не используют** — читают REST API Frigate. Топики `aihouse/` из этого документа пока никем не публикуются.
-- **Уведомления о детекциях Frigate идут через REST, не через MQTT**: воркер `frigate-notifier` опрашивает `GET /api/events` Frigate и отправляет снимки в Telegram (`sendPhoto`); дедупликация — в PostgreSQL (ADR-0009). Схема `aihouse/...` ниже — целевая, на случай будущих MQTT-интеграций.
+- **Mosquitto 2.0.23** на сервере (порт 1883); пользователь `frigate` (ACL `readwrite frigate/#`), пароль — в `mosquitto/config/passwd`; риск смены — в [security.md](security.md).
+- **Frigate публикует** топики `frigate/<camera>/<label>` (счётчики детекций).
+- **webchat, telegram-bot, frigate-notifier, vision-scenarios, egg-tracker MQTT не используют** — работают через REST API Frigate и PostgreSQL; топики `aihouse/` ниже — целевая схема.
 
 ## 1. Соглашение об именовании
 
 - Все собственные топики AI House — под префиксом **`aihouse/`**.
-- Схема пути: `aihouse/<домен>/<объект>/<параметр>`, где домен — `vision`, `workflows`, `system`, `sensors`, `notifications` и т.п.; объект — идентификатор камеры/помещения/сценария (`coop`, `pigsty`, `living_room`, `coop_evening`); имена — английские, `snake_case`.
-- Топики Zigbee2MQTT и Home Assistant остаются по их собственным соглашениям и префиксом `aihouse/` не перекрываются.
+- Схема: `aihouse/<домен>/<объект>/<параметр>`: домен — `vision`, `workflows`, `system`, `sensors`, `notifications`; объект — камера/помещение/сценарий (`coop`, `pigsty`, `living_room`, `coop_evening`); имена — английские, `snake_case`.
+- Топики Zigbee2MQTT/Home Assistant идут по своим соглашениям.
 
 ## 2. Примеры топиков
 
 | Топик | Направление | Содержание |
 |---|---|---|
 | `aihouse/vision/coop/chicken_count` | публикация | Текущий подсчёт кур (событие) |
-| `aihouse/vision/coop/predator_detected` | публикация | Обнаружение хищника (лиса) |
-| `aihouse/workflows/coop_evening/status` | публикация | Статус сценария закрытия курятника |
+| `aihouse/workflows/coop_evening/status` | публикация | Статус закрытия курятника |
 | `aihouse/system/health` | публикация | Здоровье компонентов AI House Core |
-| `aihouse/sensors/pigsty/temperature` | публикация | Производные показания (если не читаются напрямую из HA) |
-| `aihouse/commands/...` | команда | Командные сообщения (см. раздел 4) |
+| `aihouse/commands/...` | команда | Командные сообщения (раздел 4) |
 
 ## 3. Envelope события
-
-Все события публикуются с единым конвертом:
 
 ```json
 {
@@ -38,22 +33,13 @@
   "source": "vision-worker",
   "occurred_at": "2026-12-25T18:42:10Z",
   "correlation_id": "a3f4...uuid",
-  "payload": {
-    "camera_id": "coop_cam_1",
-    "label": "fox",
-    "confidence": 0.83,
-    "snapshot_ref": "media/events/2026/12/25/..."
-  }
+  "payload": {"camera_id": "coop_cam_1", "label": "fox", "confidence": 0.83, "snapshot_ref": "media/events/..."}
 }
 ```
 
-- `occurred_at` — UTC (ISO 8601).
-- `correlation_id` — для трассировки цепочки (запрос → инструменты → события).
-- `schema_version` — для совместимой эволюции форматов.
+- `occurred_at` — UTC (ISO 8601); `correlation_id` — трассировка цепочки; `schema_version` — эволюция форматов.
 
 ## 4. Формат команды
-
-Командные сообщения (если используются поверх MQTT) содержат:
 
 ```json
 {
@@ -62,31 +48,19 @@
   "created_at": "2026-12-25T18:45:00Z",
   "expires_at": "2026-12-25T18:45:30Z",
   "idempotency_key": "coop_door_close_20261225_evening",
-  "payload": {
-    "entity_id": "cover.coop_door",
-    "position": "closed"
-  }
+  "payload": {"entity_id": "cover.coop_door", "position": "closed"}
 }
 ```
 
-Правила:
-
-- **`expires_at` обязателен**: устаревшие команды не выполняются (хранить срок актуальности малым — секунды/минуты).
-- **Идемпотентность**: повторная доставка (QoS, реконнект) не должна давать двойной эффект; дубликаты распознаются по `command_id`/`idempotency_key`.
-- Подписчик обязан корректно обрабатывать дубликаты и повторные доставки.
+- **`expires_at` обязателен**: устаревшие команды не выполняются (срок — секунды/минуты).
+- **Идемпотентность**: повторная доставка не даёт двойной эффект; дубликаты распознаются по `command_id`/`idempotency_key`; подписчик обрабатывает повторы.
 
 ## 5. Retained-правила
 
 - **Не использовать retained** для опасных команд и одноразовых действий (после переподключения команда не должна «выстрелить» повторно).
-- Retained допустим только для идемпотентных статусов последнего значения (например, `aihouse/system/health`), если это явно оговорено.
+- Retained допустим только для идемпотентных статусов последнего значения (например, `aihouse/system/health`).
 
 ## 6. Учётные записи и ACL
 
-- **Отдельные учётные записи и ACL для каждого сервиса**: AI House Core, vision-worker, Zigbee2MQTT, Home Assistant и т.д. — каждая видит только свои топики.
-- Никаких общих учётных записей «для всех»; анонимный доступ запрещён.
-- ACL фиксируется в конфигурации Mosquitto (в `infra/` при реализации).
-
-## 7. Ограничения
-
-- **Видео через MQTT не передаётся** (только метаданные/события/ссылки на медиафайлы).
-- Большие бинарные payload — антипаттерн; медиа идут через файловое хранилище.
+- **Отдельные учётные записи и ACL для каждого сервиса** (AI House Core, vision-worker, Zigbee2MQTT, Home Assistant и т.д.) — каждая видит только свои топики; общих записей и анонимного доступа нет.
+- ACL фиксируется в конфигурации Mosquitto (`infra/` при реализации). **Видео через MQTT не передаётся** (только метаданные/события/ссылки); большие бинарные payload — антипаттерн, медиа идут через файловое хранилище.

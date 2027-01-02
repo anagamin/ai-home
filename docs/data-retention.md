@@ -1,16 +1,23 @@
 # Хранение и ротация данных
 
-> **Статус: стартовая политика согласована, реализация отсутствует.** Механизмы ротации будут реализованы на этапах 4, 9, 13 roadmap.
+Политика хранения и фактически действующие механизмы очистки. Фактическое состояние сервера — в [current-state.md](current-state.md); история изменений — в [deploy-log.md](deploy-log.md).
 
-## Фактически сейчас (28.12.2026)
+## Фактическая реализация
 
-- **Frigate**: снапшоты включены, `retain.default: 7` (7 дней), `snapshots.quality: 90`; **запись включена** (`record.enabled: true`, включена 26.12.2026 для видео-уведомлений): пишутся detect-потоки (HEVC, `-c copy`), сегменты только вокруг событий (continuous/motion days=0), retention alerts/detections 10 дней (mode motion); фактический объём записей незначителен (~6,6 МБ за день движения). Пороги диска (раздел 3) не автоматизированы — контроля свободного места нет.
-- **Docker-логи**: `json-file` с `max-size: 10m` / `max-file: 3` на сервис (текущие значения на сервере).
-- **PostgreSQL развёрнут и работает** (`postgres:18.6-trixie`): постоянные состояния (`app_states`), дедупликация/эпизоды/доставки уведомлений Frigate (`frigate_event_receipts`, `frigate_event_episodes`, `frigate_media_deliveries`, `frigate_notification_cursor` — миграция 0004; старые queued-receipts и таблица `frigate_notification_deliveries` удалены; записи старше `FRIGATE_NOTIFY_RETENTION_DAYS` = 30 дней очищаются), сценарии камер (`camera_scenarios`, `camera_scenario_incidents`, `camera_scenario_deliveries` — миграция 0006; очистка старше `VISION_SCENARIOS_RETENTION_DAYS` = 30 дней раз в час делает `vision-scenarios`), **диагностический журнал значимых событий/ошибок (`debug_logs` — миграция 0007, задеплоена 27.12.2026): очистка старше `DEBUG_LOG_RETENTION_DAYS` = 30 дней фоновой задачей `webchat` при старте и раз в час**. **История диалогов:** задеплоена 28.12.2026 общая персистентная история webchat и Telegram (`conversation_messages`, миграция 0011, ADR-0013, ключ `main`, контекст — последние 12 сообщений за 24 часа, хранение/очистка `CONVERSATION_RETENTION_DAYS` = 30 дней фоновой задачей `webchat` при старте и раз в час; сбой чтения/записи истории деградирует статус ответа до `partial`). **Очередь озвучки ответов веб-чата:** задеплоена 28.12.2026 (`voice_messages`, миграция 0010; текст чата хранится после нормализации/обрезки до `VOICE_CHAT_MAX_TEXT_LENGTH` = 1000 символов, сценарии — `VOICE_TTS_MAX_TEXT_LENGTH` = 500) — очистка удаляет только терминальные `sent/failed/cancelled` старше `VOICE_MESSAGE_RETENTION_DAYS` = 30 дней (воркер `voice-notifier` при старте и раз в час, при сбое повтор не чаще раза в 60 с); `pending` не удаляются молча — их разбирает воркер по max age/retry. **Лента доставленных уведомлений:** задеплоена 28.12.2026 (`notification_events`, миграция 0012; одна запись на логическое уведомление сценария/голоса чата/Frigate, дедупликация по `dedup_key`, запись атомарно с переходом доставки в `sent`; для сценария одна запись на инцидент — канал/текст первой успешной доставки; тексты до 5000 символов, без `chat_id`) — очистка старше `NOTIFICATION_EVENTS_RETENTION_DAYS` = 30 дней фоновой задачей `webchat` при старте и раз в час; лента начинается с момента деплоя (без backfill; в ленте есть 2 тестовые записи `chat_voice`, оставлены намеренно). Остальные таблицы политики из раздела 1 (`conversations`, `messages`, `heatmap_cells`, `audit_log` и т.п.) — целевые, не созданы. **Учёт яиц (ADR-0016):** записи `coop_*` (`coop_visits`, `coop_egg_counts`, `coop_egg_state`, `coop_lay_events`, `coop_collections`, `coop_daily_stats` — миграция 0014, применена на сервере 01.01.2027) и фото `visit_<uuid>.jpg`/`count_<uuid>.jpg` в `/srv/ai-house/data/eggs` чистятся воркером `egg-tracker` раз в сутки старше `EGG_RETENTION_DAYS` = 30 дней (БД — `cleanup`, файлы — без ссылок в БД; суточная статистика `coop_daily_stats` — бессрочно).
-- Медиа-хранилище Frigate — в его docker-томе/каталоге на сервере; отдельная политика `media/` ещё не действует.
-- **Фактический диск — 1,9 ТБ** (не 512 ГБ, как считалось ранее; причина расхождения не выяснена — `docs/hardware.md`); пороги раздела 3 от этого не меняются.
+- **Frigate**: снапшоты включены (`retain.default: 7`, `quality: 90`); запись включена (`record.enabled: true`) для видео-уведомлений: detect-потоки (HEVC, `-c copy`), сегменты только вокруг событий, retention alerts/detections 10 дней. Пороги диска (раздел 3) не автоматизированы.
+- **Docker-логи**: `logging: driver: json-file` с `max-size`/`max-file` для каждого сервиса (см. `infra/compose.yaml`); сроки — в таблице ниже (обычные 14 дней / 2 ГБ, отладочные 3 дня / 1 ГБ).
+- **PostgreSQL** (миграции 0001–0014):
+  - уведомления Frigate (`frigate_event_receipts`, `frigate_event_episodes`, `frigate_media_deliveries`, `frigate_notification_cursor`) — 30 дней (`FRIGATE_NOTIFY_RETENTION_DAYS`);
+  - сценарии камер (`camera_scenarios`, `camera_scenario_incidents`, `camera_scenario_deliveries`) — 30 дней (`VISION_SCENARIOS_RETENTION_DAYS`), очистка раз в час в `vision-scenarios`;
+  - `debug_logs` — 30 дней (`DEBUG_LOG_RETENTION_DAYS`), очистка `webchat` при старте и раз в час;
+  - `conversation_messages` (ключ `main`, контекст — последние 12 сообщений за 24 ч, сбой → `partial`) — 30 дней (`CONVERSATION_RETENTION_DAYS`), `webchat`;
+  - `voice_messages` (текст до `VOICE_CHAT_MAX_TEXT_LENGTH` = 1000; сценарии — `VOICE_TTS_MAX_TEXT_LENGTH` = 500) — только терминальные `sent/failed/cancelled` старше 30 дней (`VOICE_MESSAGE_RETENTION_DAYS`), `voice-notifier` при старте и раз в час (повтор при сбое не чаще раза в 60 с); `pending` разбирает воркер;
+  - `notification_events` (одна запись на логическое уведомление, дедуп по `dedup_key`, запись при переходе в `sent`, без backfill) — 30 дней (`NOTIFICATION_EVENTS_RETENTION_DAYS`), `webchat` по `delivered_at`;
+  - `voice_command_runs` и `*.wav.done`/`*.wav.failed` в inbox — 30 дней (`SPEECH_RETENTION_DAYS`), `speech-worker` при старте и раз в час; аудио в БД не хранится, необработанные `*.wav` не удаляются;
+  - `coop_*` и фото `visit_/count_<uuid>.jpg` в `/srv/ai-house/data/eggs` — 30 дней (`EGG_RETENTION_DAYS`), очистка `egg-tracker` раз в сутки (файлы без ссылок в БД); `coop_daily_stats` — бессрочно.
+- Остальные таблицы политики из раздела 1 (`conversations`, `messages`, `heatmap_cells`, `audit_log` и т.п.) — целевые, не созданы.
 
-## 1. Политика хранения (стартовая)
+## 1. Политика хранения
 
 | Категория | Срок / лимит | Где |
 |---|---|---|
@@ -19,12 +26,12 @@
 | Видеофрагменты событий | 14 дней | `media/` |
 | Обычные логи | 14 дней / лимит 2 ГБ | Docker-логи + `logs/` |
 | Отладочные логи (сырые, файлы/stdout) | 3 дня / лимит 1 ГБ | `logs/` |
-| Диагностический журнал значимых событий/ошибок (`debug_logs`) | 30 дней (`DEBUG_LOG_RETENTION_DAYS`, 1..365); очистка при старте и раз в час; отдельно от сырых отладочных логов 3 дня | PostgreSQL |
-| История диалогов | 30 дней (`CONVERSATION_RETENTION_DAYS`, 1..365) | PostgreSQL (`conversation_messages`, миграция 0011; общая для webchat и Telegram; задеплоено 28.12.2026) |
-| Очередь голосовых сообщений чата | 30 дней (`VOICE_MESSAGE_RETENTION_DAYS`, 1..365; только терминальные `sent/failed/cancelled`, `pending` разбирает воркер) | PostgreSQL (`voice_messages`, миграция 0010; задеплоено 28.12.2026) |
-| Лента доставленных уведомлений | 30 дней (`NOTIFICATION_EVENTS_RETENTION_DAYS`, 1..365; очистка `webchat` при старте и раз в час, по `delivered_at`) | PostgreSQL (`notification_events`, миграция 0012; сценарии/голос чата/Frigate; задеплоено 28.12.2026) |
-| Запуски голосовых команд (`voice_command_runs`) и обработанные файлы speech-worker | 30 дней (`SPEECH_RETENTION_DAYS`, 1..365; очистка `speech-worker` при старте и раз в час: БД по `created_at`, файлы `*.wav.done`/`*.wav.failed` в inbox по mtime; аудио в БД не хранится, необработанные `*.wav` не удаляются) | PostgreSQL (миграция 0013, применена 28.12.2026) + `/srv/ai-house/data/speech-worker/inbox`; ADR-0014; `speech-worker` задеплоен 28.12.2026 с `SPEECH_ENABLED=false` (heartbeat `disabled`, очистка выполняется при включённом воркере) |
-| Учёт яиц в курятнике (`coop_*`) и фото | 30 дней (`EGG_RETENTION_DAYS`, 1..365; очистка `egg-tracker` раз в сутки: записи `coop_*` и файлы `visit_/count_*.jpg` без ссылок в БД); суточная статистика `coop_daily_stats` — бессрочно | PostgreSQL (миграция 0014, применена 01.01.2027) + `/srv/ai-house/data/eggs`; ADR-0016; `egg-tracker` задеплоен 01.01.2027 (`EGG_TRACKER_ENABLED=true`) |
+| Диагностический журнал `debug_logs` | 30 дней (`DEBUG_LOG_RETENTION_DAYS`, 1..365); очистка при старте и раз в час; отдельно от сырых отладочных логов | PostgreSQL (миграция 0007) |
+| История диалогов | 30 дней (`CONVERSATION_RETENTION_DAYS`, 1..365) | PostgreSQL (`conversation_messages`, 0011; webchat и Telegram) |
+| Очередь озвучки чата | 30 дней (`VOICE_MESSAGE_RETENTION_DAYS`, 1..365; только терминальные) | PostgreSQL (`voice_messages`, 0010) |
+| Лента уведомлений | 30 дней (`NOTIFICATION_EVENTS_RETENTION_DAYS`, 1..365; `webchat`, по `delivered_at`) | PostgreSQL (`notification_events`, 0012) |
+| `voice_command_runs` и обработанные файлы speech-worker | 30 дней (`SPEECH_RETENTION_DAYS`, 1..365; `speech-worker` при старте и раз в час; `*.wav` не удаляются) | PostgreSQL (0013) + `/srv/ai-house/data/speech-worker/inbox`; ADR-0014 |
+| Учёт яиц (`coop_*`) и фото | 30 дней (`EGG_RETENTION_DAYS`, 1..365; `egg-tracker` раз в сутки); `coop_daily_stats` — бессрочно | PostgreSQL (0014) + `/srv/ai-house/data/eggs`; ADR-0016 |
 | Тепловые карты | 1 год | PostgreSQL (`heatmap_cells`) |
 | Аудит (`audit_log`, `tool_calls`) | 1 год | PostgreSQL |
 | Метаданные медиа | пока жив соответствующий файл | PostgreSQL (`media_files`) |
@@ -52,22 +59,13 @@
 | **90%** | Остановка необязательной записи видео |
 | **95%** | Остановка фоновых медиазадач + критическое уведомление |
 
-## 4. Docker-логи
+## 4. Ориентиры объёмов (для планирования)
 
-- `logging: driver: json-file` с `max-size`/`max-file` для **каждого** сервиса (задаётся в Compose).
-- Отдельные лимиты для обычных (14 дней / 2 ГБ суммарно) и отладочных (3 дня / 1 ГБ) логов.
+- Временные снимки, 5 камер: 1 снимок / 10 с × 200 КБ × 5 ≈ 8,64 ГБ/сутки ≈ 3,15 ТБ/год — поэтому хранятся только 24 ч; событийные снимки и видео по событиям зависят от частоты событий (сроки — в разделе 1).
+- Постоянное видео, 5 камер: 5 × 2 Мбит/с ≈ 108 ГБ/сутки — нецелесообразно на 1,9 ТБ (≈ 17 дней без ротации), допустимо только с внешним накопителем.
+- Измерения датчиков: 30 × 1/мин ≈ 43,2 тыс./сутки; с агрегатами несущественно для SSD.
 
-## 5. Расчёты объёмов (ориентиры для планирования)
-
-| Сценарий | Расчёт | Итог |
-|---|---|---|
-| Временные снимки, 5 камер | 1 снимок / 10 с × 200 КБ × 5 камер | ≈ 8,64 ГБ/сутки ≈ 3,15 ТБ/год — потому только 24 ч хранения |
-| Событийные снимки | по факту событий | объём зависит от числа событий; лимит — срок 30 дней |
-| Видео по событиям | фрагменты по детекции | 14 дней; объём зависит от частоты событий |
-| Постоянное видео, 5 камер | 5 × 2 Мбит/с | ≈ 108 ГБ/сутки — нецелесообразно и на фактических 1,9 ТБ (≈ 17 дней без ротации); постоянная запись допустима только с внешним накопителем (этап 2) |
-| Измерения датчиков | 30 × 1/мин | ≈ 43,2 тыс./сутки; с агрегатами — несущественно для SSD |
-
-## 6. Правила очистки
+## 5. Правила очистки
 
 - **Удаление только в явно разрешённых каталогах/категориях** по утверждённой политике; никаких «rm по маске» за пределами разрешённых путей.
 - Очистка не трогает: аудиты (до истечения срока), агрегаты, бэкапы, конфигурации, модели.
